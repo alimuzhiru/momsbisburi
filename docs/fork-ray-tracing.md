@@ -70,6 +70,31 @@ shaders and emulates the one instruction.
   pipelines (the last three, prefix sums that read a running total from LDS
   with `v_readfirstlane` inside a loop not every lane runs, needed that read
   taken as one every lane holds alike). Not yet tried in a game run.
+- **In a game run with `VICTORY_BVH_BUILDER=1` (2026-11-25):** the builder now
+  runs from its first dispatch (its pipelines are made as soon as the title
+  creates them; made on the spot at the first dispatch, a first run after a
+  translation change held the title long enough for its watchdog to end it).
+  With the builder's stores copied back into title memory the title died
+  within 30 s every time. The cause: the builder reaches most of its memory
+  through pointers it reads out of memory, and a read made before the page has
+  a host copy gives zeros (first touch, and every frame once the 1023 copies
+  ran out, two seconds in); from those zeros it makes addresses such as
+  `0x700000000` (a pointer's high dword with its low dword read as 0) or
+  `0x3f800000`, and stores there too. Copied back, that lands in the title's
+  own objects; and every such dispatch declared every copy written, so the CPU
+  compared ~200 MB a frame (1.4 s frames). Now, while the builder may run,
+  stores through raw addresses (and the builder's root-view stores) stay in the
+  host copies (`VICTORY_BVH_QUARANTINE`, default 2 then; 0 restores the
+  copy-back). The title then ran 5+ minutes into gameplay without a crash.
+- **What still keeps the structures wrong:** the builder touches far more
+  memory than 1023 copies hold (the vertices of every mesh it builds from, all
+  over title memory). `VICTORY_MEMORY_COPIES=16383` lets faults settle to ~10
+  pages a frame, but its copies grew to 3100 4-MiB windows (12.5 GB) and the
+  process ran out of memory in ~3 minutes. A real fix needs the card to reach
+  title memory itself (in place, `inplace.rs`) rather than through copies, and
+  fault-free first touches. Diagnostics (diag builds): `VICTORY_BVH_TRACE=<file>`
+  (every copy-back while the builder runs), fault lines naming pages and the
+  pipelines that touched them, `VICTORY_RAW_BUILDER_ONLY=1`.
 - Programs written for 64-lane waves whose LDS traffic between the two 32-lane
   halves of a console wave sits in code only some lanes run now take the
   branches around it as the console wave does and let the two halves meet by

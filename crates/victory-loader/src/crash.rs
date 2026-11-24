@@ -506,6 +506,29 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         context.R14,
         context.R15
     ));
+    // The memory the general registers point at, where it can be read: what a pointer the
+    // faulting code loaded came from (a title structure a GPU store may have reached).
+    for (name, value) in [
+        ("rax", context.Rax),
+        ("rbx", context.Rbx),
+        ("rcx", context.Rcx),
+        ("rdx", context.Rdx),
+        ("rsi", context.Rsi),
+        ("rdi", context.Rdi),
+        ("rbp", context.Rbp),
+        ("r12", context.R12),
+        ("r14", context.R14),
+        ("r15", context.R15),
+    ] {
+        let at = value as usize;
+        if at < 0x10000 || !readable(at, 0x40) {
+            continue;
+        }
+        // SAFETY: `readable` found the 64 bytes committed and readable.
+        let words = unsafe { std::slice::from_raw_parts(at as *const u64, 8) };
+        let hex: Vec<_> = words.iter().map(|w| format!("{w:#x}")).collect();
+        line(format!("  [{name}] {}", hex.join(" ")));
+    }
     for (i, pc) in unwind(*context).into_iter().enumerate() {
         line(format!("  #{i:<2} {}", locate(pc as usize)));
     }
@@ -621,6 +644,25 @@ fn module_of(address: usize) -> Option<String> {
 /// broke (with the module, for an image's pages). Each points at a different
 /// cause: a wild pointer, an allocation whose commit failed, a stack
 /// overrun, a write to code or constants.
+/// Whether `len` bytes at `at` are committed and readable (one region, not a guard page).
+fn readable(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualQuery,
+    };
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `at` itself.
+    if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 {
+        return false;
+    }
+    let end = info.BaseAddress as usize + info.RegionSize;
+    info.State == MEM_COMMIT
+        && info.Protect & PAGE_GUARD == 0
+        && matches!(info.Protect & 0xff, PAGE_READONLY | PAGE_READWRITE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)
+        && at.checked_add(len).is_some_and(|e| e <= end)
+}
+
 fn memory_at(address: usize) -> String {
     use windows_sys::Win32::System::Memory::{
         MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,

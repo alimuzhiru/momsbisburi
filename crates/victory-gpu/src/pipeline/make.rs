@@ -188,6 +188,14 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
     p.made.get().is_some_and(|made| made.is_some())
 }
 
+/// Starts making `p` now, ahead of the pipelines queued at creation (as one a draw asked
+/// for), without waiting for it.
+pub(crate) fn soon(p: &Arc<Pending>) {
+    if !p.shaders.is_empty() {
+        start(p, REQUESTED);
+    }
+}
+
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {

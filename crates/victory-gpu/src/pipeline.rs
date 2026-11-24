@@ -307,14 +307,92 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 /// memory when the title writes them.
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    is_builder(this) && quarantine() >= 1
+}
+
+/// `VICTORY_BVH_QUARANTINE`: 0 what shaders store goes back into title memory; 1 the
+/// builder's stores stay in the host's copies; 2 also every other shader's stores through
+/// raw addresses (the programs that walk the structures).
+///
+/// 2 by default while the builder may run. Copied back, its stores ended every game run
+/// within 30 s (runs m1, m2 of 2026-11-25; fork 9, 11 before): the builder follows pointers
+/// it reads out of memory, and reads made before a page has a copy give zeros (the first
+/// frame a structure is touched, and every frame once [`crate::memory`]'s copies ran out,
+/// two seconds in), from which it makes addresses such as `0x700000000` (the high dword of
+/// a pointer whose low dword read 0) and `0x3f800000`; it stores there too, and a copy-back
+/// carries that into the title's own objects. And each such dispatch declares every copy
+/// written, so the CPU compared 200 MB a frame (1.4 s frames). The structures are read only
+/// by the GPU (the builder, the programs that walk them), which sees the copies.
+#[cfg(windows)]
+fn quarantine() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        std::env::var("VICTORY_BVH_QUARANTINE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if builder_allowed() { 2 } else { 0 })
+    })
+}
+
+/// `VICTORY_BVH_QUARANTINE=2`: no shader's stores through raw addresses reach title memory.
+#[cfg(windows)]
+pub(crate) fn raw_quarantined() -> bool {
+    quarantine() >= 2
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
 #[cfg(windows)]
 pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
+}
+
+/// The size of the native program of `this`'s first stage, and the first word of its code
+/// after the prefix the title's tools put in front (diagnostics: tells a container apart).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn native_size(this: This) -> (usize, u32) {
+    use victory_shader::{Container, FourCC};
+    let Some(shader) = pipeline(this).shaders.first() else { return (0, 0) };
+    let Ok(c) = Container::parse(&shader.container) else { return (0, 0) };
+    c.part(FourCC::DXIL)
+        .and_then(|part| victory_shader::native_programs(part.data).ok())
+        .and_then(|programs| programs.first().map(|p| (p.code.len(), p.code.get(0x1c..0x20).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or([0; 4]))))))
+        .unwrap_or((0, 0))
+}
+
+/// The number the faults of `this`'s accesses by raw address carry (`USER_MEMORY_TAG`): one
+/// per pipeline, 1 up, in the order first asked; each named in the log once.
+#[cfg(windows)]
+pub(crate) fn memory_tag(this: This) -> u32 {
+    static TAGS: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+    let mut tags = TAGS.lock().unwrap_or_else(|e| e.into_inner());
+    let tags = tags.get_or_insert_with(HashMap::new);
+    let n = tags.len() as u32 + 1;
+    *tags.entry(this as usize).or_insert_with(|| {
+        if !this.is_null() {
+            let p = pipeline(this);
+            let hash = p.shaders.first().map_or("", |s| s.hash.as_str());
+            #[cfg(feature = "diagnostics")]
+            let (native, word) = native_size(this);
+            #[cfg(not(feature = "diagnostics"))]
+            let (native, word) = (0usize, 0u32);
+            tracing::info!(tag = n, hash, builder = p.builder, native, word = format_args!("{word:#x}"), "title memory by address: the faults of a pipeline carry this number");
+        }
+        n.min(0x7FF)
+    })
+}
+
+/// `VICTORY_BVH_BUILDER=1`: the builder may run.
+#[cfg(windows)]
+fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// Whether the builder runs now (its stages are dispatched).
+#[cfg(windows)]
+pub(crate) fn builder_running() -> bool {
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    b.whole && !b.off
 }
 
 /// A stage of the builder was dropped after all: none runs from here on.
@@ -331,8 +409,7 @@ pub(crate) fn builder_off(why: &'static str) {
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -562,6 +639,12 @@ fn hand_out(
         let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
         b.pipelines.push(host.clone());
         b.whole = false;
+        // Made now, before the title loads its world: the first builder dispatch waits for
+        // all of them (a first run of a new translation made them all there, and the title's
+        // watchdog ended the run while the card's compiler was at it).
+        if builder_allowed() {
+            make::soon(&host);
+        }
     }
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),

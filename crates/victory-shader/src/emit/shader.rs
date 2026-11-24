@@ -53,6 +53,10 @@ pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;
+/// `RootType::Other` code of a user-data dword the host computes: a number for the
+/// dispatch's pipeline, put above the page number of each fault ([`SLOT_FAULTS`]: bits 21 up)
+/// so that the host can say whose accesses found no copy.
+pub const USER_MEMORY_TAG: u32 = 0x104;
 /// `RootType::Other` code of a user-data dword the host computes: the low
 /// 32 bits of the title address of the buffer view at dword `dword` of the
 /// descriptor table of root parameter `slot`; [`USER_VIEW_ADDRESS`] + 1:

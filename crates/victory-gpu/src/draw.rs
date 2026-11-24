@@ -820,9 +820,12 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{USER_MEMORY_BASE, USER_MEMORY_TAG, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_MEMORY_TAG {
+            return crate::pipeline::memory_tag(self.pipeline as This);
         }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
@@ -874,7 +877,7 @@ impl State {
                 _ => {}
             }
         }
-        crate::memory::ready(list, heap, &addresses, &constants, writes)
+        crate::memory::ready(list, heap, &addresses, &constants, writes && !crate::pipeline::raw_quarantined())
     }
 
     /// The bound heap holding `handle`.
@@ -1056,6 +1059,32 @@ impl State {
             }
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    // (which pipelines go by raw addresses, once each)
+                    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+                    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                    if seen.get_or_insert_with(Default::default).insert(p.name.clone()) {
+                        let (native, word) = crate::pipeline::native_size(self.pipeline as This);
+                        tracing::info!(
+                            pipeline = %p.name,
+                            builder = crate::pipeline::is_builder(self.pipeline as This),
+                            native,
+                            word = format_args!("{word:#x}"),
+                            "title memory by address: a pipeline that uses it"
+                        );
+                    }
+                    drop(seen);
+                    // `VICTORY_RAW_BUILDER_ONLY=1`: only the builder's stages go by raw addresses
+                    // (the programs that walk its structures are dropped), to tell whose
+                    // accesses fault.
+                    static ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *ONLY.get_or_init(|| std::env::var_os("VICTORY_RAW_BUILDER_ONLY").is_some_and(|v| v == "1"))
+                        && !crate::pipeline::is_builder(self.pipeline as This)
+                    {
+                        return false;
+                    }
+                }
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;

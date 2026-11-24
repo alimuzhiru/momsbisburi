@@ -38,7 +38,7 @@
 //! memory module of the layer knows and this one does not ask yet.
 //!
 //! shortcut: a copy that is numbered is kept for the rest of the run, and
-//! there are at most [`COPIES`] of them (4 MiB windows mostly: 4 GiB at
+//! there are at most `VICTORY_MEMORY_COPIES` (1023) of them (4 MiB windows mostly: 4 GiB at
 //! most). Every dispatch of such a shader brings all numbered copies up to
 //! date and, if it can store, declares all of them written (the bytes are
 //! compared on the CPU afterwards, as for any unordered access view): a
@@ -56,7 +56,14 @@ use crate::shadow::Shadow;
 
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
-const COPIES: u32 = 1023;
+/// `VICTORY_MEMORY_COPIES` sets it (the structure builder reads the vertices of every mesh
+/// it builds from, from all over title memory: 1023 ran out within seconds).
+fn copies_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_MEMORY_COPIES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1023).clamp(1, 1 << 16)
+    })
+}
 /// A window of memory outside buffers (`shadow.rs`).
 const CELL: u64 = 4 << 20;
 /// A directory page.
@@ -136,6 +143,7 @@ impl Memory {
         }
         if !crate::texture::committed(start as *const u8, PAGE as usize) {
             self.refused.insert(page);
+            refusal(start, "not committed title memory");
             return;
         }
         // The copy a root view at that address would get; a buffer that
@@ -145,16 +153,18 @@ impl Memory {
             .filter(whole)
             .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
         else {
+            refusal(start, "no copy found for it");
             return;
         };
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+            refusal(start, "its copy takes no unordered access");
             return;
         }
         let n = match self.copies.iter().position(|c| Arc::ptr_eq(c, &shadow)) {
             Some(n) => n,
-            None if self.copies.len() < COPIES as usize => {
+            None if self.copies.len() < copies_most() as usize => {
                 self.copies.push(shadow.clone());
                 let n = self.copies.len() - 1;
                 // Every page the copy holds whole, not only the one asked
@@ -180,7 +190,7 @@ impl Memory {
             None => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
-                    tracing::warn!(COPIES, "title memory by address: no number left for another copy; its pages read zeros")
+                    tracing::warn!(copies = copies_most(), "title memory by address: no number left for another copy; its pages read zeros")
                 });
                 return;
             }
@@ -197,13 +207,17 @@ impl Memory {
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
+        let mut tags: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing,
             // a number missed now is written again next frame.
             let at = unsafe { self.faults.1.add(i) };
             // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
+            let noted = unsafe { at.read_volatile() };
+            if noted != 0 {
+                // (the pipeline's number above the page's, `USER_MEMORY_TAG`)
+                let (page, tag) = (noted & (MEMORY_PAGES - 1), noted >> 21);
+                *tags.entry(tag).or_insert(0u32) += 1;
                 pages.push(page);
                 // SAFETY: as above.
                 unsafe { at.write_volatile(0) };
@@ -220,8 +234,45 @@ impl Memory {
                 );
             }
         }
-        for page in pages {
+        for &page in &pages {
             self.map(u64::from(page) * PAGE);
+        }
+        // Which they were: runs of pages, and whether they have a copy now (a page the title
+        // has no memory at, or no buffer or window copy for, stays without).
+        if !pages.is_empty() {
+            static RUNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
+                let mut sorted = pages.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                let has = |page: u32| {
+                    // SAFETY: inside the directory's mapping (or past it: then none).
+                    page < MEMORY_PAGES - 1 && unsafe { self.directory.1.add(page as usize * 2).read() } != 0
+                };
+                let mut runs: Vec<(u32, u32, u32)> = Vec::new();
+                for &page in &sorted {
+                    match runs.last_mut() {
+                        Some(r) if r.0 + r.1 == page => {
+                            r.1 += 1;
+                            r.2 += u32::from(has(page));
+                        }
+                        _ => runs.push((page, 1, u32::from(has(page)))),
+                    }
+                }
+                let text: Vec<String> = runs
+                    .iter()
+                    .take(40)
+                    .map(|&(p, n, mapped)| format!("{:#x}+{}p({mapped})", u64::from(p) * PAGE, n))
+                    .collect();
+                let by: Vec<String> = tags.iter().map(|(t, n)| format!("{t}:{n}")).collect();
+                tracing::warn!(
+                    frame = self.frame,
+                    runs = runs.len(),
+                    by_pipeline = by.join(" "),
+                    "title memory by address: the pages without a copy (start+pages(of them with a copy now)): {}",
+                    text.join(" ")
+                );
+            }
         }
     }
 
@@ -280,7 +331,7 @@ pub(crate) fn ready(
         Some(&run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
-            let base = heap.dynamic(COPIES + 1)?;
+            let base = heap.dynamic(copies_most() + 1)?;
             heap.null_raw_uav_at(base);
             (base, 0)
         }
@@ -316,4 +367,14 @@ pub(crate) fn ready(
         faults: m.faults.2,
         base,
     })
+}
+
+/// A page [`Memory::map`] gives no copy, said once per page (the first 200).
+fn refusal(start: u64, why: &'static str) {
+    static SAID: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    let said = said.get_or_insert_with(Default::default);
+    if said.len() < 200 && said.insert(start) {
+        tracing::warn!(page = format_args!("{start:#x}"), why, "title memory by address: a page shaders touch gets no copy");
+    }
 }

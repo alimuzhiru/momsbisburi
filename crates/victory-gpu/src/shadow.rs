@@ -2389,6 +2389,8 @@ impl Shadow {
                 // stretch is the title's as read, and a title write landing
                 // there since stays.
                 for &(off, len) in &runs {
+                    #[cfg(feature = "diagnostics")]
+                    trace_back(self, start + at + off, &title[off..off + len]);
                     crate::host::write_mapped((start + at + off) as *mut u8, title[off..].as_ptr(), len);
                     written += len;
                 }
@@ -2482,6 +2484,8 @@ impl Shadow {
         }
         crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "pc relay");
+        #[cfg(feature = "diagnostics")]
+        trace_back(self, start + at, &title[..]);
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         n
     }
@@ -3102,6 +3106,8 @@ impl Shadow {
             if differs != 0 {
                 crate::watch::writing(start + at, n);
                 merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card");
+                #[cfg(feature = "diagnostics")]
+                trace_back(self, start + at, &title[..]);
                 crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
                 written = n;
             }
@@ -3181,6 +3187,8 @@ impl Shadow {
         }
         crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
+        #[cfg(feature = "diagnostics")]
+        trace_back(self, start + at, &title[..]);
         crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         n
     }
@@ -3798,4 +3806,46 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// `VICTORY_BVH_TRACE=<file>` (diagnostics): while the ray-tracing structure builder runs,
+/// every piece of title memory a copy-back writes, with its first bytes, one line each (for
+/// telling which title structures GPU stores reach).
+#[cfg(feature = "diagnostics")]
+fn trace_back(shadow: &Shadow, address: usize, bytes: &[u8]) {
+    use std::io::Write;
+    static FILE: Mutex<Option<std::fs::File>> = Mutex::new(None);
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(path) = PATH.get_or_init(|| std::env::var("VICTORY_BVH_TRACE").ok()) else {
+        return;
+    };
+    if !crate::pipeline::builder_running() {
+        return;
+    }
+    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if file.is_none() {
+        *file = std::fs::File::create(path).ok();
+    }
+    let Some(f) = file.as_mut() else { return };
+    let head: Vec<String> = bytes
+        .chunks(8)
+        .take(4)
+        .map(|c| {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            format!("{:#x}", u64::from_le_bytes(w))
+        })
+        .collect();
+    let _ = writeln!(
+        f,
+        "frame {} copy {} {}{:#x}+{:#x} {:#x} [{}]",
+        crate::frame::current(),
+        shadow.id,
+        if shadow.window { "window " } else { "" },
+        shadow.start,
+        shadow.len,
+        address,
+        bytes.len(),
+    );
+    let _ = writeln!(f, "  {}", head.join(" "));
 }
