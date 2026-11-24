@@ -279,6 +279,15 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// A console wave64 program in host waves of 32 whose two halves meet by themselves
+    /// ([`with_pair_meetings`], [`Lower::pair_meet`]): the first of the LDS dwords that count
+    /// each console wave's arrivals (two per console wave: the count, and "gave up").
+    pairs: Option<u32>,
+    /// The console wave (0, 1, ...) of this thread in the group, made in the entry block.
+    cwave: Option<V>,
+    /// With `pairs`: LDS reads and writes since the halves last met in this block, which
+    /// decide whether the next LDS access needs them to meet first.
+    lds_since: (bool, bool),
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -553,6 +562,15 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                         && !name.contains("lane") =>
                 {
                     v.src.clone()
+                }
+                // an LDS read at an address every lane holds alike: one dword for all (the halves
+                // read it in the console's order, which `split_lds` and `lds_meetings` keep)
+                Fields::Ds {
+                    addr: Some(addr),
+                    gds: false,
+                    ..
+                } if (name.starts_with("ds_read_b") || name.starts_with("ds_read2_b")) => {
+                    vec![*addr]
                 }
                 _ => continue,
             };
@@ -962,6 +980,22 @@ fn lds_meetings(p: &crate::ir::Program, st: &Structured, all: &[bool]) -> Option
         }
     }
     if (0..n).any(|r| reads[r] && writes[r]) {
+        if std::env::var_os("VICTORY_WAVE_WHY_LDS").is_some() {
+            for r in (0..n).filter(|&r| reads[r] && writes[r]) {
+                let mut line = String::new();
+                for (b, block) in p.blocks.iter().enumerate().take(n) {
+                    if all[b] || find(&mut region, b) != r {
+                        continue;
+                    }
+                    for i in &block.insts {
+                        if matches!(i.fields, Fields::Ds { .. }) {
+                            line += &format!(" {:#x}:{}", i.machine.offset, i.name());
+                        }
+                    }
+                }
+                eprintln!("WAVE64-LDS region{line}");
+            }
+        }
         return None;
     }
     let mut meet = vec![(false, false); n];
@@ -1028,6 +1062,16 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_pair_meetings`].
+    static PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `VICTORY_WAVE_WHY=1`: the first reason line of the program being emitted ([`take_why`]).
+    static LAST_WHY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `VICTORY_WAVE_WHY=1`: the first "why 64 lanes" line the lowering on this thread printed
+/// since the last call, which it forgets.
+pub(super) fn take_why() -> Option<String> {
+    LAST_WHY.take()
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -1065,6 +1109,26 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     LOCAL_WAVES.set(was);
     r
+}
+
+/// Runs `f` with console wave64 programs on 32-lane hosts lowered so that the two host waves of
+/// a console wave meet by themselves where the translation makes them meet (an exchange, an
+/// LDS access): each lane counts its arrival in an LDS dword of its console wave and waits
+/// until all 64 lanes have arrived ([`Lower::pair_meet`]), instead of a group barrier, which
+/// waits for every wave of the group. So the console waves of a group may go different ways
+/// (branches the console wave takes together, [`crate::structure::structure_wide`]), and no
+/// group barrier stands in code the host compiler cannot see every thread reach. Groups of a
+/// whole number of console waves only (each meeting counts 64 lanes).
+pub(super) fn with_pair_meetings<R>(f: impl FnOnce() -> R) -> R {
+    let was = PAIRS.replace(true);
+    let r = f();
+    PAIRS.set(was);
+    r
+}
+
+/// Whether [`with_pair_meetings`] is in force on this thread.
+pub(super) fn pair_meetings() -> bool {
+    PAIRS.get()
 }
 
 /// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
@@ -1352,6 +1416,8 @@ impl<'a> Lower<'a> {
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
+        // the halves of a console wave meet by themselves (`with_pair_meetings`)
+        let mut pairs: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1471,13 +1537,31 @@ impl<'a> Lower<'a> {
                         }
                     }
                     why.sort_unstable();
-                    eprintln!("WAVE64-WHY group={group} lds={} [{}]", s.lds_dwords > 0, why.join(", "));
+                    let line = format!(
+                        "group={group} lds={} [{}]",
+                        s.lds_dwords > 0,
+                        why.join(", ")
+                    );
+                    eprintln!("WAVE64-WHY {line}");
+                    LAST_WHY.with_borrow_mut(|w| {
+                        if w.is_none() {
+                            *w = Some(line);
+                        }
+                    });
                 }
             }
             if wave == 32 && x.native.wave64 {
                 // console threads go to host waves in the order the waves take them (`wave_base`)
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
+                if PAIRS.get()
+                    && group % 64 == 0
+                    && (split_lds || exchange.as_ref().is_some_and(|e| !e.1))
+                {
+                    // the halves of each console wave meet by themselves: two dwords per console wave
+                    pairs = Some(s.lds_dwords);
+                    s.lds_dwords += 2 * (group / 64);
+                }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
@@ -1504,7 +1588,16 @@ impl<'a> Lower<'a> {
                 .iter()
                 .enumerate()
                 .any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)));
-            let all = all_lane_blocks(x.st);
+            // (with the halves meeting by themselves, branches may be taken by each console
+            // wave together: a barrier inside one waits for the group only where every lane
+            // runs it per lane, as without them; elsewhere the halves meet by themselves)
+            let all = if pairs.is_some() {
+                crate::structure::structure(p)
+                    .ok()
+                    .and_then(|st| all_lane_blocks(&st))
+            } else {
+                all_lane_blocks(x.st)
+            };
             (0..p.blocks.len())
                 .filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier"))
                 .filter(|&b| {
@@ -1642,6 +1735,9 @@ impl<'a> Lower<'a> {
             wave_base: None,
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
                 if db_shader_control & 1 << 16 != 0),
+            pairs,
+            cwave: None,
+            lds_since: (true, true),
             flat: None,
             no_barrier,
             fence_only,
@@ -2334,6 +2430,8 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
+            // (what came before this block is not followed)
+            self.lds_since = (true, true);
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -4045,6 +4143,23 @@ impl<'a> Lower<'a> {
         let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
         self.s.m.store(e, ptr, zero);
+        if let Some(first) = self.pairs {
+            // the meeting counts of the console waves (two dwords each: thread t zeroes t / 32)
+            let flat = self.s.op(
+                e,
+                "flattenedThreadIdInGroup.i32",
+                Attr::ReadNone,
+                i32t,
+                96,
+                &[],
+            );
+            let five = self.s.m.i32(5);
+            let at = self.s.m.bin(e, Bin::LShr, flat, five);
+            let base = self.s.m.i32(first);
+            let at = self.s.m.bin(e, Bin::Add, at, base);
+            let ptr = self.s.m.element(e, lds, at);
+            self.s.m.store(e, ptr, zero);
+        }
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
@@ -4093,11 +4208,93 @@ impl<'a> Lower<'a> {
         cl
     }
 
-    /// A group barrier with an LDS fence in `block`.
+    /// A group barrier with an LDS fence in `block`; with `pairs` (outside the entry block),
+    /// the two host waves of this thread's console wave meet by themselves ([`Self::pair_meet`]).
     fn group_sync(&mut self, block: usize) {
+        if let Some(first) = self.pairs
+            && block != self.s.entry
+        {
+            self.pair_meet(block, first);
+            return;
+        }
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// The console wave of this thread in the group (its console thread over 64), made in the
+    /// entry block.
+    fn console_wave(&mut self) -> V {
+        if let Some(v) = self.cwave {
+            return v;
+        }
+        let e = self.s.entry;
+        let thread = self.console_thread();
+        let six = self.s.m.i32(6);
+        let w = self.s.m.bin(e, Bin::LShr, thread, six);
+        self.cwave = Some(w);
+        w
+    }
+
+    /// The two host waves of this thread's console wave meet in `at` (a meeting of 64 lanes,
+    /// [`with_pair_meetings`]): with an LDS fence, each lane adds 1 to its console wave's count
+    /// and waits until the count has reached the next multiple of 64, then fences again. What
+    /// either half wrote to LDS before is seen by both after.
+    /// The wait is bounded: a console wave whose lanes do not all arrive (which the forms that
+    /// use this rule out) goes on after `SPINS` reads and from then on waits at no meeting (a
+    /// second dword says so), rather than hang the host GPU.
+    /// The code after the meeting goes on in `at` as before; the wait loop is put in when the
+    /// module is finished ([`super::bitcode::Module::cut`]).
+    fn pair_meet(&mut self, at: usize, first: u32) {
+        const SPINS: u32 = 1 << 14;
+        let void = self.s.t.void;
+        let fence = self.s.m.i32(8);
+        self.s
+            .op(at, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        if at == self.cur {
+            self.lds_since = (false, false);
+        }
+        if super::group_sync() == 0 {
+            return; // the fence alone (`VICTORY_GROUP_SYNC=0`)
+        }
+        let i32t = self.s.t.i32;
+        let w = self.console_wave();
+        let lds = self.s.lds();
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let base = self.s.m.i32(first);
+        let twice = self.s.m.bin(at, Bin::Shl, w, one);
+        let ci = self.s.m.bin(at, Bin::Add, base, twice);
+        let fi = self.s.m.bin(at, Bin::Add, ci, one);
+        let count = self.s.m.element(at, lds, ci);
+        let gave_up = self.s.m.element(at, lds, fi);
+        let old = self.s.m.atomic(at, Rmw::Add, count, one);
+        let (mask, k64) = (self.s.m.i32(!63), self.s.m.i32(64));
+        let floor = self.s.m.bin(at, Bin::And, old, mask);
+        let target = self.s.m.bin(at, Bin::Add, floor, k64);
+        let (wait, rest) = (self.s.m.new_block(), self.s.m.new_block());
+        let n = self.s.m.phi(wait, i32t);
+        let now = self.s.m.atomic(wait, Rmw::Or, count, zero);
+        let gone = self.s.m.atomic(wait, Rmw::Or, gave_up, zero);
+        // (the count wraps: compared as the distance to the target)
+        let ahead = self.s.m.bin(wait, Bin::Sub, now, target);
+        let done = self.s.m.cmp(wait, pred::SGE, ahead, zero);
+        let n1 = self.s.m.bin(wait, Bin::Add, n, one);
+        let spins = self.s.m.i32(SPINS);
+        let late = self.s.m.cmp(wait, pred::IUGE, n1, spins);
+        let given = self.s.m.cmp(wait, pred::NE, gone, zero);
+        let stop = self.s.m.bin(wait, Bin::Or, done, late);
+        let stop = self.s.m.bin(wait, Bin::Or, stop, given);
+        self.s.m.terminate(wait, Term::CondBr(stop, rest, wait));
+        self.s.m.set_phi(n, vec![(zero, at), (n1, wait)]);
+        self.s.m.cut(at, wait, &[n], rest);
+        // a wait that ran out says so for good
+        let t = self.s.m.bool(true);
+        let not_done = self.s.m.bin(rest, Bin::Xor, done, t);
+        let ran_out = self.s.m.bin(rest, Bin::And, late, not_done);
+        let flag = self.s.m.cast(rest, Cast::ZExt, ran_out, i32t);
+        self.s.m.atomic(rest, Rmw::Or, gave_up, flag);
+        self.s
+            .op(rest, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -5318,9 +5515,24 @@ impl<'a> Lower<'a> {
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
-            let mode = self.s.m.i32(meeting_mode());
-            let void = self.s.t.void;
-            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            if self.pairs.is_some() {
+                // (meeting by themselves: only where an access since the last meeting in this
+                // block could be out of order with this one; a read after reads needs none)
+                let reads = name.starts_with("ds_read") || name.contains("_rtn_");
+                let writes = !name.starts_with("ds_read");
+                let (r, w) = self.lds_since;
+                if writes && (r || w) || reads && w {
+                    let c = self.cur;
+                    self.group_sync(c);
+                }
+                self.lds_since.0 |= reads;
+                self.lds_since.1 |= writes;
+            } else {
+                let mode = self.s.m.i32(meeting_mode());
+                let void = self.s.t.void;
+                self.s
+                    .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            }
         }
         let r = match &inst.fields {
             Fields::Sop { .. } => self.sop(inst),
@@ -5344,6 +5556,15 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                if self.pairs.is_some()
+                    && self.fence_only.contains(&b)
+                    && all_lane_blocks(self.x.st)
+                        .is_some_and(|all| all.get(b).copied().unwrap_or(false))
+                {
+                    // (a barrier the group does not wait at: its console wave's halves still meet)
+                    let c = self.cur;
+                    self.group_sync(c);
+                }
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -5382,9 +5603,8 @@ impl<'a> Lower<'a> {
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
-        let mode = self.s.m.i32(meeting_mode());
-        let void = self.s.t.void;
-        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let c = self.cur;
+        self.group_sync(c);
     }
 
     /// Whether `v` is a register no program reads as a number: a descriptor dword without

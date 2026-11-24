@@ -814,6 +814,13 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                     *counter(t, p.stage, 0) += 1;
                     match emit::emit(container, &p, &program, &s, &i, &r) {
                         Ok(shader) => {
+                            // (a program still asking for 64-lane waves on a 32-lane host)
+                            if let Some(why) = emit::last_wave64()
+                                && t.list
+                                && emit::host_max_wave() == 32
+                            {
+                                t.lines.push(format!("{}  WAVE64 {why}", label()));
+                            }
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
                             check(shader, t, checks, label);

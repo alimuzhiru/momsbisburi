@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub mod census;
 pub mod opt;
@@ -229,6 +229,21 @@ pub(crate) struct Module {
     /// Structures chosen between by a condition: `(cond, other)` by the
     /// one taken where `cond` holds. [`Module::extract`] chooses the field.
     pub chosen: HashMap<V, (V, V)>,
+    /// Blocks cut where code waits in a loop ([`Module::cut`]), in the order cut.
+    cuts: Vec<Cut>,
+}
+
+/// See [`Module::cut`].
+#[derive(Debug, Clone)]
+struct Cut {
+    block: usize,
+    /// The length of the block's body where it is cut.
+    at: usize,
+    /// The loop entered there and its phis (which keep `block` as the way in).
+    next: usize,
+    own: Vec<u32>,
+    /// The block the rest of `block` goes to.
+    rest: usize,
 }
 
 impl Module {
@@ -508,6 +523,59 @@ impl Module {
     }
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Ends what `block` holds so far with a jump to `next` (a loop entered there, whose phis
+    /// `own` name `block` as the way in). Whatever `block` gets after this, and its
+    /// terminator, run in `rest` (a new block, after anything already put there) once the
+    /// loop leaves to it: code may go on being added to `block` as if it were not cut, and
+    /// phis that name `block` as a way in name `rest`. Applied by [`Module::apply_cuts`].
+    pub fn cut(&mut self, block: usize, next: usize, own: &[V], rest: usize) {
+        let own = own
+            .iter()
+            .map(|v| match v {
+                V::Inst(i) => *i,
+                _ => panic!("a loop phi that is not an instruction"),
+            })
+            .collect();
+        let at = self.blocks[block].body.len();
+        self.cuts.push(Cut {
+            block,
+            at,
+            next,
+            own,
+            rest,
+        });
+    }
+
+    /// Applies the cuts [`Module::cut`] recorded: the last cut of a block first, so that each
+    /// moves what follows it (up to the next cut) and the block's terminator of the moment.
+    pub fn apply_cuts(&mut self) {
+        let cuts = std::mem::take(&mut self.cuts);
+        for k in (0..cuts.len()).rev() {
+            let c = &cuts[k];
+            let moved: Vec<u32> = self.blocks[c.block].body.drain(c.at..).collect();
+            self.blocks[c.rest].body.extend(moved);
+            let term = self.blocks[c.block].term.replace(Term::Br(c.next));
+            self.blocks[c.rest].term = term;
+            // the loops of this cut and the earlier cuts of the block are entered from it
+            let keep: HashSet<u32> = cuts[..=k]
+                .iter()
+                .filter(|e| e.block == c.block)
+                .flat_map(|e| e.own.iter().copied())
+                .collect();
+            for (i, inst) in self.insts.iter_mut().enumerate() {
+                if let Op::Phi(incoming) = &mut inst.op
+                    && !keep.contains(&(i as u32))
+                {
+                    for x in incoming.iter_mut() {
+                        if x.1 == c.block {
+                            x.1 = c.rest;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn md_str(&mut self, s: &str) -> Md {

@@ -63,9 +63,19 @@ shaders and emulates the one instruction.
 
 ## Known gaps
 
-- With `VICTORY_BVH_BUILDER=1` the builder still stays off in a real run: a few
-  of its pipelines are refused by the host (they still ask for 64-lane waves on
-  a 32-lane GPU) or do not translate.
+- With `VICTORY_BVH_BUILDER=1` the builder stayed off in earlier runs: a few of
+  its pipelines were refused by the host or did not translate. Offline, on a
+  32-lane GPU (`VICTORY_HOST_WAVE=32 victory translate --pipelines
+  XboxBvhBuilder.dll`), all 52 builder programs now translate and make host
+  pipelines (the last three, prefix sums that read a running total from LDS
+  with `v_readfirstlane` inside a loop not every lane runs, needed that read
+  taken as one every lane holds alike). Not yet tried in a game run.
+- Programs written for 64-lane waves whose LDS traffic between the two 32-lane
+  halves of a console wave sits in code only some lanes run now take the
+  branches around it as the console wave does and let the two halves meet by
+  themselves (a bounded wait on an LDS count, `lower::with_pair_meetings`)
+  instead of asking the host for 64-lane waves. `VICTORY_WAVE_PAIRS=0` turns
+  this off. Not yet tried in a game run.
 - Five shadow-mask trace programs do not translate yet.
 - An access to a title page that has no host copy is lost (a read gives zero, a
   store is dropped).
