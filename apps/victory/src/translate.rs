@@ -158,6 +158,7 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    only: Option<&str>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // `VICTORY_HOST_MAX_WAVE=32`: translate as for a host whose waves have
@@ -199,7 +200,11 @@ pub fn run(
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
+            let mut jobs = sources(&data);
+            if let Some(o) = only {
+                let path = entry.path().display().to_string();
+                jobs.retain(|s| format!("{path}{}", s.label()).contains(o));
+            }
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..threads.min(jobs.len()) {
