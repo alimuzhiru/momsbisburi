@@ -891,6 +891,8 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        #[cfg(feature = "diagnostics")]
+        crate::capture::binding(&p.name);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
@@ -1049,6 +1051,8 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        #[cfg(feature = "diagnostics")]
+        crate::capture::binding("");
         true
     }
 
