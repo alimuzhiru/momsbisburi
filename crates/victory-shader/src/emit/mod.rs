@@ -24,9 +24,9 @@
 //!   [`HostShader::static_samplers`] (the same decoded into a D3D12 static
 //!   sampler description). Comparison sampling (added 2026-11-23): an
 //!   immediate sampler it uses has a comparison filter there (bit 0x80);
-//!   a heap sampler it uses must be a comparison sampler on the host. One
-//!   of two immediate samplers chosen by uniform control flow takes two
-//!   entries; the sampling runs with both and the result is chosen.
+//!   a heap sampler it uses must be a comparison sampler on the host.
+//!   Immediate samplers (and heap ones) chosen by uniform control flow take
+//!   an entry each; the sampling runs with each and the result is chosen.
 //! * **Root CBVs and root SRVs** (raw buffers) as root descriptors
 //!   `b<i>` / `t<i>` in [`ROOT_CBV_SPACE`], `i` the title's root parameter
 //!   index ([`HostShader::root_cbvs`], [`HostShader::root_srvs`]); the

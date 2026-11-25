@@ -7465,23 +7465,8 @@ impl<'a> Lower<'a> {
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
-                let words: [u32; 4] = words
-                    .get(..4)
-                    .and_then(|w| w.try_into().ok())
-                    .ok_or("a sampler constant")?;
-                let n = match self.samplers.iter().position(|w| *w == words) {
-                    Some(n) => n,
-                    None => {
-                        self.samplers.push(words);
-                        self.samplers.len() - 1
-                    }
-                };
-                if props.0 & 0x8000 != 0 {
-                    // shortcut: one sampler used with and without comparison
-                    // would need two static samplers; it becomes a comparison one.
-                    self.s.cmp_samplers |= 1 << n;
-                }
-                Ok(self.s.sampler_handle(self.cur, n as u32))
+                let n = self.register_sampler(words, props.0 & 0x8000 != 0)?;
+                Ok(self.s.sampler_handle(self.cur, n))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { address, .. } => {
@@ -7518,53 +7503,39 @@ impl<'a> Lower<'a> {
                     _ => Err("a typed root view"),
                 }
             }
-            Source::Phi { block, args }
-                if sampler && matches!(args[..], [Source::Constant(_), Source::Constant(_)]) =>
+            Source::Phi { .. } | Source::Select { .. }
+                if sampler && src.leaves().iter().any(|l| matches!(l, Source::Constant(_))) =>
             {
-                // One of two immediate samplers, chosen by uniform control
-                // flow: what reads it runs with both, the edge taken picks
-                // the result (static samplers cannot be indexed).
-                let [a, b] = &args[..] else {
-                    unreachable!()
+                // Immediate samplers (and maybe heap ones) chosen by uniform
+                // control flow: static samplers cannot be indexed, so what
+                // reads the handle runs with each and the result is chosen
+                // by a uniform tag (VastyViz's fork, a9895237).
+                let mut statics = Vec::new();
+                let (tag, heap) = self.sampler_tag(src, props.0 & 0x8000 != 0, &mut statics, 8)?;
+                let c = self.cur;
+                let Some(&n0) = statics.first() else {
+                    return Err("a descriptor chosen by control flow");
                 };
-                let ha = self.handle(site, a, sampler, props)?;
-                let hb = self.handle(site, b, sampler, props)?;
-                let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
-                let mut incoming = Vec::new();
-                for (j, &q) in self.x.p.blocks[*block].preds.iter().enumerate() {
-                    if self.block[q].is_none() {
-                        continue;
-                    }
-                    let tail = self.tail[q].ok_or("a descriptor chosen by control flow")?;
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    incoming.push((self.s.m.bool(j == 0), at));
+                let first = self.s.sampler_handle(c, n0);
+                let mut alternatives = Vec::new();
+                for (k, &n) in statics.iter().enumerate().skip(1) {
+                    let h = self.s.sampler_handle(c, n);
+                    let k = self.s.m.i32(k as u32);
+                    alternatives.push((self.s.m.cmp(c, pred::EQ, tag, k), h));
                 }
-                let phi = self.s.m.phi(join, self.s.t.i1);
-                self.s.m.set_phi(phi, incoming);
-                self.s.sampler_choices.push((ha, hb, phi));
-                Ok(ha)
+                if let Some(index) = heap {
+                    let h = self.s.heap_handle(c, index, true, false, props);
+                    let k = self.s.m.i32(u32::MAX);
+                    alternatives.push((self.s.m.cmp(c, pred::EQ, tag, k), h));
+                }
+                if !alternatives.is_empty() {
+                    self.s.sampler_choices.push((first, alternatives));
+                }
+                Ok(first)
             }
-            Source::Phi { block, args } => {
+            Source::Phi { .. } | Source::Select { .. } => {
                 let _ = site;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                Ok(self.s.heap_handle(self.cur, phi, sampler, false, props))
-            }
-            Source::Select { scc, args } => {
-                // The heap index of each choice, picked by SCC (uniform).
-                let [
-                    Source::Loaded { load: a, first: fa },
-                    Source::Loaded { load: b, first: fb },
-                ] = args[..]
-                else {
-                    return Err("a descriptor chosen by a condition");
-                };
-                let cond = match self.get(*scc)? {
-                    Val::Bit(x) => x,
-                    _ => return Err("SCC without a value"),
-                };
-                let set = self.heap_index(a, fa, sampler)?;
-                let clear = self.heap_index(b, fb, sampler)?;
-                let index = self.s.m.select(self.cur, cond, set, clear);
+                let index = self.uniform_heap_index(src, sampler, 8)?;
                 Ok(self.s.heap_handle(self.cur, index, sampler, false, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
@@ -7577,45 +7548,154 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The heap index a descriptor phi picks. Each predecessor computes its
-    /// heap index at its end and the join picks one with a phi; a
-    /// predecessor whose descriptor is itself chosen by control flow (a
-    /// phi of an earlier join, which dominates it) gives that join's phi,
-    /// at most `depth` joins deep.
-    fn descriptor_phi(
-        &mut self,
-        block: usize,
-        args: &[Source],
-        sampler: bool,
-        depth: u32,
-    ) -> Result<V, Why> {
-        const WHY: Why = "a descriptor chosen by control flow";
-        let p = self.x.p;
-        let mut incoming = Vec::new();
-        for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
-            if self.block[q].is_none() {
-                continue;
+    /// The static sampler (index in `SAMPLER_SPACE`) of an immediate
+    /// sampler descriptor, registered on first use.
+    fn register_sampler(&mut self, words: &[u32], cmp: bool) -> Result<u32, Why> {
+        let words: [u32; 4] = words
+            .get(..4)
+            .and_then(|w| w.try_into().ok())
+            .ok_or("a sampler constant")?;
+        let n = match self.samplers.iter().position(|w| *w == words) {
+            Some(n) => n,
+            None => {
+                self.samplers.push(words);
+                self.samplers.len() - 1
             }
-            let tail = self.tail[q].ok_or(WHY)?;
-            let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
-            let index = match arg {
-                Source::Loaded { load, first } => {
-                    let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
-                    self.cur = here;
-                    index?
-                }
-                Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
-                }
-                _ => return Err(WHY),
-            };
-            incoming.push((index, at));
+        };
+        if cmp {
+            // shortcut: one sampler used with and without comparison
+            // would need two static samplers; it becomes a comparison one.
+            self.s.cmp_samplers |= 1 << n;
         }
-        let join = self.block[block].ok_or(WHY)?;
-        let phi = self.s.m.phi(join, self.s.t.i32);
-        self.s.m.set_phi(phi, incoming);
-        Ok(phi)
+        Ok(n as u32)
+    }
+
+    /// A uniform sampler `Phi`/`Select` tree with immediate samplers among
+    /// its leaves: `(tag, heap index)`, the tag `k` picking static sampler
+    /// `statics[k]` and `u32::MAX` the heap sampler at the heap index
+    /// (VastyViz's fork, a9895237).
+    fn sampler_tag(
+        &mut self,
+        src: &Source,
+        cmp: bool,
+        statics: &mut Vec<u32>,
+        depth: u32,
+    ) -> Result<(V, Option<V>), Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        match src {
+            Source::Constant(words) => {
+                let n = self.register_sampler(words, cmp)?;
+                let id = match statics.iter().position(|&x| x == n) {
+                    Some(i) => i,
+                    None => {
+                        statics.push(n);
+                        statics.len() - 1
+                    }
+                };
+                Ok((self.s.m.i32(id as u32), None))
+            }
+            Source::Loaded { load, first } => {
+                let index = self.heap_index(*load, *first, true)?;
+                Ok((self.s.m.i32(u32::MAX), Some(index)))
+            }
+            Source::Phi { block, args } if depth > 0 => {
+                let p = self.x.p;
+                let (mut tags, mut heaps) = (Vec::new(), Vec::new());
+                for (&q, arg) in p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or(WHY)?;
+                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let r = self.sampler_tag(arg, cmp, statics, depth - 1);
+                    self.cur = here;
+                    let (t, h) = r?;
+                    tags.push((t, at));
+                    heaps.push((h, at));
+                }
+                if tags.is_empty() {
+                    return Err(WHY);
+                }
+                let join = self.block[*block].ok_or(WHY)?;
+                let tag = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(tag, tags);
+                let heap = if heaps.iter().any(|h| h.0.is_some()) {
+                    let zero = self.s.m.i32(0);
+                    let incoming = heaps.into_iter().map(|(h, at)| (h.unwrap_or(zero), at)).collect();
+                    let phi = self.s.m.phi(join, self.s.t.i32);
+                    self.s.m.set_phi(phi, incoming);
+                    Some(phi)
+                } else {
+                    None
+                };
+                Ok((tag, heap))
+            }
+            Source::Select { scc, args } if depth > 0 => {
+                let [a, b] = args.as_slice() else {
+                    return Err("a descriptor chosen by a condition");
+                };
+                let cond = match self.get(*scc)? {
+                    Val::Bit(x) => x,
+                    _ => return Err("SCC without a value"),
+                };
+                let (ta, ha) = self.sampler_tag(a, cmp, statics, depth - 1)?;
+                let (tb, hb) = self.sampler_tag(b, cmp, statics, depth - 1)?;
+                let tag = self.s.m.select(self.cur, cond, ta, tb);
+                let heap = match (ha, hb) {
+                    (Some(a), Some(b)) => Some(self.s.m.select(self.cur, cond, a, b)),
+                    (a, b) => a.or(b),
+                };
+                Ok((tag, heap))
+            }
+            _ => Err(WHY),
+        }
+    }
+
+    /// The heap index a uniform descriptor tree (`Loaded`, `Phi`, `Select`)
+    /// picks: each predecessor of a `Phi` computes its heap index at its end
+    /// and the join picks one with a phi; a `Select` picks by SCC (uniform);
+    /// at most `depth` levels deep (VastyViz's fork, a9895237).
+    fn uniform_heap_index(&mut self, src: &Source, sampler: bool, depth: u32) -> Result<V, Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        match src {
+            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
+            Source::Phi { block, args } if depth > 0 => {
+                let p = self.x.p;
+                let mut incoming = Vec::new();
+                for (&q, arg) in p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or(WHY)?;
+                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = self.uniform_heap_index(arg, sampler, depth - 1);
+                    self.cur = here;
+                    incoming.push((index?, at));
+                }
+                if incoming.is_empty() {
+                    return Err(WHY);
+                }
+                let join = self.block[*block].ok_or(WHY)?;
+                let phi = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(phi, incoming);
+                Ok(phi)
+            }
+            Source::Select { scc, args } if depth > 0 => {
+                let [a, b] = args.as_slice() else {
+                    return Err("a descriptor chosen by a condition");
+                };
+                let cond = match self.get(*scc)? {
+                    Val::Bit(x) => x,
+                    _ => return Err("SCC without a value"),
+                };
+                let set = self.uniform_heap_index(a, sampler, depth - 1)?;
+                let clear = self.uniform_heap_index(b, sampler, depth - 1)?;
+                Ok(self.s.m.select(self.cur, cond, set, clear))
+            }
+            _ => Err(WHY),
+        }
     }
 
     /// The bytes per element of the buffer view `src` names, if the program

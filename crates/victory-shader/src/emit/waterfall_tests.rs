@@ -249,3 +249,233 @@ fn lanes_sample_their_own_texture_in_a_waterfall_narrowed_by_v_cmpx() {
         }
     }
 }
+
+/// Lowers and runs a 1-thread compute shader that samples a 2x1 texture at
+/// (u = 1.25, v = 0.5) using `s[8:11]` chosen by `sampler_code` from root
+/// constant `s0` (0 -> WRAP -> texel 0 = 1.0, nonzero -> CLAMP -> texel 1 = 4.0).
+/// (VastyViz's fork, a9895237.)
+fn run_static_sampler_choice(sampler_code: &[u32], want_statics: usize) {
+    let mut words = vec![
+        0xBE84_0301, // s_mov_b32 s4, s1 (view table)
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xBE86_0302, // s_mov_b32 s6, s2 (sampler table)
+        0xBE87_0380, // s_mov_b32 s7, 0
+        (0x3D << 26) | (0x03 << 18) | (12 << 6) | 2,
+        125 << 25, // s_load_dwordx8 s[12:19], s[4:5], 0 (2D SRV)
+        (0x3D << 26) | (0x02 << 18) | (20 << 6) | 2,
+        (125 << 25) | 32, // s_load_dwordx4 s[20:23], s[4:5], 32 (raw UAV)
+        0x7E04_02FF,
+        1.25f32.to_bits(), // v_mov_b32 v2, 1.25
+        0x7E06_02FF,
+        0.5f32.to_bits(), // v_mov_b32 v3, 0.5
+    ];
+    words.extend_from_slice(sampler_code);
+    words.extend_from_slice(&[
+        0xF09C_0F08,
+        0x0043_0C02, // image_sample_lz v[12:15], v[2:3], s[12:19], s[8:11] dmask:0xf 2D
+        (0x38 << 26) | (0x1C << 18),
+        (0x80 << 24) | (5 << 16) | (12 << 8), // buffer_store_dword v12, off, s[20:23], 0
+        0xBF81_0000, // s_endpgm
+    ]);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 1,
+                slot: 1,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 2,
+                slot: 2,
+            },
+        ],
+        used: vec![
+            UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 1,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 1,
+                slot: 1,
+            },
+            UsedResource {
+                kind: ResourceType::Sampler,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 2,
+                slot: 2,
+            },
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 3 << 1,
+            threads: [1, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let lowered = lower::lower(&lower::Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        prims: Vec::new(),
+        mesh_stride: 0,
+    })
+    .expect("lower");
+    assert_eq!(lowered.samplers.len(), want_statics);
+    let static_samplers = lowered
+        .samplers
+        .iter()
+        .copied()
+        .map(super::sampler::StaticSampler::from_words)
+        .collect();
+    let shader = HostShader {
+        stage: HwStage::Cs,
+        dxil: lowered.dxil,
+        user_data: lowered.user_data,
+        samplers: lowered.samplers,
+        static_samplers,
+        root_cbvs: lowered.root_cbvs,
+        root_srvs: lowered.root_srvs,
+        root_uavs: lowered.root_uavs,
+        root_indexed_views: Vec::new(),
+    };
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation failed");
+    }
+    let texels = [[1.0f32, 0.0, 0.0, 1.0], [4.0, 0.0, 0.0, 1.0]];
+    let views = [View::Texture(2, 1, &texels), View::RawUav(1)];
+    let heap_samplers = [D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }];
+    let _one = super::valu_tests::ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let Ok(host) = Host::new(warp) else {
+            continue;
+        };
+        let (root, pso) = host
+            .compute_pipeline(&shader)
+            .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        for (cond, want) in [(0u32, 1.0f32), (1u32, 4.0f32)] {
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => cond,
+                    (RootType::Table, 1 | 2) => 0,
+                    other => panic!("unexpected user data {other:?}"),
+                };
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &views,
+                        samplers: &heap_samplers,
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            let got = f32::from_bits(out[0][0]);
+            assert_eq!(got, want, "{label}: cond={cond}");
+        }
+        ran += 1;
+    }
+    assert!(ran > 0, "no SM 6.6 device available");
+}
+
+#[test]
+fn static_samplers_chosen_by_control_flow_and_select_sample_correctly() {
+    // Source::Phi between static WRAP ([0,0,0,0]) and static CLAMP ([0x92,0,0,0]).
+    run_static_sampler_choice(
+        &[
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xBE8A_0380, // s_mov_b32 s10, 0
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            0xBE88_03FF,
+            0x0000_0092, // s_mov_b32 s8, 0x92 (CLAMP)
+            0xBF82_0001, // s_branch +1
+            0xBE88_0380, // s_mov_b32 s8, 0 (WRAP)
+        ],
+        2,
+    );
+    // Source::Select (s_cselect_b32) between static WRAP and static CLAMP.
+    run_static_sampler_choice(
+        &[
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xBE8A_0380, // s_mov_b32 s10, 0
+            0xBE8B_0380, // s_mov_b32 s11, 0
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0x8000_0000 | (0x0A << 23) | (8 << 16) | (0xFF << 8) | 0x80,
+            0x0000_0092, // s_cselect_b32 s8, 0, 0x92
+        ],
+        2,
+    );
+    // Mixed Source::Phi between static WRAP and heap CLAMP (s_load_dwordx4 from s[6:7]).
+    run_static_sampler_choice(
+        &[
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0xBF85_0003, // s_cbranch_scc1 +3
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | 3,
+            125 << 25,   // s_load_dwordx4 s[8:11], s[6:7], 0 (heap CLAMP)
+            0xBF82_0004, // s_branch +4
+            0xBE88_0380, // s_mov_b32 s8, 0 (static WRAP)
+            0xBE89_0380, // s_mov_b32 s9, 0
+            0xBE8A_0380, // s_mov_b32 s10, 0
+            0xBE8B_0380, // s_mov_b32 s11, 0
+        ],
+        1,
+    );
+}

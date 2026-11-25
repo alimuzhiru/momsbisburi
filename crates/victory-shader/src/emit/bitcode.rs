@@ -231,9 +231,10 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
-    /// Structures chosen between by a condition: `(cond, other)` by the
-    /// one taken where `cond` holds. [`Module::extract`] chooses the field.
-    pub chosen: HashMap<V, (V, V)>,
+    /// Structures chosen between by conditions: `(cond, other)` pairs by
+    /// the one taken where none of the conditions holds; `other` is taken
+    /// where its `cond` holds. [`Module::extract`] chooses the field.
+    pub chosen: HashMap<V, Vec<(V, V)>>,
     /// Blocks cut where code waits in a loop ([`Module::cut`]), in the order cut.
     cuts: Vec<Cut>,
 }
@@ -460,14 +461,12 @@ impl Module {
             TypeDef::Array(_, t) => *t,
             t => panic!("extractvalue from {t:?}"),
         };
-        let x = self.push(block, ty, Op::Extract(agg, index));
-        match self.chosen.get(&agg).copied() {
-            Some((cond, other)) => {
-                let y = self.push(block, ty, Op::Extract(other, index));
-                self.select(block, cond, x, y)
-            }
-            None => x,
+        let mut x = self.push(block, ty, Op::Extract(agg, index));
+        for (cond, other) in self.chosen.get(&agg).cloned().unwrap_or_default() {
+            let y = self.push(block, ty, Op::Extract(other, index));
+            x = self.select(block, cond, y, x);
         }
+        x
     }
     pub fn call(&mut self, block: usize, f: V, args: Vec<V>) -> V {
         let V::Func(i) = f else {
