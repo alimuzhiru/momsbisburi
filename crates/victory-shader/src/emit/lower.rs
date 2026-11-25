@@ -2605,10 +2605,14 @@ impl<'a> Lower<'a> {
                         Val::I32(self.s.m.i32(0))
                     }
                     // The ordered section's collision id, and (`operand`) the
-                    // id of the last wave that left it: 0, so no wave waits;
-                    // the host's rasterizer-ordered views order the accesses.
+                    // id of the last wave that left it (0): overlap bit 31
+                    // clear, so no wave waits, and wave id 1 != collision id
+                    // 0, so the wrap-around wait test (`wave_id + ~collision_id
+                    // <u exiting + ~collision_id`) exits at once too; the
+                    // host's rasterizer-ordered views order the accesses
+                    // (VastyViz's fork, e54d509d).
                     None if self.pops && self.x.io.initialized_sgprs == Some(n + 1) => {
-                        Val::I32(self.s.m.i32(0))
+                        Val::I32(self.s.m.i32(1 << 16))
                     }
                     None => Val::Missing("a hardware SGPR input"),
                 },
@@ -7419,7 +7423,7 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
-        let props = if self.pops && props.0 & 0x1000 != 0 {
+        let props = if self.pops && props.0 & 0x1000 != 0 && !matches!(src, Source::Built { .. }) {
             self.s.flags |= flags::ROVS;
             (props.0 | 0x2000, props.1)
         } else {
