@@ -6528,6 +6528,34 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
+            // A buffer view picked from the resource heap at an index the code computes, read
+            // only for its address (the trace programs take the structure's address out of
+            // it): the host's table gives each slot's view address next to its stride
+            // ([`super::shader::SLOT_STRIDES`]); the stride goes in dword 1's high half as on
+            // the console, the other dwords have no value.
+            if count <= 4
+                && self
+                    .scalar
+                    .get(&site)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|p| p.root == RootType::ResourceHeap)
+                && let Ok((lo, hi)) = self.heap_view_address(site)
+            {
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    match k {
+                        0 => self.write(inst, reg, lo, None),
+                        1 => self.write(inst, reg, hi, None),
+                        _ => {
+                            if let Some(v) = inst.write(reg) {
+                                self.vals.insert(v, Val::Missing(OTHER));
+                                self.stale.insert(v);
+                            }
+                        }
+                    }
+                }
+                return Ok(());
+            }
             if std::env::var_os("VICTORY_DESC_WHY").is_some() {
                 eprintln!(
                     "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
@@ -7030,6 +7058,43 @@ impl<'a> Lower<'a> {
         );
         let x = self.s.m.extract(c, r, 0);
         Ok(self.as_int(x))
+    }
+
+    /// Dwords 0 and 1 of the buffer descriptor the scalar load at `load` reads from the
+    /// resource heap, as the console has them: the view's title address (bits 0-31, then
+    /// 32-47) and its stride in bits 16-29 of dword 1; from the host's table by slot
+    /// ([`super::shader::SLOT_STRIDES`]).
+    fn heap_view_address(&mut self, load: Site) -> Result<(V, V), Why> {
+        let index = self.heap_index(load, 0, false)?;
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
+        let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+        self.s.m.tag(index, Tag::Clamp);
+        let table = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
+        let (iu, four) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        let load_at = |l: &mut Self, at: V, n: u8| {
+            let mask = l.s.m.i8((1u8 << n) - 1);
+            let rt = l.s.t.res_ret;
+            l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, rt, 139, &[table, at, iu, mask, four])
+        };
+        let at = self.s.m.bin(c, Bin::Mul, index, four);
+        let r = load_at(self, at, 1);
+        let stride = self.s.m.extract(c, r, 0);
+        let stride = self.as_int(stride);
+        let eight = self.s.m.i32(8);
+        let at = self.s.m.bin(c, Bin::Mul, index, eight);
+        let past = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT * 4);
+        let at = self.s.m.bin(c, Bin::Add, at, past);
+        let r = load_at(self, at, 3);
+        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let (lo, hi) = (self.as_int(lo), self.as_int(hi));
+        let (k16, low16, k14) = (self.s.m.i32(16), self.s.m.i32(0xFFFF), self.s.m.i32(0x3FFF));
+        let hi = self.s.m.bin(c, Bin::And, hi, low16);
+        let stride = self.s.m.bin(c, Bin::And, stride, k14);
+        let stride = self.s.m.bin(c, Bin::Shl, stride, k16);
+        let hi = self.s.m.bin(c, Bin::Or, hi, stride);
+        Ok((lo, hi))
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.

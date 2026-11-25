@@ -932,7 +932,8 @@ impl HostHeap {
         ));
         let strides = (!sampler)
             .then(|| {
-                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4;
+                // (strides, then two dwords per slot: the title address of its buffer view)
+                let bytes = u64::from(victory_shader::emit::SLOT_STRIDES_COUNT) * 4 * 3;
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 // SAFETY: the buffer's whole mapping; a live buffer.
                 let gpu = unsafe {
@@ -1602,6 +1603,16 @@ impl HostHeap {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
             unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
+            // The view's title address, for code that reads it out of the descriptor
+            // (`victory_shader::emit::SLOT_STRIDES`: the trace programs walk the structure it
+            // names by raw address).
+            let address = view.filter(|_| stride.is_some()).and_then(buffer_range).map_or(0, |r| r.0);
+            let at = victory_shader::emit::SLOT_STRIDES_COUNT as usize + 2 * index as usize;
+            // SAFETY: inside the mapping (three dwords per slot).
+            unsafe {
+                (*data as *mut u32).add(at).write_volatile(address as u32);
+                (*data as *mut u32).add(at + 1).write_volatile((address >> 32) as u32);
+            }
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {

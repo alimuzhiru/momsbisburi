@@ -22,6 +22,9 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// used-resource list only names what tables hold. A shader that has this
 /// root SRV also tells the host that the buffer views of the whole heap
 /// must be ready when it runs, not only those its tables name.
+/// After those dwords, two per slot: the title address of the slot's buffer
+/// view (low dword, then the high one), for code that reads it out of the
+/// descriptor.
 pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
