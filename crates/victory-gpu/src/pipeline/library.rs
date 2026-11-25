@@ -13,6 +13,13 @@
 //!    the workers at creation, during loading. A full list keeps the
 //!    latest run's first.
 //!
+//! 3. The pre-build (`victory translate --cache --pipelines`) lists the
+//!    title pipelines it has put in the library, by the same key, so a
+//!    second pre-build skips them without translating or loading anything.
+//!    The list holds only for the library it was saved with (by its size)
+//!    and for what names the pipelines (the translator, this module and
+//!    `host`).
+//!
 //! Library calls overlap: the host documents the library as safe to use
 //! from several threads ("The pipeline library is thread-safe to use, and
 //! will internally synchronize as necessary", `CreatePipelineLibrary`,
@@ -399,6 +406,9 @@ struct Library {
     /// Stores share it and a save takes it alone: the size the library
     /// asks for must still be its size when it is written out.
     saving: RwLock<()>,
+    /// Title pipelines the pre-build put in the library or found there, by
+    /// key, and whether that list changed since the last save.
+    prebuilt: Mutex<(HashSet<String>, bool)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the library synchronises
@@ -432,6 +442,7 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
 const EARLY_FILE: &str = "early-pipelines.txt";
+const PREBUILT_FILE: &str = "prebuilt-pipelines.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 8192;
 
@@ -470,11 +481,18 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     VIEW[0].store(file.at.Value as usize, Ordering::Relaxed);
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
                 }
+                // The pre-build's list, if it was saved with this library.
+                let prebuilt = DIR
+                    .get()
+                    .and_then(|d| std::fs::read(d.join(PREBUILT_FILE)).ok())
+                    .map(|list| listed(&list, &tag(bytes as u64)))
+                    .unwrap_or_default();
                 return Some(Library {
                     library,
                     _blob: blob,
                     added: AtomicU64::new(0),
                     saving: RwLock::new(()),
+                    prebuilt: Mutex::new((prebuilt, false)),
                 });
             }
             Err(e) => tracing::info!(error = %e, "host pipeline library rejected; starting an empty one"),
@@ -491,7 +509,62 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
         _blob: Blob::None,
         added: AtomicU64::new(0),
         saving: RwLock::new(()),
+        prebuilt: Mutex::new((HashSet::new(), false)),
     })
+}
+
+/// What the pre-build's list holds for: the library (by the size of its
+/// file: the bytes are mapped, and hashing 1.3 GB at each start and save
+/// costs more than a pre-build that finds a pipeline loads it again), and
+/// what names its pipelines (the translation, as the shader cache keys it;
+/// the host descriptions).
+fn tag(library_bytes: u64) -> String {
+    let limit = victory_shader::emit::loop_limit().to_le_bytes();
+    let translator = victory_shader::SOURCE_HASH.as_bytes();
+    let size = library_bytes.to_le_bytes();
+    let mut h = blake3::Hasher::new();
+    for part in [
+        &size[..],
+        translator,
+        include_bytes!("../shader_cache.rs"),
+        &limit,
+        include_bytes!("host.rs"),
+        include_bytes!("library.rs"),
+    ] {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// The pre-build's list as saved: the tag it holds for, then its keys.
+fn list(tag: &str, keys: &HashSet<String>) -> String {
+    let keys = keys.iter().map(String::as_str);
+    std::iter::once(tag).chain(keys).collect::<Vec<_>>().join("\n")
+}
+
+/// The keys of a saved list, if it holds for `tag` (else none).
+fn listed(list: &[u8], tag: &str) -> HashSet<String> {
+    let list = String::from_utf8_lossy(list);
+    let mut lines = list.lines();
+    match lines.next() == Some(tag) {
+        true => lines.map(str::to_owned).collect(),
+        false => HashSet::new(),
+    }
+}
+
+/// Whether the pre-build has the title pipeline `key` in the library.
+pub(crate) fn prebuilt(key: &str) -> bool {
+    library().is_some_and(|l| l.prebuilt.lock().unwrap_or_else(|e| e.into_inner()).0.contains(key))
+}
+
+/// The pre-build has the title pipeline `key` in the library now.
+pub(crate) fn note_prebuilt(key: String) {
+    if let Some(l) = library() {
+        let mut p = l.prebuilt.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = p.0.insert(key);
+        p.1 |= changed;
+    }
 }
 
 /// A pipeline's name in the library: the hash of what its host
@@ -513,6 +586,8 @@ pub(crate) fn pipeline(
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let wide = HSTRING::from(name);
+    #[cfg(feature = "diagnostics")]
+    LAST.set(Some((name.to_owned(), true)));
     let Some(library) = library() else {
         MADE.fetch_add(1, Ordering::Relaxed);
         return create();
@@ -539,6 +614,8 @@ pub(crate) fn pipeline(
         Err(e) => e,
     };
     // Compiled outside any lock: compiles take up to seconds.
+    #[cfg(feature = "diagnostics")]
+    LAST.set(Some((name.to_owned(), false)));
     let pso = {
         let _call = call("make", name);
         create()?
@@ -560,6 +637,14 @@ pub(crate) fn pipeline(
         library.added.fetch_add(1, Ordering::Relaxed);
     }
     Ok(pso)
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// This thread's last pipeline: its name, and whether it was loaded
+    /// (else made), for the pipeline log (diagnostics).
+    pub(crate) static LAST: std::cell::Cell<Option<(String, bool)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -589,7 +674,8 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        let prebuilt_changed = library.prebuilt.lock().unwrap_or_else(|e| e.into_inner()).1;
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 && !prebuilt_changed {
             return;
         }
         if added == 0 {
@@ -624,8 +710,23 @@ pub(crate) fn save(now: bool) {
             )
         });
     }
+    // The pre-build's list, beside the library it holds for (also when a
+    // run adds pipelines).
+    let prebuilt = {
+        let mut p = library.prebuilt.lock().unwrap_or_else(|e| e.into_inner());
+        p.1 = false;
+        let on_disk = match SAVED.load(Ordering::Relaxed) {
+            0 => BLOB.load(Ordering::Relaxed),
+            saved => saved,
+        };
+        (!p.0.is_empty()).then(|| list(&tag(on_disk), &p.0))
+    };
     let written = library_written
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()))
+        .and_then(|()| match &prebuilt {
+            Some(list) => write_atomically(&dir.join(PREBUILT_FILE), list.as_bytes()),
+            None => Ok(()),
+        });
     let (created, distinct) = created();
     let (shaders_cached, shaders_translated) = crate::shader_cache::counts();
     match written {
@@ -732,7 +833,13 @@ fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
     used
 }
 
-/// Whether the title pipeline with `key` was requested in this or an earlier run.
+/// Reads the early list now if not yet, so a save keeps it (a pre-build
+/// asks for no title pipeline).
+pub(crate) fn keep_early_list() {
+    drop(used());
+}
+
+/// Whether the title pipeline with `key` was drawn with in an earlier run.
 pub(crate) fn wanted_early(key: &str) -> bool {
     used().as_ref().is_some_and(|u| u.before.contains(key))
 }
@@ -776,6 +883,16 @@ mod tests {
         assert_eq!(list.len(), EARLY_MAX);
         assert!(used.now.iter().all(|k| list.contains(k)));
         assert_eq!(list.iter().collect::<HashSet<_>>().len(), EARLY_MAX, "no key twice");
+    }
+
+    /// The pre-build's list holds only for the library it was saved with.
+    #[test]
+    fn the_prebuilt_list_holds_for_its_library_only() {
+        let keys: HashSet<String> = ["a".repeat(32), "b".repeat(32)].into();
+        let saved = list(&tag(1234), &keys);
+        assert_eq!(listed(saved.as_bytes(), &tag(1234)), keys);
+        assert!(listed(saved.as_bytes(), &tag(1235)).is_empty());
+        assert!(listed(b"", &tag(1234)).is_empty());
     }
 
     #[test]
