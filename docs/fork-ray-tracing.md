@@ -61,6 +61,23 @@ shaders and emulates the one instruction.
    partly working builder wrote garbage bounds into title memory and crashed
    the title.
 
+## Lighting with the builder off (2026-11-25)
+
+With the builder off (the default) the title's traces walked memory that holds
+no structure, and every ray hit something: lamp light, bounce light and the
+sun's light on interior surfaces were all taken as occluded, and the cell at
+the start of the game was black, its lamps lighting nothing (a run with every
+node test forced to miss, `VICTORY_BVH_MISS=1`, lit it). The node test now asks
+the host whether the structures are built (`USER_BVH_LIVE`: while the builder
+runs; `VICTORY_BVH_LIVE=1/0` forces it) and misses otherwise, as against an
+empty structure: interiors are lit, without ray-traced shadows or occlusion.
+With the builder on, its structures still make every ray hit (the cell black
+again): see below.
+
+The shadow-mask trace programs (`shadowmask:CS_TraceShadowRays_*`) translate:
+the structure's address they read out of a heap-picked descriptor comes from
+the host's per-slot table.
+
 ## Known gaps
 
 - With `VICTORY_BVH_BUILDER=1` the builder stayed off in earlier runs: a few of
