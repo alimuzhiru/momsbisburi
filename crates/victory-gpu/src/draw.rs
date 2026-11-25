@@ -2328,6 +2328,47 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        // The pass that follows the program resolving the indirect light
+        // set a pipeline, a root signature and a heap of its own: the next
+        // `bind` sets the title's again.
+        if self.ambient(list, p) {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [usize::MAX; 2];
+        }
+    }
+
+    /// After a dispatch of `p`: a constant indirect light in place of what
+    /// it wrote, if it is the program that resolves that light and
+    /// `VICTORY_AMBIENT` asks for it ([`crate::ambient`], from Belobug's
+    /// fork of VIctory). Whether the pass was recorded.
+    fn ambient(&self, list: &HostList, p: &HostPipeline) -> bool {
+        let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light) else {
+            return false;
+        };
+        let (slot, offset) = crate::ambient::LIGHT;
+        let light = stage
+            .translated()
+            .used
+            .iter()
+            .find(|u| {
+                u.kind == ResourceType::Uav
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Table(table)) => {
+                    crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+                }
+                _ => None,
+            });
+        match light {
+            Some(View::Unordered(light, ..)) if light != 0 => crate::ambient::raise(list, light as This),
+            _ => {
+                once!("no ambient light: the resolve's light is not where it is looked for");
+                false
+            }
+        }
     }
 
     /// What a draw or dispatch runs, for the device-removed report
