@@ -70,6 +70,13 @@ pub(crate) struct HostHeap {
     /// of a table at an index they compute
     /// (`victory_shader::emit::SLOT_VIEWS`).
     views: Option<(ID3D12Resource, u64, usize)>,
+    /// View heaps with `VICTORY_VIEW_MARKS=1` (`crate::shadow::view_marks`):
+    /// the write-mark entry of every slot, title and dynamic
+    /// (`victory_shader::emit::SLOT_MARKS`, two dwords each), set wherever
+    /// the slot is made ([`HostHeap::keep`]): the page and offset of the
+    /// unordered buffer view there whose writes are marked, `MARK_NONE`
+    /// for anything else. An upload buffer, its GPU address and mapping.
+    marks: Option<(ID3D12Resource, u64, usize)>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -970,6 +977,21 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        // Every slot unmarked (all ones) until a view whose writes are marked
+        // is made there; `SLOT_MARKS_COUNT` slots, as shaders clamp.
+        let marks = (!sampler && victory_shader::emit::view_marks())
+            .then(|| {
+                let bytes = u64::from(victory_shader::emit::SLOT_MARKS_COUNT) * 8;
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                // SAFETY: the buffer's whole mapping; a live buffer.
+                let gpu = unsafe {
+                    std::ptr::write_bytes(data, 0xFF, bytes as usize);
+                    buffer.GetGPUVirtualAddress()
+                };
+                crate::host::name(&buffer, || "write marks by view heap slot (VICTORY_VIEW_MARKS)".to_owned());
+                Some((buffer, gpu, data as usize))
+            })
+            .flatten();
         let h = HostHeap {
             heap,
             cpu,
@@ -986,6 +1008,7 @@ impl HostHeap {
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             views,
+            marks,
             buffers: Mutex::default(),
             changed: Mutex::default(),
             textures: Mutex::default(),
@@ -1475,6 +1498,7 @@ impl HostHeap {
             Some(view) => null_for(&view, self.cpu(index)),
             None => null_view(self.cpu(index)),
         }
+        no_mark();
         self.keep(index, None);
     }
 
@@ -1707,6 +1731,32 @@ impl HostHeap {
         }
     }
 
+    /// Enters slot `index`'s write-mark entry (`victory_shader::emit::
+    /// SLOT_MARKS`): the page and offset of the unordered buffer view
+    /// there ([`crate::shadow::Shadow::mark_entry`]), none for anything
+    /// else.
+    fn set_mark(&self, index: u32, entry: Option<(u32, u32)>) {
+        let Some((_, _, data)) = &self.marks else { return };
+        if index >= victory_shader::emit::SLOT_MARKS_COUNT {
+            return;
+        }
+        let (page, word) = entry.unwrap_or((victory_shader::emit::MARK_NONE, 0));
+        // SAFETY: two dwords of the mapped table, which has two per slot
+        // below `SLOT_MARKS_COUNT`. Shaders may read it meanwhile, as they
+        // read the stride table.
+        unsafe {
+            let at = (*data as *mut u32).add(2 * index as usize);
+            at.write_volatile(page);
+            at.add(1).write_volatile(word);
+        }
+    }
+
+    /// The write-mark table (`VICTORY_VIEW_MARKS=1`), for the root SRV
+    /// `victory_shader::emit::SLOT_MARKS`: the buffer and its GPU address.
+    pub(crate) fn marks(&self) -> Option<(&ID3D12Resource, u64)> {
+        self.marks.as_ref().map(|(buffer, gpu, _)| (buffer, *gpu))
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -1719,6 +1769,7 @@ impl HostHeap {
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
+        no_mark();
         if self.sampler {
             self.null_sampler(index);
         } else {
@@ -1727,8 +1778,11 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Slot `index` now views `resource` (or nothing of the host's).
+    /// Slot `index` now views `resource` (or nothing of the host's). Its
+    /// write-mark entry is the one the [`make`] just run for it left
+    /// (`MARK`), none if no view was made.
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+        self.set_mark(index, MARK.with(std::cell::Cell::take));
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = kept.get_mut(index as usize) {
             // A running submission may still read the old resource through
@@ -1744,6 +1798,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        no_mark();
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1770,6 +1825,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        no_mark();
         null_buffer_view(self.cpu(index));
         self.keep(index, None);
     }
@@ -1779,6 +1835,9 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        // (Root views and title memory by address: their writes are not
+        // marked.)
+        no_mark();
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1809,6 +1868,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        no_mark();
         self.keep(index, None);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1845,6 +1905,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
     /// memory (the list's own, which it holds).
     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
+        no_mark();
         self.keep(index, None);
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -2088,6 +2149,7 @@ impl HostHeap {
             made[index as usize] = if later { 0 } else { key };
             // (Said made only once the descriptor is: see `made_fast`.)
             self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
+            no_mark();
             let kept = if later {
                 None
             } else {
@@ -2667,6 +2729,23 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    // Writes through it mark their pages: the title address of its first
+    // byte (the copy's byte `first` elements in), and a typed view's
+    // element bytes.
+    let unit = if raw {
+        4
+    } else if stride > 0 {
+        u64::from(stride)
+    } else {
+        element
+    };
+    if let Some(entry) = first
+        .checked_mul(unit)
+        .and_then(|byte| shadow.span().0.checked_add(byte))
+        .and_then(|start| shadow.mark_entry(start, element))
+    {
+        MARK.with(|m| m.set(Some(entry)));
+    }
     Some(Some(shadow.buffer.clone()))
 }
 
@@ -2807,9 +2886,22 @@ pub(crate) fn make_view(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<
     make(view, at).flatten()
 }
 
+thread_local! {
+    /// The write-mark entry (`VICTORY_VIEW_MARKS=1`) of the unordered
+    /// buffer view the last [`make`] on this thread made, if its writes are
+    /// marked ([`buffer_uav`]); taken by [`HostHeap::keep`] for the slot.
+    static MARK: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// No write-mark entry for the slot made next (see `MARK`).
+fn no_mark() {
+    MARK.with(|m| m.set(None));
+}
+
 /// Makes the host descriptor for `view` at `at`: the host resource it
 /// views, or `None` if it cannot.
 fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
+    no_mark();
     let host = host()?;
     let device = &host.device;
     match view {

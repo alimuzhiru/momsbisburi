@@ -42,6 +42,31 @@ pub const SLOT_VIEWS_COUNT: u32 = SLOT_STRIDES_COUNT;
 /// Byte stride of a view entry: address low and high, byte length, and stride.
 pub const SLOT_VIEW_BYTES: u32 = 4 * size_of::<u32>() as u32;
 
+/// Write marks (`VICTORY_VIEW_MARKS=1`, [`super::view_marks`]; after
+/// upstream VIctory cd94d35): every store or atomic through an unordered
+/// buffer view of the heap also sets the bit of the 64 KiB title page it
+/// writes in the bitmap [`SLOT_WRITES`]. This root SRV `t<SLOT_MARKS>` in
+/// [`ROOT_CBV_SPACE`] holds, per view-heap slot (clamped below
+/// [`SLOT_MARKS_COUNT`]), two dwords: the title page (address >> 16) of the
+/// view's first byte, [`MARK_NONE`] for a slot whose writes are not marked;
+/// and that byte's offset in its page (bits 0-15) with the bytes of one
+/// element of a typed view (bits 16-31). A write of byte `x` of the view
+/// (its offset in the view: an element times the stride plus the offset;
+/// a typed view's element index times its element bytes) sets the bit of
+/// page `first + ((offset + x) >> 16)`, for the access's first and last
+/// byte.
+pub const SLOT_MARKS: u8 = 251;
+/// Entries of the [`SLOT_MARKS`] table.
+pub const SLOT_MARKS_COUNT: u32 = SLOT_STRIDES_COUNT;
+/// The root UAV `u<SLOT_WRITES>` in [`ROOT_CBV_SPACE`]: the written-pages
+/// bitmap of [`SLOT_MARKS`], a bit per 64 KiB of title address space
+/// ([`MARK_PAGES`] bits); marks past it go to its last bit.
+pub const SLOT_WRITES: u8 = 250;
+/// Bits of the [`SLOT_WRITES`] bitmap: title addresses below 128 GiB.
+pub const MARK_PAGES: u32 = MEMORY_PAGES;
+/// A [`SLOT_MARKS`] entry's page for a slot whose writes are not marked.
+pub const MARK_NONE: u32 = u32::MAX;
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the

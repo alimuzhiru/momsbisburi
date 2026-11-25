@@ -991,12 +991,15 @@ void main() {
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
         let (_hashes, _, hashes_gpu) = warp.shared_buffer(16 * u64::from(PIECES));
         let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(64);
+        // The written-pages bitmap (`VICTORY_VIEW_MARKS`): pages 0-63.
+        let (_written, written_ptr, written_gpu) = warp.shared_buffer(8);
         let content: Vec<u8> = (0..size).map(|i| (i * 31 + i / 251) as u8).collect();
         // SAFETY: the mapping holds `size` bytes.
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
         // One pass over the three pieces; what it left in `differs` (7s
-        // where it stored nothing).
-        let run = |warp: &mut WarpHarness, mode: u32| -> [u32; 3] {
+        // where it stored nothing). `marks`: the title page of piece 0 in
+        // the bitmap, or none.
+        let run_marked = |warp: &mut WarpHarness, mode: u32, marks: u32| -> [u32; 3] {
             // SAFETY: our open list, live buffers, the compare's own root
             // signature; the mappings hold what is read and written.
             unsafe {
@@ -1005,17 +1008,19 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                let constants = [0u32, 0, size as u32, PIECES, 0, mode, marks];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, written_gpu);
                 warp.list.Dispatch(PIECES.div_ceil(64), 1, 1);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
             [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() })
         };
+        let run = |warp: &mut WarpHarness, mode: u32| run_marked(warp, mode, victory_shader::emit::MARK_NONE);
         let at = PIECE + 1234;
         // SAFETY (each): inside the mapping.
         let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
@@ -1038,6 +1043,48 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+        // Marks (`VICTORY_VIEW_MARKS`), piece 0 at title page 10: a change
+        // in the second piece (page 11) is not looked at while its page is
+        // not marked, and the hash stays; marked, it is flagged.
+        // SAFETY (each): the bitmap's mapping holds two dwords.
+        let mark = |bits: u32| unsafe { written_ptr.cast::<u32>().write_volatile(bits) };
+        set(content[at] ^ 0x40);
+        mark(1 << 10);
+        assert_eq!(run_marked(&mut warp, 2, 10), [0, 0, 0]);
+        mark(1 << 11);
+        assert_eq!(run_marked(&mut warp, 2, 10), [0, 1, 0]);
+        assert_eq!(run_marked(&mut warp, 2, 10), [0, 0, 0]);
+        // Mode 3 makes the hashes unknown: with 1 an unknown hash is
+        // flagged once and then holds the piece's.
+        run(&mut warp, 3);
+        mark(0b111 << 10);
+        assert_eq!(run_marked(&mut warp, 1, 10), [1, 1, 1]);
+        assert_eq!(run_marked(&mut warp, 1, 10), [0, 0, 0]);
+        // Mode 4 counts the marked bits of the bitmap's two dwords into
+        // `differs` from byte 0 and clears them.
+        // SAFETY: as above.
+        unsafe { written_ptr.cast::<u32>().add(1).write_volatile(0b1001) };
+        // SAFETY: our open list and live buffers, as in `run_marked`.
+        unsafe {
+            warp.list.SetComputeRootSignature(&compare.root);
+            warp.list.SetPipelineState(&compare.pso);
+            let constants = [0u32, 0, 0, 2, 0, 4, 0];
+            warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+            warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+            warp.list.SetComputeRootUnorderedAccessView(4, written_gpu);
+            warp.list.Dispatch(1, 1, 1);
+        }
+        warp.submit_and_wait();
+        // SAFETY: as above.
+        let (count, left) = unsafe {
+            (
+                differs_ptr.cast::<u32>().read_volatile(),
+                [0, 1].map(|i| written_ptr.cast::<u32>().add(i).read_volatile()),
+            )
+        };
+        assert_eq!((count, left), (5, [0, 0]), "3 + 2 marked pages counted, the bitmap cleared");
     }
 
     /// The fetch inside flights (`crate::host::CARD_FETCH`), on the software
@@ -1079,11 +1126,13 @@ void main() {
             unsafe {
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, SKEW, size as u32, pieces, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                let constants = [0u32, SKEW, size as u32, pieces, 0, mode, victory_shader::emit::MARK_NONE];
+                warp.list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                // (the bitmap: never read without marks)
+                warp.list.SetComputeRootUnorderedAccessView(4, differs_gpu);
                 warp.list.Dispatch(1, 1, 1);
                 if mode == 2 {
                     warp.list.ResourceBarrier(&[uav_barrier()]);

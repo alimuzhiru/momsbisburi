@@ -101,6 +101,55 @@ struct Card {
     sent: Mutex<Vec<(usize, usize, u64)>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// With [`view_marks`]: shader writes to the copy were declared some
+    /// time without marks (a root view, title memory by address, a clear),
+    /// so its pieces' hashes are kept exact: the ranges sent up are hashed
+    /// again. Until then they are only made unknown (`Host::card_before`).
+    exact: std::sync::atomic::AtomicBool,
+}
+
+/// Whether shaders mark the 64 KiB title pages they write through
+/// unordered buffer views (`VICTORY_VIEW_MARKS=1`; off by default; ported
+/// from upstream VIctory cd94d35 and 940d32f): the translator's switch
+/// (`victory_shader::emit::view_marks`), which the host follows. Every
+/// translated store or atomic through such a view sets the bit of the page
+/// it writes in one bitmap of the whole title address space, in the card's
+/// memory ([`view_writes`]); each view-heap slot says which page its view
+/// starts at (`crate::descriptor::host`, `SLOT_MARKS`).
+///
+/// For copies in the card's memory ([`cards`]) the compare after a
+/// submission's lists then hashes only the marked pieces of the declared
+/// ranges of a copy whose writes in that submission were all declared
+/// through such views (`Host::card_before`); the rest are taken as
+/// unchanged, which they are. Upstream compared on the CPU, where its
+/// snapshots of the declared ranges were 0.45-0.7 s of a 1.5 s frame; here
+/// the card hashes every declared piece after each submission ("compare
+/// lists") and hashes again every piece sent up before it ("send-and-hash
+/// lists"). A copy written only through marked views is not hashed again
+/// after a send: its pieces' hashes are made unknown, and a marked piece
+/// with an unknown hash is fetched and merged as one that differs (the
+/// merge compares bytes, so nothing is lost), after which the compare keeps
+/// its hash.
+///
+/// Copies in the PC's memory keep their snapshots and compares, as before.
+pub(crate) fn view_marks() -> bool {
+    cards() && victory_shader::emit::view_marks()
+}
+
+/// The written-pages bitmap of [`view_marks`] (`victory_shader::emit::
+/// SLOT_WRITES`): a buffer in the card's memory of a bit per 64 KiB of
+/// title address space, zeroed when made and by the compare that reads it
+/// (`Host::card_before`). Made on first use; `None` without a host or
+/// memory.
+pub(crate) fn view_writes() -> Option<&'static ID3D12Resource> {
+    static BITMAP: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    BITMAP
+        .get_or_init(|| {
+            let buffer = host()?.uav_buffer(u64::from(victory_shader::emit::MARK_PAGES / 8))?;
+            crate::host::name(&buffer, || "pages written through views (VICTORY_VIEW_MARKS)".into());
+            Some(buffer)
+        })
+        .as_ref()
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -2341,7 +2390,12 @@ impl Shadow {
     /// shortcut: what shaders wrote is found by keeping the range's bytes
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
-    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    ///
+    /// `marked`: the shaders are translated ones that mark the pages they
+    /// write through this copy's views ([`view_marks`]); the compare of a
+    /// copy in the card's memory then looks only at marked pages when every
+    /// write declared for it in the submission is marked.
+    pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, marked: bool) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -2351,7 +2405,7 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
-        list.defer_gpu_write(self, address as usize, len as usize);
+        list.defer_gpu_write(self, address as usize, len as usize, marked && self.marked());
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -3167,6 +3221,46 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Whether writes through unordered views of this copy mark their pages
+    /// ([`view_marks`]): a copy in the card's memory, inside the bitmap.
+    pub(crate) fn marked(&self) -> bool {
+        view_marks()
+            && self.card.is_some()
+            && self.place.is_none()
+            && (self.start + self.len.max(1) - 1) >> 16 < u64::from(victory_shader::emit::MARK_PAGES - 1)
+    }
+
+    /// The `SLOT_MARKS` entry (`victory_shader::emit`) of an unordered
+    /// buffer view of this copy whose first byte is at title address
+    /// `start`, of elements of `element` bytes (a typed view's; the others'
+    /// do not matter): the page of that byte, and its offset in the page
+    /// with the element bytes above. `None` where writes are not marked.
+    pub(crate) fn mark_entry(&self, start: u64, element: u64) -> Option<(u32, u32)> {
+        if !self.marked() || start < self.start || start >= self.start + self.len.max(1) {
+            return None;
+        }
+        Some(((start >> 16) as u32, (start & 0xFFFF) as u32 | (element.min(0xFFFF) as u32) << 16))
+    }
+
+    /// The title page of the copy's first byte, for the compare's look at
+    /// the bitmap (piece `i` of the copy is page `page + i`); `MARK_NONE`
+    /// if its writes are not marked.
+    pub(crate) fn mark_page0(&self) -> u32 {
+        if self.marked() { (self.start >> 16) as u32 } else { victory_shader::emit::MARK_NONE }
+    }
+
+    /// Whether the hashes of a copy in the card's memory are kept exact
+    /// ([`Card::exact`]): always without [`view_marks`].
+    pub(crate) fn card_exact(&self) -> bool {
+        !self.marked() || self.card.as_ref().is_some_and(|c| c.exact.load(Ordering::Relaxed))
+    }
+
+    /// Shader writes to the copy were declared without marks: its hashes
+    /// are kept exact from now on. Whether that is new.
+    pub(crate) fn card_make_exact(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| !c.exact.swap(true, Ordering::Relaxed))
+    }
+
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
     /// card's side before the next submission.
     fn card_changed(&self, from: usize, to: usize) {
@@ -3605,6 +3699,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                     size,
+                    exact: Default::default(),
                 };
                 (on_card, Some(card))
             }
@@ -3821,6 +3916,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 size: len,
+                exact: Default::default(),
             };
             (on_card, Some(card))
         }
@@ -4101,6 +4197,7 @@ mod card_merge_tests {
                 sent: Mutex::new(vec![(title_byte, title_byte + 1, 7)]),
                 // 0: no card bytes counted (`Drop` takes them off again).
                 size: 0,
+                exact: Default::default(),
             });
             // As `card_dirty` with the mark set by the old-way fetch.
             if let Some(card) = &shadow.card {
