@@ -20,6 +20,19 @@ use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usa
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
 use crate::structure::{Atom, Bool, LaneExit, Structured};
 
+/// Buffer view addresses read as data, a child module.
+#[path = "views.rs"]
+mod views;
+
+/// Lane masks as the numbers their scalar operations make, a child module.
+#[path = "masks.rs"]
+mod masks;
+
+/// Packed dot-product lowering (`v_dot*`), a child module so it shares the
+/// emitter's state without growing this file.
+#[path = "dot.rs"]
+mod dot;
+
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
@@ -2946,59 +2959,6 @@ impl<'a> Lower<'a> {
         })
     }
 
-    /// The title address (low dword, bits from 32 up) of the buffer view
-    /// whose descriptor the scalar load at `site` reads from the start of
-    /// a table entry, as the host tells it when it binds (`shader.rs`
-    /// `USER_VIEW_ADDRESS`); none for anything else. (The console's
-    /// descriptor holds more in the second dword, the stride from bit 16
-    /// up; code that takes the address masks those away.)
-    fn view_address(&mut self, site: Site) -> Option<(V, V)> {
-        use super::shader::USER_VIEW_ADDRESS;
-        let a = self.scalar.get(&site).copied()?;
-        let rp = *self.x.native.layout.get(a.param)?;
-        if rp.root != RootType::Table || a.dynamic.is_some() || a.offset % 32 != 0 {
-            return None;
-        }
-        let dword = a.offset / 4;
-        let used = self
-            .x
-            .native
-            .used
-            .iter()
-            .filter(|u| {
-                u.root == RootType::Table
-                    && u.user_data == rp.user_data
-                    && u.table_offset_dwords <= dword
-            })
-            .max_by_key(|u| u.table_offset_dwords)?;
-        if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
-            return None;
-        }
-        let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
-        let hi = self.host_word(RootType::Other(USER_VIEW_ADDRESS + 1), rp.slot, dword);
-        Some((lo, hi))
-    }
-
-    /// `lo`, `hi` plus the instruction's byte offset `off`, with the carry.
-    fn address_plus(&mut self, lo: V, hi: V, off: i32) -> (V, V) {
-        if off == 0 {
-            return (lo, hi);
-        }
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let k = self.s.m.i32(off as u32);
-        let sum = self.s.m.bin(c, Bin::Add, lo, k);
-        // Up: a carry when the sum wrapped below `lo`. Down: a borrow when
-        // it wrapped above.
-        let wrapped = self
-            .s
-            .m
-            .cmp(c, if off > 0 { pred::IULT } else { pred::IUGT }, sum, lo);
-        let one = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
-        let hi = self.s.m.bin(c, if off > 0 { Bin::Add } else { Bin::Sub }, hi, one);
-        (sum, hi)
-    }
-
     /// Title memory at the 40-bit address `lo`, `hi` (`shader.rs`
     /// `SLOT_MEMORY`): the handle of the raw view of the host copy holding
     /// it and the byte in that view. A page without a copy reads zeros
@@ -3389,126 +3349,6 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
-    }
-
-    /// Both dwords of a mask holding lanes that do not reach the block
-    /// writing it (a complement, a copy made where EXEC is not known), so
-    /// no ballot there gives it: with console lanes, the scalar operation
-    /// that writes it applied to its operands' numbers, as the console does.
-    fn mask_number(&mut self, lo: Value) -> Result<(V, V), Why> {
-        const ELSEWHERE: Why = MASK_ELSEWHERE;
-        if self.mask_data != MaskData::Console {
-            return Err(ELSEWHERE);
-        }
-        let p = self.x.p;
-        // A register the compiler reuses: a mask on one path, data on another.
-        if let Some(&(b, i)) = self.phi_at.get(&lo)
-            && p.blocks[b].phis[i]
-                .args
-                .iter()
-                .any(|a| !self.x.st.masks.contains_key(a))
-        {
-            return Err("a register joining a lane mask and data, read as data");
-        }
-        let &b = self.def_block.get(&lo).ok_or(ELSEWHERE)?;
-        let inst = p.blocks[b]
-            .insts
-            .iter()
-            .find(|i| i.writes.iter().any(|w| w.1 == lo))
-            .ok_or(ELSEWHERE)?;
-        let Fields::Sop {
-            dst: Some(Operand::Scalar { code, .. }),
-            src,
-            ..
-        } = &inst.fields
-        else {
-            return Err(ELSEWHERE);
-        };
-        let wave64 = self.x.native.wave64;
-        let width = if wave64 { "_b64" } else { "_b32" };
-        let op = inst
-            .name()
-            .strip_prefix("s_")
-            .and_then(|n| n.strip_suffix(width))
-            .ok_or(ELSEWHERE)?;
-        if inst.write(Reg::S(*code)) != Some(lo) || inst.write(Reg::S(EXEC)).is_some() {
-            return Err(ELSEWHERE);
-        }
-        let at = if b == self.cur_ir {
-            self.cur
-        } else {
-            self.tail[b].ok_or("a lane mask written after its use")?
-        };
-        // Dword `h` of source `k` (inline constants sign-extend).
-        let word = |l: &mut Self, k: usize, h: u8| -> Result<V, Why> {
-            let x = match src.get(k) {
-                Some(&Operand::Scalar { code, .. }) if code != NULL => {
-                    let v = inst.read(Reg::S(code + h)).ok_or(ELSEWHERE)?;
-                    return l.i32_of(v);
-                }
-                Some(&Operand::Const(c)) => {
-                    let x = crate::resource::inline(c).ok_or(ELSEWHERE)?;
-                    match h {
-                        0 => x,
-                        _ if (x as i32) < 0 => u32::MAX,
-                        _ => 0,
-                    }
-                }
-                Some(&Operand::Literal(x)) if h == 0 => x,
-                Some(Operand::Literal(_)) => 0,
-                _ => return Err(ELSEWHERE),
-            };
-            Ok(l.s.m.i32(x))
-        };
-        let mut out = [self.s.m.i32(0); 2];
-        for h in 0..1 + u8::from(wave64) {
-            let a = word(self, 0, h)?;
-            let ones = self.s.m.i32(u32::MAX);
-            out[usize::from(h)] = match op {
-                "mov" => a,
-                "not" => self.s.m.bin(at, Bin::Xor, a, ones),
-                "cselect" => {
-                    let c = word(self, 1, h)?;
-                    let scc = inst.read(Reg::Scc).ok_or(ELSEWHERE)?;
-                    let cond = match self.get(scc)? {
-                        Val::Bit(x) => x,
-                        Val::I32(x) => {
-                            let z = self.s.m.i32(0);
-                            self.s.m.cmp(at, pred::NE, x, z)
-                        }
-                        Val::Missing(w) => return Err(w),
-                    };
-                    self.s.m.select(at, cond, a, c)
-                }
-                _ => {
-                    let c = word(self, 1, h)?;
-                    // (operation, complement of src1, complement of the result)
-                    let (f, not_c, not_r) = match op {
-                        "and" => (Bin::And, false, false),
-                        "or" => (Bin::Or, false, false),
-                        "xor" => (Bin::Xor, false, false),
-                        "andn2" => (Bin::And, true, false),
-                        "orn2" => (Bin::Or, true, false),
-                        "nand" => (Bin::And, false, true),
-                        "nor" => (Bin::Or, false, true),
-                        "xnor" => (Bin::Xor, false, true),
-                        _ => return Err(ELSEWHERE),
-                    };
-                    let c = if not_c {
-                        self.s.m.bin(at, Bin::Xor, c, ones)
-                    } else {
-                        c
-                    };
-                    let r = self.s.m.bin(at, f, a, c);
-                    if not_r {
-                        self.s.m.bin(at, Bin::Xor, r, ones)
-                    } else {
-                        r
-                    }
-                }
-            };
-        }
-        Ok((out[0], out[1]))
     }
 
     // ---- operands ----
@@ -6509,7 +6349,9 @@ impl<'a> Lower<'a> {
             }
             // A buffer view the code only takes the address of, to walk
             // the memory behind it (a ray-tracing structure): the address
-            // from the host, the other dwords have no value.
+            // from the host, the other dwords have no value. A table entry
+            // chosen at run time asks the host's table of view addresses;
+            // one load may carry two descriptors (8 dwords).
             if count <= 4
                 && let Some((lo, hi)) = self.view_address(site)
             {
@@ -6555,6 +6397,31 @@ impl<'a> Lower<'a> {
                     }
                 }
                 return Ok(());
+            }
+            if count <= 8 && count % 4 == 0 {
+                let mut wrote = false;
+                for group in 0..count / 4 {
+                    let first = (4 * group) as u8;
+                    let Some((lo, hi, len, stride)) =
+                        self.view_address_indexed(site, first).ok().flatten()
+                    else {
+                        continue;
+                    };
+                    wrote = true;
+                    for k in 4 * group..4 * group + 4 {
+                        let reg = Reg::S(code + k as u8);
+                        let v = match k % 4 {
+                            0 => lo,
+                            1 => hi,
+                            2 => len,
+                            _ => stride,
+                        };
+                        self.write(inst, reg, v, None);
+                    }
+                }
+                if wrote {
+                    return Ok(());
+                }
             }
             if std::env::var_os("VICTORY_DESC_WHY").is_some() {
                 eprintln!(
@@ -6691,7 +6558,12 @@ impl<'a> Lower<'a> {
                 // a buffer whose address alone is read does.)
                 if first == 0
                     && (computed || unused.is_some())
-                    && let Some((lo, hi)) = self.view_address(site)
+                    && let Some((lo, hi)) = self.view_address(site).or_else(|| {
+                        self.view_address_indexed(site, 0)
+                            .ok()
+                            .flatten()
+                            .map(|(lo, hi, _, _)| (lo, hi))
+                    })
                 {
                     words.extend([(0, lo), (1, hi)]);
                 }
@@ -7058,43 +6930,6 @@ impl<'a> Lower<'a> {
         );
         let x = self.s.m.extract(c, r, 0);
         Ok(self.as_int(x))
-    }
-
-    /// Dwords 0 and 1 of the buffer descriptor the scalar load at `load` reads from the
-    /// resource heap, as the console has them: the view's title address (bits 0-31, then
-    /// 32-47) and its stride in bits 16-29 of dword 1; from the host's table by slot
-    /// ([`super::shader::SLOT_STRIDES`]).
-    fn heap_view_address(&mut self, load: Site) -> Result<(V, V), Why> {
-        let index = self.heap_index(load, 0, false)?;
-        let c = self.cur;
-        let i32t = self.s.t.i32;
-        let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
-        let index = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-        self.s.m.tag(index, Tag::Clamp);
-        let table = self.s.root_srv_handle(super::shader::SLOT_STRIDES);
-        let (iu, four) = (self.s.m.undef(i32t), self.s.m.i32(4));
-        let load_at = |l: &mut Self, at: V, n: u8| {
-            let mask = l.s.m.i8((1u8 << n) - 1);
-            let rt = l.s.t.res_ret;
-            l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, rt, 139, &[table, at, iu, mask, four])
-        };
-        let at = self.s.m.bin(c, Bin::Mul, index, four);
-        let r = load_at(self, at, 1);
-        let stride = self.s.m.extract(c, r, 0);
-        let stride = self.as_int(stride);
-        let eight = self.s.m.i32(8);
-        let at = self.s.m.bin(c, Bin::Mul, index, eight);
-        let past = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT * 4);
-        let at = self.s.m.bin(c, Bin::Add, at, past);
-        let r = load_at(self, at, 3);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (lo, hi) = (self.as_int(lo), self.as_int(hi));
-        let (k16, low16, k14) = (self.s.m.i32(16), self.s.m.i32(0xFFFF), self.s.m.i32(0x3FFF));
-        let hi = self.s.m.bin(c, Bin::And, hi, low16);
-        let stride = self.s.m.bin(c, Bin::And, stride, k14);
-        let stride = self.s.m.bin(c, Bin::Shl, stride, k16);
-        let hi = self.s.m.bin(c, Bin::Or, hi, stride);
-        Ok((lo, hi))
     }
 
     /// The used-resource entry a descriptor loaded from a table falls in.
@@ -7694,6 +7529,9 @@ impl<'a> Lower<'a> {
         }
         if let Some(op) = name.strip_prefix("v_pk_") {
             return self.packed16(inst, op, guard);
+        }
+        if name.starts_with("v_dot") {
+            return self.dot_product(inst, name, guard);
         }
         match name {
             "v_mad_u64_u32" => {
@@ -10314,10 +10152,12 @@ impl<'a> Lower<'a> {
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
                     // An f32 result from 16-bit vertex values.
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let z = self.s.m.f32(0);
+                    let f = half(self, h)?.unwrap_or(z);
                     self.as_int(f)
                 } else if f16 {
-                    let f = half(self, h)?.ok_or("a packed input half no element holds")?;
+                    let z = self.s.m.f32(0);
+                    let f = half(self, h)?.unwrap_or(z);
                     let lo = to_f16(self, f);
                     self.low_half(inst, reg, lo)
                 } else if matches!(eval, Eval::Mode(1)) {
