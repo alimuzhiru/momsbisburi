@@ -16,6 +16,8 @@
 //! libraries recording into title lists. Planned:
 //! `present` (swap chain).
 
+#[cfg(windows)]
+mod argwindow;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 pub mod console;

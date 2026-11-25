@@ -70,7 +70,8 @@ enum Command {
         #[arg(long)]
         disasm: bool,
         /// Only containers whose label (path, record offset and name)
-        /// contains this text.
+        /// contains this text, or whose hash (first 16 hex digits of the
+        /// container's BLAKE3) it is; several terms comma-separated.
         #[arg(long)]
         only: Option<String>,
         /// Instead list the effects of shader databases: technique, pass,
@@ -99,7 +100,8 @@ enum Command {
         #[arg(long)]
         jobs: Option<usize>,
         /// Only containers whose label (path, record offset and name)
-        /// contains this text.
+        /// contains this text, or whose hash (first 16 hex digits of the
+        /// container's BLAKE3) it is; several terms comma-separated.
         #[arg(long)]
         only: Option<String>,
         /// Only translate into the shader cache `run` reads (the warm-up):

@@ -35,6 +35,36 @@ impl Source<'_> {
             Source::Packed(r) => format!("@{:#x} {}", r.offset, r.name.unwrap_or("?")),
         }
     }
+
+    /// Whether `--only` names this container: one of its comma-separated
+    /// terms is in the label (path, record offset and name), or is the
+    /// first 16 hex digits of the container's BLAKE3, as the GPU side logs
+    /// shaders.
+    pub(crate) fn matches(&self, path: &Path, only: &str) -> bool {
+        let label = format!("{}{}", path.display(), self.label());
+        let mut hash: Option<Option<String>> = None;
+        only.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|term| {
+            if label.contains(term) {
+                return true;
+            }
+            if term.len() != 16 || !term.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            let h = hash.get_or_insert_with(|| {
+                self.bytes().map(|b| blake3::hash(container_bytes(&b)).to_hex()[..16].to_owned())
+            });
+            h.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(term))
+        })
+    }
+}
+
+/// A container as the title passes it: its own size (a raw source runs on
+/// to the end of the file).
+pub(crate) fn container_bytes(bytes: &[u8]) -> &[u8] {
+    let size = bytes
+        .get(0x18..0x1c)
+        .map_or(0, |b| u32::from_le_bytes(b.try_into().expect("4")) as usize);
+    &bytes[..size.min(bytes.len())]
 }
 
 /// The packed records of SGD5 data, and every container stored as is (the
@@ -119,7 +149,7 @@ pub fn run(
                 .map(|s| (s.record.offset, s.hash))
                 .collect();
             for source in sources(&data) {
-                if only.is_some_and(|o| !format!("{}{}", path.display(), source.label()).contains(o)) {
+                if only.is_some_and(|o| !source.matches(path, o)) {
                     continue;
                 }
                 let Some(bytes) = source.bytes() else {

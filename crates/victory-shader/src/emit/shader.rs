@@ -130,6 +130,45 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Diagnostics: shaders translated for the offline GPU benchmark (`host::Host::bench_mesh`),
+/// whose views come from slots the benchmark fills, not from the title's heap. Every heap
+/// view reads the slot [`bench_slot`] gives for its kind and every root view becomes one, so
+/// with any data (indices read from memory included) a read stays inside a view of the kind it
+/// declares. Never set for shaders a run uses.
+static BENCH_BINDINGS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`BENCH_BINDINGS`].
+pub fn set_bench_bindings(on: bool) {
+    BENCH_BINDINGS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`BENCH_BINDINGS`].
+pub fn bench_bindings() -> bool {
+    BENCH_BINDINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The view-heap slot of a benchmark shader's view of these annotation properties
+/// ([`BENCH_BINDINGS`]): resource kind (low byte of `props0`), UAV (bit 12), component class
+/// of typed views (float, unsigned, signed), structured stride. Below [`BENCH_SLOTS`].
+pub fn bench_slot(props0: u32, props1: u32) -> u32 {
+    let kind = props0 & 0xFF;
+    let uav = props0 >> 12 & 1;
+    if kind == 12 {
+        // structured: by stride (dwords, up to 256)
+        let dwords = (props1 / 4).clamp(1, 256) - 1;
+        return 128 + uav * 256 + dwords;
+    }
+    let class = match props1 & 0xFF {
+        1 | 3 | 5 | 7 => 1,
+        2 | 4 | 6 => 2,
+        _ => 0,
+    };
+    1 + ((kind.min(15) * 2 + uav) * 3 + class)
+}
+
+/// The view-heap size a benchmark needs ([`bench_slot`]).
+pub const BENCH_SLOTS: u32 = 128 + 512;
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
@@ -308,6 +347,10 @@ impl Shader {
     /// The handle of the root CBV of root parameter `slot`, made in the
     /// entry block.
     pub fn root_cbv_handle(&mut self, slot: u8) -> V {
+        if bench_bindings() {
+            let (entry, i) = (self.entry, self.m.i32(bench_slot(13, 65536)));
+            return self.heap_handle(entry, i, false, false, (13, 65536));
+        }
         if let Some(&(_, h)) = self.root_cbvs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -331,6 +374,10 @@ impl Shader {
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
+        if bench_bindings() {
+            let (entry, i) = (self.entry, self.m.i32(bench_slot(11, 0)));
+            return self.heap_handle(entry, i, false, false, (11, 0));
+        }
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -356,6 +403,10 @@ impl Shader {
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
+        if bench_bindings() {
+            let (entry, i) = (self.entry, self.m.i32(bench_slot(11 | 0x1000, 0)));
+            return self.heap_handle(entry, i, false, false, (11 | 0x1000, 0));
+        }
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -428,6 +479,15 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let index = if bench_bindings() {
+            if sampler {
+                self.m.i32(u32::from(props.0 & 0x8000 != 0))
+            } else {
+                self.m.i32(bench_slot(props.0, props.1))
+            }
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)

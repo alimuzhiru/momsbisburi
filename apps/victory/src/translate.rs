@@ -265,6 +265,23 @@ pub fn run(
         .filter_map(|p| p.split_once('+'))
         .map(|(v, p)| (v.trim().to_owned(), p.trim().to_owned()))
         .collect();
+    // `VICTORY_BENCH=<mesh>[+<pixel>];...` (label terms or hashes): translate
+    // for the offline GPU benchmark and time those pipelines after the walk
+    // (`bench`); the switch changes every shader translated in this run, and
+    // every emitted shader is kept until then (use it with `--only`).
+    let benches: Vec<(String, Option<String>)> = std::env::var("VICTORY_BENCH")
+        .unwrap_or_default()
+        .split(';')
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .map(|b| match b.split_once('+') {
+            Some((m, p)) => (m.trim().to_owned(), Some(p.trim().to_owned())),
+            None => (b.to_owned(), None),
+        })
+        .collect();
+    if !benches.is_empty() {
+        emit::set_bench_bindings(true);
+    }
     let kept = std::sync::Arc::new(Mutex::new(Vec::new()));
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -284,8 +301,7 @@ pub fn run(
             };
             let mut jobs = sources(&data);
             if let Some(o) = only {
-                let path = entry.path().display().to_string();
-                jobs.retain(|s| format!("{path}{}", s.label()).contains(o));
+                jobs.retain(|s| s.matches(entry.path(), o));
             }
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
@@ -297,7 +313,8 @@ pub fn run(
                                 ..Tally::default()
                             };
                             let mut checks = Checks {
-                                keep: (!pairs.is_empty()).then(|| kept.clone()),
+                                keep: (!pairs.is_empty() || !benches.is_empty())
+                                    .then(|| kept.clone()),
                                 validator: validate
                                     .then(|| Validator::load(dll.as_deref()).ok())
                                     .flatten(),
@@ -391,6 +408,9 @@ pub fn run(
             println!("pair {v} + {p}: {made}");
         }
     }
+    if !benches.is_empty() {
+        bench(&benches, &lock(&kept))?;
+    }
     let mut lines = t.lines;
     lines.sort();
     for l in lines {
@@ -400,6 +420,80 @@ pub fn run(
     failed.sort_by_key(|(_, (n, _))| std::cmp::Reverse(*n));
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
+    }
+    Ok(())
+}
+
+/// The GPU benchmark of `VICTORY_BENCH`'s pipelines (`emit::bench`), shaped
+/// by `VICTORY_BENCH_SHAPE=<groups>,<calls>,<runs>,<pattern>,<user>[,each][,clamp]
+/// [,win=<records>][,every=<calls>][,restart]` (see `emit::bench::Shape`)
+/// (default `64,200,9,0,0`; pattern and user data dwords in hex): the
+/// median and the spread of the microseconds per `DispatchMesh`.
+fn bench(benches: &[(String, Option<String>)], kept: &[(String, emit::HostShader)]) -> Result<()> {
+    let shape_env = std::env::var("VICTORY_BENCH_SHAPE").unwrap_or_default();
+    let mut f = shape_env.split(',').map(str::trim);
+    let mut num = |default: u32, hex: bool| {
+        f.next()
+            .filter(|v| !v.is_empty())
+            .and_then(|v| {
+                let v = v.trim_start_matches("0x");
+                if hex { u32::from_str_radix(v, 16).ok() } else { v.parse().ok() }
+            })
+            .unwrap_or(default)
+    };
+    let tagged = |tag: &str| {
+        shape_env
+            .split(',')
+            .find_map(|f| f.trim().strip_prefix(tag).and_then(|v| v.parse::<u32>().ok()))
+    };
+    let shape = emit::bench::Shape {
+        groups: num(64, false),
+        draws: num(200, false),
+        runs: num(9, false).max(1),
+        pattern: num(0, true),
+        user: num(0, true),
+        each: shape_env.contains("each"),
+        clamp: shape_env.contains("clamp"),
+        window: tagged("win=").unwrap_or(1),
+        every: tagged("every=").unwrap_or(0),
+        restart: shape_env.contains("restart"),
+    };
+    println!("bench {shape:?}");
+    let host = Host::new(false).map_err(anyhow::Error::msg)?;
+    let find = |term: &str, stage: HwStage| {
+        kept.iter()
+            .find(|(l, s)| s.stage == stage && l.contains(term))
+            .map(|(l, s)| (l.rsplit('/').next().unwrap_or(l).to_owned(), s))
+    };
+    for (m, p) in benches {
+        let Some((ml, ms)) = find(m, HwStage::Ms) else {
+            println!("bench {m}: no mesh shader emitted");
+            continue;
+        };
+        let ps = match p {
+            Some(p) => match find(p, HwStage::Ps) {
+                Some(found) => Some(found),
+                None => {
+                    println!("bench {p}: no pixel shader emitted");
+                    continue;
+                }
+            },
+            None => None,
+        };
+        match host.bench_mesh(ms, ps.as_ref().map(|p| p.1), shape) {
+            Ok(mut runs) => {
+                runs.sort_by(f64::total_cmp);
+                let median = runs[runs.len() / 2];
+                println!(
+                    "bench {ml}{}: {median:.3} us per DispatchMesh({}) (min {:.3}, max {:.3})",
+                    ps.as_ref().map(|p| format!(" + {}", p.0)).unwrap_or_default(),
+                    shape.groups,
+                    runs[0],
+                    runs[runs.len() - 1]
+                );
+            }
+            Err(e) => println!("bench {ml}: {e}"),
+        }
     }
     Ok(())
 }
