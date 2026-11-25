@@ -791,3 +791,28 @@ fn a_first_lane_read_of_an_lds_dword_every_lane_reads_alike_needs_no_exchange() 
     }
     eprintln!("ran on the hardware device: every lane inside got the dword");
 }
+
+
+/// The ray-tracing builder's scans refuse on `v_readfirstlane_b32` under a
+/// per-lane branch: the cross-lane retry ([`super::widen`]) has to take the
+/// branch around it wave-wide so the two host waves meet at the exchange
+/// barrier, instead of skipping the other half's value.
+#[test]
+fn a_first_lane_refusal_is_retried_wave_wide() {
+    assert!(super::needs_wave_wide(
+        crate::native::HwStage::Cs,
+        "a first-lane read where not every lane runs"
+    ));
+    assert!(super::needs_wave_wide(
+        crate::native::HwStage::Cs,
+        "a lane read where not every lane runs"
+    ));
+    assert!(!super::needs_wave_wide(
+        crate::native::HwStage::Ps,
+        "a first-lane read where not every lane runs"
+    ));
+    assert!(!super::needs_wave_wide(
+        crate::native::HwStage::Cs,
+        "a descriptor chosen by control flow"
+    ));
+}
