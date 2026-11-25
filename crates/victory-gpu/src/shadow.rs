@@ -1886,10 +1886,10 @@ fn back_piece(
 }
 
 /// Bytes between two runs of the GPU's bytes up to which [`back_piece`]
-/// joins them into one write when `VICTORY_BACK_RUN_GAP` asks (64: a cache line).
+/// joins them into one write when `VICTORY_BACK_RUN_GAP` turns joining on (a cache line).
 /// Off by default: with it, runs here corrupted the picture and lost the
 /// device (blocky patches, nvlddmkm 153; 2026-11-25 runs fviA/bis1).
-const RUN_GAP: usize = 0;
+const RUN_GAP: usize = 64;
 
 /// [`RUN_GAP`], or `VICTORY_BACK_RUN_GAP` (bytes, at most 4,096; `0`: runs
 /// are joined only where they touch, each a write of its own as before).
@@ -1901,7 +1901,9 @@ fn run_gap() -> usize {
         std::env::var("VICTORY_BACK_RUN_GAP")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or(RUN_GAP, |gap| gap.min(4096))
+            // Off unless asked (see `RUN_GAP`); the unit tests check the
+            // joining itself, at `RUN_GAP`.
+            .map_or(if cfg!(test) { RUN_GAP } else { 0 }, |gap| gap.min(4096))
     })
 }
 
