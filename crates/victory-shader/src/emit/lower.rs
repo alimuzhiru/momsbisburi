@@ -8560,6 +8560,35 @@ impl<'a> Lower<'a> {
                 let r = self.as_float(bits);
                 float(self, r)
             }
+            // `v_cvt_f64_f32`, into two VGPRs: widened with `fpext` (Ported from
+            // xiaotu322's fork, e5fd371).
+            "v_cvt_f64_f32" => {
+                if v.clamp || v.omod != 0 {
+                    return Err("an output modifier on a double result");
+                }
+                let a = f(self, 0)?;
+                self.s.flags |= flags::DOUBLES;
+                let f64t = self.s.m.double();
+                let d = self.s.m.cast(c, Cast::FPExt, a, f64t);
+                self.write_f64(inst, d, guard)
+            }
+            // The four VOP3 double arithmetic forms (xiaotu322's fork, e5fd371):
+            // `v_add_f64` and `v_mul_f64` are one DXIL instruction each; DXIL has
+            // no `FMin`/`FMax` for doubles, so min/max compare and select.
+            "v_add_f64" | "v_mul_f64" | "v_min_f64" | "v_max_f64" => {
+                if v.clamp || v.omod != 0 {
+                    return Err("an output modifier on a double result");
+                }
+                let a = self.f64_src(inst, 0)?;
+                let b = self.f64_src(inst, 1)?;
+                let r = match name {
+                    "v_add_f64" => self.s.m.bin(c, Bin::Add, a, b),
+                    "v_mul_f64" => self.s.m.bin(c, Bin::Mul, a, b),
+                    "v_max_f64" => self.f64_max_min(true, a, b),
+                    _ => self.f64_max_min(false, a, b),
+                };
+                self.write_f64(inst, r, guard)
+            }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
@@ -9060,6 +9089,61 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Xor, hi, sign);
         }
         Ok((lo, hi))
+    }
+
+    /// A `double` operand: [`Self::f64_pair`]'s words (modifiers applied)
+    /// as an `f64`, declaring `flags::DOUBLES` for the validator.
+    fn f64_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let (lo, hi) = self.f64_pair(inst, k)?;
+        self.s.flags |= flags::DOUBLES | flags::INT64;
+        let bits = self.join64(lo, hi);
+        let f64t = self.s.m.double();
+        Ok(self.s.m.cast(self.cur, Cast::Bitcast, bits, f64t))
+    }
+
+    /// Writes the `double` `r` into the VGPR pair the instruction names.
+    fn write_f64(&mut self, inst: &Inst, r: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a 64-bit result");
+        };
+        self.s.flags |= flags::INT64;
+        let i64t = self.s.m.int(64);
+        let bits = self.s.m.cast(self.cur, Cast::Bitcast, r, i64t);
+        let (lo, hi) = self.split64(bits);
+        self.write(inst, Reg::V(reg), lo, guard);
+        self.write(inst, Reg::V(reg + 1), hi, guard);
+        Ok(())
+    }
+
+    /// The hardware's maximum (`max`) or minimum of two doubles: a compare
+    /// and a select (DXIL has no `FMin`/`FMax` for `f64`), with -0 ordered
+    /// below +0 and a NaN operand giving the other one (IEEE mode).
+    /// After xiaotu322's fork (e5fd371), with the NaN case added.
+    fn f64_max_min(&mut self, max: bool, a: V, b: V) -> V {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let f64t = self.s.m.double();
+        let ia = self.s.m.cast(c, Cast::Bitcast, a, i64t);
+        let ib = self.s.m.cast(c, Cast::Bitcast, b, i64t);
+        let ordered = self
+            .s
+            .m
+            .cmp(c, if max { pred::OGT } else { pred::OLT }, a, b);
+        let b_nan = self.s.m.cmp(c, pred::UNO, b, b);
+        let take_a = self.s.m.bin(c, Bin::Or, ordered, b_nan);
+        let r = self.s.m.select(c, take_a, a, b);
+        // Both zeros: `(a | b) & 0x7FFF_FFFF_FFFF_FFFF == 0`.
+        let magnitude = self.s.m.int_const(i64t, 0x7FFF_FFFF_FFFF_FFFF);
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let zero = self.s.m.int_const(i64t, 0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        let sign = self.s.m.bin(c, if max { Bin::And } else { Bin::Or }, ia, ib);
+        let signed = self.s.m.cast(c, Cast::Bitcast, sign, f64t);
+        self.s.m.select(c, zeros, signed, r)
     }
 
     /// Converts IEEE-754 binary64 `(lo, hi)` to binary32 bits with round-to-nearest-even,

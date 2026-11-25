@@ -108,6 +108,11 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    /// To a narrower float (LLVM `fptrunc`).
+    #[allow(dead_code)]
+    FPTrunc = 7,
+    /// To a wider float (LLVM `fpext`): `v_cvt_f64_f32`.
+    FPExt = 8,
     Bitcast = 11,
 }
 

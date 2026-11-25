@@ -2462,3 +2462,70 @@ fn signed_64_bit_operands_sign_extend_their_literal() {
     let lt = [(pair(-200), 1), (pair(-50), 0), (pair(0), 0)];
     check("v_cmp_lt_i64", &compare(0x0A1), &lt);
 }
+
+/// `v_cvt_f64_f32` widens one dword into a VGPR pair (xiaotu322's fork,
+/// e5fd371): the pair's high dword is the double's sign, exponent and top
+/// mantissa bits.
+#[test]
+fn v_cvt_f64_f32_widens_one_dword_into_two() {
+    let body = [
+        vop1(0x010, 2, vgpr(1)), // v_cvt_f64_f32 v[2:3], v1
+        vop1(0x001, 0, vgpr(3)), // v_mov_b32 v0, v3 (the high half)
+    ];
+    let shader = build_valu_cs(&body);
+    let cases: [[u32; 4]; 4] = [
+        [0x3f80_0000, 0, 0, 0], // 1.0
+        [0x4000_0000, 0, 0, 0], // 2.0
+        [0xbf80_0000, 0, 0, 0], // -1.0
+        [0, 0, 0, 0],
+    ];
+    run_cases(&shader, &cases, |backend, i, input, got| {
+        let d = f64::from(f32::from_bits(input[0]));
+        let high = (d.to_bits() >> 32) as u32;
+        assert_eq!(got, high, "{backend}: case {i}");
+    });
+}
+
+/// The four VOP3 double arithmetic forms compute in double (xiaotu322's
+/// fork, e5fd371): two f32 inputs widened, the operation applied, the
+/// result narrowed back.
+#[test]
+fn the_double_arithmetic_forms_compute_in_double() {
+    const FORMS: &[(u16, &str)] = &[
+        (0x164, "v_add_f64"),
+        (0x165, "v_mul_f64"),
+        (0x166, "v_min_f64"),
+        (0x167, "v_max_f64"),
+    ];
+    for &(op, name) in FORMS {
+        let mut body = vec![
+            vop1(0x010, 8, vgpr(1)),  // v[8:9] = (double)v1
+            vop1(0x010, 10, vgpr(2)), // v[10:11] = (double)v2
+        ];
+        body.extend_from_slice(&vop3(op, 12, vgpr(8), vgpr(10), 0));
+        body.push(vop1(0x00f, 0, vgpr(12))); // v0 = (float)v[12:13]
+        let shader = build_valu_cs(&body);
+        let cases: [[u32; 4]; 5] = [
+            [0x3f80_0000, 0x4000_0000, 0, 0], // 1.0, 2.0
+            [0x4000_0000, 0x4040_0000, 0, 0], // 2.0, 3.0
+            [0xc000_0000, 0x3f80_0000, 0, 0], // -2.0, 1.0
+            [0x4120_0000, 0x4120_0000, 0, 0], // 10.0, 10.0
+            [0x8000_0000, 0, 0, 0],           // -0.0, +0.0
+        ];
+        run_cases(&shader, &cases, |backend, i, input, got| {
+            let a = f64::from(f32::from_bits(input[0]));
+            let b = f64::from(f32::from_bits(input[1]));
+            let want = match name {
+                "v_add_f64" => a + b,
+                "v_mul_f64" => a * b,
+                // -0 orders below +0.
+                "v_min_f64" if a == 0.0 && b == 0.0 => -0.0,
+                "v_max_f64" if a == 0.0 && b == 0.0 => 0.0,
+                "v_min_f64" => a.min(b),
+                _ => a.max(b),
+            };
+            let want = (want as f32).to_bits();
+            assert_eq!(got, want, "{backend}: {name} case {i}: ({a}, {b})");
+        });
+    }
+}
