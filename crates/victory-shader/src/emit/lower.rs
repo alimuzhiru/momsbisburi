@@ -33,6 +33,11 @@ mod masks;
 #[path = "dot.rs"]
 mod dot;
 
+/// GFX10 `MIMG` image lowering, a child module so it shares the emitter's
+/// state without growing this file.
+#[path = "image.rs"]
+mod image;
+
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
 #[path = "intersect.rs"]
