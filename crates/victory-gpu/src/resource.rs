@@ -1276,6 +1276,20 @@ pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
 }
 
+/// The bytes of title texture `this` in its console layout; `None` for
+/// buffers and descriptions with no layout.
+#[cfg(windows)]
+pub(crate) fn texture_bytes(this: This) -> Option<u64> {
+    if this.is_null() {
+        return None;
+    }
+    let desc = &resource(this).desc;
+    if desc.dimension == BUFFER {
+        return None;
+    }
+    footprint(desc).map(|f| f.size)
+}
+
 /// Whether `this` is a texture whose host copy is not made yet (and may
 /// still be): a descriptor slot written with a view of it waits
 /// (`crate::descriptor::make_waiting`).
