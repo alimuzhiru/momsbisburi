@@ -111,9 +111,6 @@ impl ThunkBlock {
 
     /// Emits a stub for `site` and returns its address.
     pub(crate) fn emit(&mut self, site: &'static ImportSite) -> Result<usize> {
-        if self.used + THUNK_SIZE > self.len {
-            bail!("import stub block is full");
-        }
         let mut code = [0xCC_u8; THUNK_SIZE]; // int3 padding
         code[0..2].copy_from_slice(&[0x48, 0xB9]);
         code[2..10].copy_from_slice(&(site as *const ImportSite as u64).to_le_bytes());
@@ -121,6 +118,14 @@ impl ThunkBlock {
         let handler = unimplemented_import as extern "system" fn(&'static ImportSite) -> u64;
         code[12..20].copy_from_slice(&(handler as *const () as u64).to_le_bytes());
         code[20..22].copy_from_slice(&[0xFF, 0xE0]);
+        self.emit_code(code)
+    }
+
+    /// Copies one stub's code into the block and returns its address.
+    pub(crate) fn emit_code(&mut self, code: [u8; THUNK_SIZE]) -> Result<usize> {
+        if self.used + THUNK_SIZE > self.len {
+            bail!("import stub block is full");
+        }
         // SAFETY: `used + THUNK_SIZE <= len`, and the block is still writable.
         let at = unsafe {
             let at = self.base.add(self.used);

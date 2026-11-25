@@ -74,6 +74,12 @@ unsafe extern "C" {
 /// Set once the process is ending: no more thread notices.
 static EXITING: AtomicBool = AtomicBool::new(false);
 
+/// The process is ending (other threads are about to be ended).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn exiting() -> bool {
+    EXITING.load(Ordering::SeqCst)
+}
+
 /// How long title images may take to detach before the process ends anyway
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
@@ -323,7 +329,10 @@ impl OwnTls {
 /// title callbacks.
 fn started_by_rust() -> bool {
     // SAFETY: the calling thread's pseudo handle.
-    starts_in(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, c"")
+    starts_in(
+        unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() },
+        c"",
+    )
 }
 
 /// Whether `thread`'s start routine lies in the module named `module`

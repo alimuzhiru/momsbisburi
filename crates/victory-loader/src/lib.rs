@@ -25,6 +25,8 @@
 mod console_insn;
 mod crash;
 pub mod prepare;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod profile;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod stacks;

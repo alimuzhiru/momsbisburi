@@ -91,6 +91,12 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         "image mapped"
     );
     crate::threads::mapped(&loaded);
+    #[cfg(feature = "diagnostics")]
+    crate::profile::note_title_image(
+        loaded.base(),
+        loaded.info.size_of_image as usize,
+        &prepared.file_name(),
+    );
     Ok(loaded)
 }
 
@@ -232,6 +238,16 @@ impl LoadedImage {
         let mut report = BindReport::default();
         let mut slots: Vec<(u32, usize)> = Vec::with_capacity(self.info.import_count());
         let mut unresolved: Vec<(u32, &str, &ImportSymbol)> = Vec::new();
+        // Diagnostics: count and time the title's calls (`VICTORY_PROFILE`).
+        #[cfg(feature = "diagnostics")]
+        let mut wrapper = crate::profile::Wrapper::new(
+            self.info
+                .imports
+                .iter()
+                .chain(&self.info.delay_imports)
+                .map(|m| m.entries.len())
+                .sum(),
+        )?;
 
         // Delay-load slots are bound eagerly too, so the title's own
         // delay-load helper (which would ask the host) never runs.
@@ -247,6 +263,13 @@ impl LoadedImage {
                             Provenance::Host => report.host += 1,
                             Provenance::Title => report.title += 1,
                         }
+                        #[cfg(feature = "diagnostics")]
+                        let address = wrapper.wrap(
+                            &module.dll,
+                            &entry.symbol.to_string(),
+                            provenance,
+                            address,
+                        )?;
                         slots.push((entry.iat_slot_rva, address));
                     }
                     Resolution::Missing => {
@@ -274,6 +297,8 @@ impl LoadedImage {
             block.seal()?;
         }
 
+        #[cfg(feature = "diagnostics")]
+        wrapper.finish()?;
         self.write_slots(&slots)?;
         tracing::info!(
             hle = report.hle,
