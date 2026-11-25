@@ -18,7 +18,7 @@ pub struct Host {
 }
 
 /// What the stage declares that a pipeline must match.
-fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
+pub(super) fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
     match c.part(fourcc) {
         Some(p) => super::signature(p.data).map_err(|e| e.to_string()),
@@ -50,7 +50,7 @@ fn format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
-fn target_format(e: &SigElement) -> DXGI_FORMAT {
+pub(super) fn target_format(e: &SigElement) -> DXGI_FORMAT {
     match e.comp {
         9 => DXGI_FORMAT_R32G32B32A32_FLOAT,
         4 => DXGI_FORMAT_R32G32B32A32_SINT,
@@ -58,7 +58,7 @@ fn target_format(e: &SigElement) -> DXGI_FORMAT {
     }
 }
 
-fn err(e: windows::core::Error) -> String {
+pub(super) fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
@@ -421,6 +421,17 @@ impl Host {
         ms: &[u8],
         ps: &[u8],
     ) -> Result<ID3D12PipelineState, String> {
+        self.mesh_pipeline_depth(root, ms, Some(ps))
+    }
+
+    /// As [`Host::mesh_pipeline_with`]; without a pixel shader, a
+    /// depth-only pipeline (a 32-bit float depth target, tested and written).
+    pub fn mesh_pipeline_depth(
+        &self,
+        root: &ID3D12RootSignature,
+        ms: &[u8],
+        ps: Option<&[u8]>,
+    ) -> Result<ID3D12PipelineState, String> {
         /// A stream subobject: its type, then its description, pointer-aligned.
         #[repr(C, align(8))]
         struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
@@ -437,7 +448,10 @@ impl Host {
             dsv: Sub<DXGI_FORMAT>,
             samples: Sub<DXGI_SAMPLE_DESC>,
         }
-        let outputs = sig(ps, FourCC::OSG1)?;
+        let outputs = match ps {
+            Some(ps) => sig(ps, FourCC::OSG1)?,
+            None => Vec::new(),
+        };
         let mut blend = D3D12_BLEND_DESC::default();
         for rt in &mut blend.RenderTarget {
             rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
@@ -460,6 +474,12 @@ impl Host {
             dsv = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
             depth.StencilEnable = true.into();
         }
+        if ps.is_none() {
+            dsv = DXGI_FORMAT_D32_FLOAT;
+            depth.DepthEnable = true.into();
+            depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+            depth.DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL;
+        }
         let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: b.as_ptr().cast(),
             BytecodeLength: b.len(),
@@ -470,7 +490,10 @@ impl Host {
                 root.as_raw(),
             ),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, code(ms)),
-            ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, code(ps)),
+            ps: Sub(
+                D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                ps.map_or(D3D12_SHADER_BYTECODE::default(), code),
+            ),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
             raster: Sub(
@@ -645,7 +668,7 @@ impl Host {
 
 /// `v_fma_f32 v0, s0, s1, s2` (through VGPRs) stored to dword 0 of the raw
 /// UAV a table at s4 names, lowered as a title's program is.
-fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
+pub(super) fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
