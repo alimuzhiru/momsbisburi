@@ -9664,8 +9664,9 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
-    /// Half `high` of source `k` of `v_pk_fmac_f16`, in the low 16 bits: a
-    /// VOP2 operation (no op_sel) whose third source is its destination.
+    /// Half `high` of source `k` of `v_pk_fmac_f16` (VOP2), in the low 16
+    /// bits. Source 2 is the destination (the accumulator); with DPP, source
+    /// 0 is the value of the lane that DPP selects.
     fn fmac_half(&mut self, inst: &Inst, k: usize, high: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -9673,10 +9674,14 @@ impl<'a> Lower<'a> {
         let op = if k == 2 { v.dst } else { v.src.get(k).copied() };
         let op = op.ok_or("a missing operand")?;
         if matches!(op, Operand::Const(_) | Operand::Literal(_)) {
-            // shortcut: no constant operand seen; its high half is not known.
+            // shortcut: how the hardware spreads a constant over both halves
+            // of this VOP2 operation is not known, so it is refused.
             return Err("a constant operand of v_pk_fmac_f16");
         }
-        let x = self.operand(inst, &op)?;
+        let x = match self.src0 {
+            Some(x) if k == 0 => x,
+            _ => self.operand(inst, &op)?,
+        };
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -9704,6 +9709,11 @@ impl<'a> Lower<'a> {
         };
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
+        }
+        if op == "fmac_f16" && (v.neg != 0 || v.abs != 0 || v.sdwa.is_some()) {
+            // shortcut: DPP or SDWA source modifiers on v_pk_fmac_f16; which
+            // halves they apply to is not modelled.
+            return Err("source modifiers on v_pk_fmac_f16");
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
