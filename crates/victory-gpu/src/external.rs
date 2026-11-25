@@ -43,6 +43,8 @@ pub fn record<R>(
     crate::list::with_state(list, |host, state| {
         out = Some(f(&host.list));
         state.host_state_lost();
+        // ... and may have written arguments gathered for the prelude.
+        host.gather_close();
     });
     out
 }
