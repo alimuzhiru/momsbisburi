@@ -816,3 +816,94 @@ fn a_first_lane_refusal_is_retried_wave_wide() {
         "a descriptor chosen by control flow"
     ));
 }
+
+/// [`lowered_wave`] with the halves meeting by themselves, the branches around the code that
+/// needs every lane taken wave-wide one after another as `widen` takes them, and the lean
+/// meetings ([`lower::lean_meetings`]) on or off.
+fn widened(native: &NativeProgram, p: &ir::Program, lean: bool) -> HostShader {
+    let was = lower::TEST_LEAN_MEETINGS.replace(Some(lean));
+    let mut wide = HashSet::new();
+    let shader = loop {
+        lower::take_needs();
+        let r = lowered_wave(native, p, &wide, true);
+        let needs = lower::take_needs();
+        if let Ok((shader, Some(32))) = &r {
+            break shader.clone();
+        }
+        let st = structure::structure_wide(p, &wide).expect("structure");
+        let more: Vec<usize> = lower::branches_around(&st, &needs)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
+        assert!(!more.is_empty(), "no more branches to widen: {:?}", r.map(|x| x.1));
+        wide.extend(more);
+    };
+    lower::TEST_LEAN_MEETINGS.set(was);
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    shader
+}
+
+/// A serial loop over the lanes of each console wave, as a heap's compaction walks its
+/// blocks: in round r (0, 1, ...) every lane still there adds the first lane's number
+/// (`v_readfirstlane`), then the lanes up to r + 1 (console lanes by `v_mbcnt`) leave. So the
+/// first lane of round r > 0 is r + 1, and lane l ends with 0 + 2 + 3 + ... + l. From round 31
+/// on the lower host wave has no lane left and the first lane is in the upper one. The loop is
+/// one block left per lane: the lanes run it different numbers of times, so it is not a block
+/// every lane runs (once refused as one, and the halves met a different number of times).
+/// Right with the meetings lean or as before, on groups of one and two console waves.
+#[test]
+fn a_serial_loop_reading_the_first_lane_each_round_runs_with_lean_meetings() {
+    let words = [
+        0xD765_0006,
+        0x0001_00C1, // v_mbcnt_lo_u32_b32 v6, -1, 0
+        0xD766_0006,
+        0x0002_0CC1, // v_mbcnt_hi_u32_b32 v6, -1, v6: the console lane
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+        0x7E0A_0280, // v_mov_b32 v5, 0
+        0xBE94_0380, // s_mov_b32 s20, 0
+        0xBE8C_047E, // s_mov_b64 s[12:13], exec
+        0xBE8E_047E, // s_mov_b64 s[14:15], exec
+        // round:
+        0x7E2A_0506, // v_readfirstlane_b32 s21, v6
+        0x4A0A_0A15, // v_add_nc_u32 v5, s21, v5
+        0x8114_8114, // s_add_i32 s20, s20, 1
+        0xBE92_047E, // s_mov_b64 s[18:19], exec
+        0x7DAC_0C14, // v_cmpx_ge_u32 exec, s20, v6: the lanes that leave
+        0x8A8E_7E0E, // s_andn2_b64 s[14:15], s[14:15], exec
+        0xBF84_0002, // s_cbranch_scc0 to the end (no lane left)
+        0x87FE_0E12, // s_and_b64 exec, s[18:19], s[14:15]
+        0xBF82_FFF7, // s_branch to the round
+        // end:
+        0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 5 << 8 | 2, // buffer_store_dword v5, v2, s[8:11], 0 offen
+    ];
+    for threads in [64u32, 128] {
+        let native = native_of(&words, true, threads);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        for lean in [false, true] {
+            let shader = widened(&native, &p, lean);
+            let _one = super::valu_tests::ONE_AT_A_TIME
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for _ in 0..4 {
+                let Some(got) = run_group(&shader, 0, threads) else {
+                    return;
+                };
+                for t in 0..threads {
+                    let l = t & 63;
+                    assert_eq!(
+                        got[t as usize],
+                        (l * (l + 1) / 2).saturating_sub(1),
+                        "{threads} threads, lean {lean}: thread {t}"
+                    );
+                }
+            }
+        }
+    }
+    eprintln!("ran on the hardware device: every lane summed the first lanes of its rounds");
+}

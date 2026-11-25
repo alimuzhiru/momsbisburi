@@ -296,11 +296,22 @@ struct Lower<'a> {
     /// ([`with_pair_meetings`], [`Lower::pair_meet`]): the first of the LDS dwords that count
     /// each console wave's arrivals (two per console wave: the count, and "gave up").
     pairs: Option<u32>,
+    /// With `pairs`, `exchange` and [`lean_meetings`]: the first of the LDS dwords each console
+    /// wave exchanges through in one meeting (eight per console wave: two sets of two halves of
+    /// two dwords, [`Lower::exchange_halves_n`]), and the first of this thread's console wave
+    /// (made in the entry block).
+    xbuf: Option<u32>,
+    xpair: Option<V>,
     /// The console wave (0, 1, ...) of this thread in the group, made in the entry block.
     cwave: Option<V>,
     /// With `pairs`: LDS reads and writes since the halves last met in this block, which
     /// decide whether the next LDS access needs them to meet first.
     lds_since: (bool, bool),
+    /// With `pairs` and [`lean_meetings`]: `lds_since` where each IR block lowered so far left
+    /// it, and where each block may leave it at most ([`Lower::lds_flow`]), for the state a block
+    /// starts in (else the worst: both).
+    lds_exit: Vec<Option<(bool, bool)>>,
+    lds_flow: Option<Vec<(bool, bool)>>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -497,11 +508,13 @@ fn lane_regions(st: &Structured) -> Option<Vec<(usize, Vec<bool>)>> {
         if st.wide.contains(&d) || st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))) {
             continue; // a wave-wide or uniform branch: all lanes go the same way
         }
-        // blocks reachable from the lane branch that do not post-dominate it
+        // blocks reachable from the lane branch that do not post-dominate it; and the branch's
+        // own block when it is reached again (a loop whose lanes leave there: each lane runs it
+        // as many times as it stays, so the lanes there are not all of the wave)
         let mut seen = vec![false; n];
         let mut stack: Vec<usize> = succ[d].clone();
         while let Some(b) = stack.pop() {
-            if seen[b] || pdom[d][b / 64] >> (b % 64) & 1 == 1 {
+            if seen[b] || b != d && pdom[d][b / 64] >> (b % 64) & 1 == 1 {
                 continue;
             }
             seen[b] = true;
@@ -1165,6 +1178,31 @@ thread_local! {
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// How the two host waves of a console wave meet by themselves ([`Lower::pair_meet`]) and
+/// exchange values there ([`Lower::exchange_halves_n`]). `VICTORY_WAVE_MEET`:
+/// - unset or `1` (lean): one lane of each host wave counts the arrival of all of its lanes, the
+///   wait reads the count with plain loads behind a fence (one LDS transaction per round
+///   instead of 64 atomics to one dword), and an exchange is one meeting: its slots alternate
+///   between two sets by the parity of the meetings already held, so a set is written again
+///   only after a later meeting, which the other half reaches after reading it.
+/// - `0`: as before (every lane an atomic, two meetings per exchange).
+///
+/// The same values either way; part of the translation (the shader cache keys on it).
+pub(super) fn lean_meetings() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEAN_MEETINGS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_MEET").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`lean_meetings`], for its thread only.
+    pub(super) static TEST_LEAN_MEETINGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
@@ -1431,6 +1469,7 @@ impl<'a> Lower<'a> {
         let mut halves: Option<u32> = None;
         // the halves of a console wave meet by themselves (`with_pair_meetings`)
         let mut pairs: Option<u32> = None;
+        let mut xbuf: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1574,6 +1613,17 @@ impl<'a> Lower<'a> {
                     // the halves of each console wave meet by themselves: two dwords per console wave
                     pairs = Some(s.lds_dwords);
                     s.lds_dwords += 2 * (group / 64);
+                    // exchanges in one meeting: eight dwords per console wave (within the
+                    // host's 32 KB of group memory; else two meetings each, as before)
+                    let more = 8 * (group / 64);
+                    if lean_meetings()
+                        && exchange.as_ref().is_some_and(|e| !e.1)
+                        && !LOCAL_WAVES.get()
+                        && s.lds_dwords + more <= 8192
+                    {
+                        xbuf = Some(s.lds_dwords);
+                        s.lds_dwords += more;
+                    }
                 }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -1749,8 +1799,12 @@ impl<'a> Lower<'a> {
             pops: matches!(x.native.io, StageIo::Ps { db_shader_control, .. }
                 if db_shader_control & 1 << 16 != 0),
             pairs,
+            xbuf,
+            xpair: None,
             cwave: None,
             lds_since: (true, true),
+            lds_exit: vec![None; p.blocks.len()],
+            lds_flow: None,
             flat: None,
             no_barrier,
             fence_only,
@@ -2230,8 +2284,8 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo);
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi);
+            let x = self.exchange_halves_n(self.cur, &[r_lo, r_hi]);
+            let ((lo0, lo1), (hi0, hi1)) = (x[0], x[1]);
             let c = self.cur;
             let d0 = self
                 .s
@@ -2411,6 +2465,9 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        if self.pairs.is_some() && self.split_lds && lean_meetings() {
+            self.lds_flow = Some(self.lds_flow_of());
+        }
         self.inputs()?;
         if let Some(mesh) = self.s.mesh {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
@@ -2443,8 +2500,8 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
-            // (what came before this block is not followed)
-            self.lds_since = (true, true);
+            // (what came before this block is not followed, unless the flow is known)
+            self.lds_since = self.lds_entry(b);
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
@@ -2478,6 +2535,7 @@ impl<'a> Lower<'a> {
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
+            self.lds_exit[b] = Some(self.lds_since);
         }
         self.fill_phis()?;
         let user_data = self.user_reads.values().copied().collect();
@@ -4102,6 +4160,10 @@ impl<'a> Lower<'a> {
         if super::group_sync() == 0 {
             return; // the fence alone (`VICTORY_GROUP_SYNC=0`)
         }
+        if lean_meetings() {
+            self.pair_meet_lean(at, first);
+            return;
+        }
         let i32t = self.s.t.i32;
         let w = self.console_wave();
         let lds = self.s.lds();
@@ -4142,9 +4204,179 @@ impl<'a> Lower<'a> {
             .op(rest, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
     }
 
+    /// [`Self::pair_meet`] under [`lean_meetings`], after its first fence: the first lane of the
+    /// host wave adds the number of its lanes here to the count (one atomic for the wave, not
+    /// one per lane to the same dword), every lane takes what it found; the wait reads the count
+    /// and the "gave up" dword with plain loads, each round behind an LDS fence (which the
+    /// compiler cannot move a load across); the lane that runs out sets "gave up".
+    ///
+    /// ```text
+    /// at:     fence | -> arrive
+    /// arrive: first lane? -> add : join
+    /// add:    old = count += lanes here
+    /// join:   target = first lane's old rounded down to 64, + 64
+    /// wait:   fence; now = count; gone = gave up; -> (now reached target | late | gone) ? out : wait
+    /// out:    ran out? -> give : rest
+    /// give:   gave up |= 1
+    /// rest:   fence; what follows the meeting
+    /// ```
+    fn pair_meet_lean(&mut self, at: usize, first: u32) {
+        const SPINS: u32 = 1 << 14;
+        let (void, i1t, i32t) = (self.s.t.void, self.s.t.i1, self.s.t.i32);
+        let w = self.console_wave();
+        let lds = self.s.lds();
+        let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let fence = self.s.m.i32(8);
+        let base = self.s.m.i32(first);
+        let twice = self.s.m.bin(at, Bin::Shl, w, one);
+        let ci = self.s.m.bin(at, Bin::Add, base, twice);
+        let fi = self.s.m.bin(at, Bin::Add, ci, one);
+        let count = self.s.m.element(at, lds, ci);
+        let gave_up = self.s.m.element(at, lds, fi);
+        let arrive = self.s.m.new_block();
+        let add = self.s.m.new_block();
+        let join = self.s.m.new_block();
+        let wait = self.s.m.new_block();
+        let out = self.s.m.new_block();
+        let give = self.s.m.new_block();
+        let rest = self.s.m.new_block();
+        // arrive: the lanes here, counted by the first of them
+        let first_lane = self.s.op(arrive, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let t = self.s.m.bool(true);
+        let ballot = self.s.op(arrive, "waveActiveBallot", Attr::NoUnwind, four, 116, &[t]);
+        let low = self.s.m.extract(arrive, ballot, 0);
+        // (a host wave of 32: the low dword holds every lane)
+        let here = self.s.op(arrive, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[low]);
+        self.s.m.terminate(arrive, Term::CondBr(first_lane, add, join));
+        let old = self.s.m.atomic(add, Rmw::Add, count, here);
+        self.s.m.terminate(add, Term::Br(join));
+        let got = self.s.m.phi(join, i32t);
+        self.s.m.set_phi(got, vec![(old, add), (zero, arrive)]);
+        let old = self.s.op(join, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[got]);
+        let (mask, k64) = (self.s.m.i32(!63), self.s.m.i32(64));
+        let floor = self.s.m.bin(join, Bin::And, old, mask);
+        let target = self.s.m.bin(join, Bin::Add, floor, k64);
+        self.s.m.terminate(join, Term::Br(wait));
+        // wait
+        let n = self.s.m.phi(wait, i32t);
+        self.s.op(wait, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+        let now = self.s.m.load(wait, count);
+        let gone = self.s.m.load(wait, gave_up);
+        // (the count wraps: compared as the distance to the target)
+        let ahead = self.s.m.bin(wait, Bin::Sub, now, target);
+        let done = self.s.m.cmp(wait, pred::SGE, ahead, zero);
+        let n1 = self.s.m.bin(wait, Bin::Add, n, one);
+        let spins = self.s.m.i32(SPINS);
+        let late = self.s.m.cmp(wait, pred::IUGE, n1, spins);
+        let given = self.s.m.cmp(wait, pred::NE, gone, zero);
+        let stop = self.s.m.bin(wait, Bin::Or, done, late);
+        let stop = self.s.m.bin(wait, Bin::Or, stop, given);
+        self.s.m.terminate(wait, Term::CondBr(stop, out, wait));
+        self.s.m.set_phi(n, vec![(zero, join), (n1, wait)]);
+        // a wait that ran out says so for good
+        let not_done = self.s.m.bin(out, Bin::Xor, done, t);
+        let ran_out = self.s.m.bin(out, Bin::And, late, not_done);
+        self.s.m.terminate(out, Term::CondBr(ran_out, give, rest));
+        self.s.m.atomic(give, Rmw::Or, gave_up, one);
+        self.s.m.terminate(give, Term::Br(rest));
+        self.s.m.cut(at, arrive, &[], rest);
+        self.s
+            .op(rest, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
+    }
+
+    /// [`Self::exchange_halves`] of up to two dwords at one meeting where the halves exchange in
+    /// one ([`Self::xbuf`], [`lean_meetings`]), else one exchange each: per dword, (lower half's,
+    /// upper half's).
+    ///
+    /// The slots of the next meeting are the set picked by the parity of the meetings this
+    /// console wave has held (its count over 64, read before arriving: the other half cannot be
+    /// a whole meeting ahead). A half writes a set again only once the count has gone up by two,
+    /// so after the other half has arrived at the meeting that followed the one it read that
+    /// set after: what it reads is never overwritten under it, with no second meeting.
+    fn exchange_halves_n(&mut self, at: usize, mine: &[V]) -> Vec<(V, V)> {
+        debug_assert!(mine.len() <= 2);
+        if !self.lean_exchange(at) {
+            return mine.iter().map(|&m| self.exchange_halves(at, m)).collect();
+        }
+        let slots = self.exchange_set(at);
+        let cl = self.console_lane();
+        let (five, one, two) = (self.s.m.i32(5), self.s.m.i32(1), self.s.m.i32(2));
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let half2 = self.s.m.bin(at, Bin::Shl, half, one);
+        let mine_at = self.s.m.bin(at, Bin::Add, slots, half2);
+        let lds = self.s.lds();
+        for (j, &m) in mine.iter().enumerate() {
+            let k = self.s.m.i32(j as u32);
+            let index = self.s.m.bin(at, Bin::Add, mine_at, k);
+            let ptr = self.s.m.element(at, lds, index);
+            self.s.m.store(at, ptr, m);
+        }
+        self.group_sync(at);
+        let mut out = Vec::new();
+        for j in 0..mine.len() {
+            let k = self.s.m.i32(j as u32);
+            let lo_i = self.s.m.bin(at, Bin::Add, slots, k);
+            let hi_i = self.s.m.bin(at, Bin::Add, lo_i, two);
+            let p0 = self.s.m.element(at, lds, lo_i);
+            let p1 = self.s.m.element(at, lds, hi_i);
+            let lo = self.s.m.load(at, p0);
+            let hi = self.s.m.load(at, p1);
+            out.push((lo, hi));
+        }
+        out
+    }
+
+    /// Whether an exchange in DXIL block `at` takes one meeting ([`Self::exchange_halves_n`]):
+    /// with [`Self::xbuf`], outside the entry block (whose meetings are group barriers, which
+    /// do not count towards the parity that picks the slots).
+    fn lean_exchange(&self, at: usize) -> bool {
+        self.xbuf.is_some()
+            && self.pairs.is_some()
+            && !self.local
+            && self.exchange.as_ref().is_some_and(|e| !e.1)
+            && at != self.s.entry
+    }
+
+    /// With [`Self::xbuf`]: the first of the four slots (two per half) this console wave
+    /// exchanges through at its next meeting, read in `at` ([`Self::exchange_halves_n`]).
+    fn exchange_set(&mut self, at: usize) -> V {
+        let (Some(xbuf), Some(first)) = (self.xbuf, self.pairs) else {
+            unreachable!("exchange_set without xbuf")
+        };
+        let pair = match self.xpair {
+            Some(v) => v,
+            None => {
+                let e = self.s.entry;
+                let w = self.console_wave();
+                let three = self.s.m.i32(3);
+                let eight = self.s.m.bin(e, Bin::Shl, w, three);
+                let base = self.s.m.i32(xbuf);
+                let v = self.s.m.bin(e, Bin::Add, base, eight);
+                self.xpair = Some(v);
+                v
+            }
+        };
+        let w = self.console_wave();
+        let lds = self.s.lds();
+        let (one, four) = (self.s.m.i32(1), self.s.m.i32(4));
+        let base = self.s.m.i32(first);
+        let twice = self.s.m.bin(at, Bin::Shl, w, one);
+        let ci = self.s.m.bin(at, Bin::Add, base, twice);
+        let count = self.s.m.element(at, lds, ci);
+        let c = self.s.m.load(at, count);
+        // bit 6 of the count (the parity of the meetings held) as 0 or 4
+        let set = self.s.m.bin(at, Bin::LShr, c, four);
+        let set = self.s.m.bin(at, Bin::And, set, four);
+        self.s.m.bin(at, Bin::Add, pair, set)
+    }
+
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
+        if self.lean_exchange(at) {
+            return self.exchange_halves_n(at, &[mine])[0];
+        }
         let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
             return (mine, z);
@@ -5383,6 +5615,18 @@ impl<'a> Lower<'a> {
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
         if self.split_lds
+            && self.pairs.is_some()
+            && self.lds_flow.is_some()
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && self.lds_meet.as_ref().is_some_and(|(all, _)| !all[b])
+        {
+            // (an access where the halves do not meet, between the meetings around its
+            // region: followed, for the blocks after it)
+            self.lds_since.0 |= name.starts_with("ds_read") || name.contains("_rtn_");
+            self.lds_since.1 |= !name.starts_with("ds_read");
+        }
+        if self.split_lds
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
@@ -5430,6 +5674,10 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                if waits && self.lds_flow.is_some() {
+                    // every thread of the group meets here
+                    self.lds_since = (false, false);
+                }
                 if self.pairs.is_some()
                     && self.fence_only.contains(&b)
                     && all_lane_blocks(self.x.st)
@@ -5476,6 +5724,115 @@ impl<'a> Lower<'a> {
 
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
     /// fence): LDS writes before are seen by reads after.
+    /// The structured successors of IR block `b`.
+    fn successors(&self, b: usize) -> Vec<usize> {
+        match self.x.st.exits[b] {
+            LaneExit::Jump(t) => vec![t],
+            LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+            LaneExit::End | LaneExit::Indirect => Vec::new(),
+        }
+    }
+
+    /// `lds_since` as IR block `b` starts: (true, true) unless the flow is followed
+    /// ([`Self::lds_flow`]); then what its predecessors left, as lowered where they were, else
+    /// at most what [`Self::lds_flow`] says they leave. The program's start has had no access.
+    fn lds_entry(&self, b: usize) -> (bool, bool) {
+        let Some(flow) = &self.lds_flow else {
+            return (true, true);
+        };
+        let mut state = (false, false);
+        for q in 0..self.x.st.exits.len() {
+            if self.block[q].is_none() || !self.successors(q).contains(&b) {
+                continue;
+            }
+            let (r, w) = self.lds_exit[q].unwrap_or(flow[q]);
+            state = (state.0 | r, state.1 | w);
+        }
+        state
+    }
+
+    /// With `pairs`, `split_lds` and [`lean_meetings`]: per IR block, the most `lds_since` can be
+    /// when the block is left (LDS reads and writes since the halves last met), whatever way the
+    /// program came: a fixed point over the structured flow, each block run with the rules of
+    /// [`Self::inst`] (a meeting before an access that could be out of order with an earlier
+    /// one; a barrier every thread waits at; the meetings of [`lds_meetings`] around a region
+    /// not every lane runs; the exchange of a branch the console wave takes together). The
+    /// translation's other meetings are left out (they only ever make the state smaller).
+    /// Instead of taking every block to start after an access of each kind: a loop that only
+    /// reads, or reads first after a meeting at the end of the round before, meets less.
+    fn lds_flow_of(&self) -> Vec<(bool, bool)> {
+        let p = self.x.p;
+        let st = self.x.st;
+        let n = p.blocks.len();
+        let all_lanes = all_lane_blocks(st);
+        let waits_at = |b: usize| match super::group_sync() {
+            0 => false,
+            1 => !self.fence_only.contains(&b),
+            _ => true,
+        };
+        let exchanges = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
+        let run = |b: usize, mut state: (bool, bool)| -> (bool, bool) {
+            let tracked = self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
+                state = (false, false);
+            }
+            for inst in &p.blocks[b].insts {
+                let name = inst.name();
+                if matches!(inst.fields, Fields::Ds { .. })
+                    && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+                {
+                    let reads = name.starts_with("ds_read") || name.contains("_rtn_");
+                    let writes = !name.starts_with("ds_read");
+                    if tracked && (writes && (state.0 || state.1) || reads && state.1) {
+                        state = (false, false);
+                    }
+                    state.0 |= reads;
+                    state.1 |= writes;
+                } else if name == "s_barrier" && !self.no_barrier.contains(&b) {
+                    let pair_meets = self.fence_only.contains(&b)
+                        && all_lanes.as_ref().is_some_and(|all| all.get(b).copied().unwrap_or(false));
+                    if waits_at(b) || pair_meets {
+                        state = (false, false);
+                    }
+                }
+            }
+            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
+                state = (false, false);
+            }
+            if exchanges && st.wide.contains(&b) && matches!(st.exits[b], LaneExit::Branch { .. }) {
+                // (the halves exchange their answers: [`Self::wave_wide`])
+                state = (false, false);
+            }
+            state
+        };
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for q in 0..n {
+            for s in self.successors(q) {
+                if s < n {
+                    preds[s].push(q);
+                }
+            }
+        }
+        let mut out = vec![(false, false); n];
+        loop {
+            let mut changed = false;
+            for b in 0..n {
+                let mut state = (false, false);
+                for &q in &preds[b] {
+                    state = (state.0 | out[q].0, state.1 | out[q].1);
+                }
+                let o = run(b, state);
+                if o != out[b] {
+                    out[b] = (out[b].0 | o.0, out[b].1 | o.1);
+                    changed = true;
+                }
+            }
+            if !changed {
+                return out;
+            }
+        }
+    }
+
     fn lds_meeting(&mut self) {
         let c = self.cur;
         self.group_sync(c);
@@ -8432,6 +8789,23 @@ impl<'a> Lower<'a> {
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
+                    if self.lean_exchange(self.cur) {
+                        // one meeting: the lane writes the set of slots of this meeting
+                        // ([`Self::exchange_halves_n`]), which no one writes again before
+                        // every lane has read it
+                        let c = self.cur;
+                        let k = self.exchange_set(c);
+                        let at = self.begin_guarded(Some(is));
+                        let lds = self.s.lds();
+                        let ptr = self.s.m.element(self.cur, lds, k);
+                        self.s.m.store(self.cur, ptr, a);
+                        self.end_guarded(at, &[]);
+                        let c2 = self.cur;
+                        self.group_sync(c2);
+                        let ptr = self.s.m.element(c2, lds, k);
+                        let r = self.s.m.load(c2, ptr);
+                        return int(self, r);
+                    }
                     let k = self.exchange_pair(slot);
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
@@ -8523,8 +8897,9 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        let (lo_has, hi_has) = self.exchange_halves(c, has);
-                        let (lo, hi) = self.exchange_halves(c, mine);
+                        // (both in one meeting where the halves exchange two dwords at once)
+                        let x = self.exchange_halves_n(c, &[has, mine]);
+                        let ((lo_has, hi_has), (lo, hi)) = (x[0], x[1]);
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
                         let in_hi = self.s.m.cmp(c, pred::NE, hi_has, z);
