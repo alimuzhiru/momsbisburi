@@ -2863,7 +2863,7 @@ impl State {
                             host.make_null(index);
                             continue;
                         };
-                        list.defer_fill(to, address as *const u8, size as usize);
+                        list.defer_fill_view(to, address as *const u8, size as usize, host.cpu_handle(index), size);
                         host.constant_at(index, gpu, size);
                     }
                     Some(view) => {

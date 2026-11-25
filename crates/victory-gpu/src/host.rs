@@ -877,6 +877,10 @@ pub(crate) struct HostList {
     indirect_windows: Mutex<Vec<Option<(ID3D12Resource, u64, bool)>>>,
     /// The buffers of `crate::indirect::window_check`, made at its first use.
     window_check: OnceLock<Option<crate::indirect::WindowCheck>>,
+    /// The title's buffer copies of this submission done by the card
+    /// ([`copies_to_card`]), recorded into a list of their own that runs
+    /// before this one.
+    card_copies: Mutex<Vec<CardCopy>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The pair of timestamps its run is timed with since its last reset
@@ -1909,6 +1913,11 @@ enum Step {
     Copy(usize, usize, usize),
     /// A copy of title memory into the list's own upload memory.
     Fill(usize, usize, usize),
+    /// A `Fill` that a constant buffer view in slot (CPU handle) shows,
+    /// `size` bytes: if what it reads is being written by flights, the
+    /// view can be made again on a copy the card makes
+    /// ([`copies_to_card`]).
+    FillView(usize, usize, usize, usize, u32),
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
@@ -2576,6 +2585,156 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, true)
 }
 
+/// Experiment (`VICTORY_READ_NO_SETTLE=1`): a submission whose CPU-side
+/// copies read title memory that flights' shaders write is not held for
+/// them; the copies read what is there (results can be a frame stale).
+/// Measures what those holds cost.
+fn read_no_settle() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_READ_NO_SETTLE").is_some_and(|v| v == "1"))
+}
+
+/// Whether the title's buffer copies that read or write title memory the
+/// flights in the air write are done by the card, between the host copies
+/// of the two buffers, instead of waiting for the flights to land and
+/// copying title memory on the CPU (`VICTORY_CARD_COPIES=0`: as before).
+/// The title records them as GPU copies; on the card they run in the order
+/// of the card's work, after the flights, as the console runs them. The
+/// destination is then a range the card wrote: copied back into title
+/// memory once the submission has run, as shaders' writes are.
+fn card_copies_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_COPIES").is_none_or(|v| v != "0"))
+}
+
+/// A title buffer copy the card does ([`card_copies_on`]).
+struct CardCopy {
+    dst: ID3D12Resource,
+    dst_at: u64,
+    src: ID3D12Resource,
+    src_at: u64,
+    len: u64,
+}
+
+/// With flights in the air, before [`late_blocked`]: the buffer copies of
+/// `runs` that touch what the flights write and whose two buffers have host
+/// copies are taken off the CPU ([`card_copies_on`]): their source is
+/// brought up to date, the destination declared written by the card, and
+/// the copy recorded for the list that runs before the run's own
+/// ([`HostList::card_copy_list`]). How many.
+fn copies_to_card(runs: &[&HostList]) -> usize {
+    if !card_copies_on() {
+        return 0;
+    }
+    let written = {
+        let line = line();
+        if line.written.is_empty() {
+            return 0;
+        }
+        line.written.clone()
+    };
+    let mut moved = 0;
+    for list in runs {
+        let mut deferred = list.deferred();
+        // The fills to move, by step, and their place in one buffer of the
+        // list's for all of them (a buffer each cost more than a settle).
+        let mut fills: std::collections::HashMap<usize, (ID3D12Resource, u64)> = std::collections::HashMap::new();
+        {
+            let mut places = Vec::new();
+            let mut total = 0u64;
+            for (n, step) in deferred.copies.iter().enumerate() {
+                if let &Step::FillView(_, src, len, _, size) = step
+                    && touches(&written, src, src + len)
+                    && crate::shadow::find_made(src as u64, len as u64).is_some_and(|c| !c.in_place())
+                {
+                    places.push((n, total));
+                    total += u64::from(size).max(len as u64).next_multiple_of(256);
+                }
+            }
+            if total > 0
+                && let Some(card) = host().and_then(|h| h.uav_buffer(total.next_multiple_of(1 << 16)))
+            {
+                if let Ok(kept) = card.cast::<windows::core::IUnknown>() {
+                    deferred.kept.push(kept);
+                }
+                fills.extend(places.into_iter().map(|(n, at)| (n, (card.clone(), at))));
+            }
+        }
+        let mut i = 0;
+        // (Steps are inserted below: `fills` is keyed by the index before.)
+        let mut shift = 0usize;
+        while i < deferred.copies.len() {
+            // A constant buffer view's fill from memory the flights write:
+            // the card copies it into the list's buffer for such fills
+            // (`fills` below), and the view is made again there.
+            if let Step::FillView(_, src, len, view, size) = deferred.copies[i]
+                && let Some((card, at)) = fills.get(&(i - shift))
+            {
+                let from = crate::shadow::find_made(src as u64, len as u64).expect("found in the count");
+                list.card_copies.lock().unwrap_or_else(|e| e.into_inner()).push(CardCopy {
+                    dst: card.clone(),
+                    dst_at: *at,
+                    src: from.buffer.clone(),
+                    src_at: from.offset(src as u64),
+                    len: len as u64,
+                });
+                if let Ok(kept) = from.buffer.cast::<windows::core::IUnknown>() {
+                    deferred.kept.push(kept);
+                }
+                // SAFETY: the list's own slot; the buffer is kept alive with the list.
+                unsafe {
+                    host().expect("a buffer was made").device.CreateConstantBufferView(
+                        Some(&D3D12_CONSTANT_BUFFER_VIEW_DESC {
+                            BufferLocation: card.GetGPUVirtualAddress() + *at,
+                            SizeInBytes: size.next_multiple_of(256),
+                        }),
+                        D3D12_CPU_DESCRIPTOR_HANDLE { ptr: view },
+                    );
+                }
+                deferred.copies[i] = Step::Refresh(from, src, len);
+                moved += 1;
+                i += 1;
+                continue;
+            }
+            let Step::Copy(dst, src, len) = deferred.copies[i] else {
+                i += 1;
+                continue;
+            };
+            let (d, s, n) = (dst as u64, src as u64, len as u64);
+            let taken = (touches(&written, src, src + len) || touches(&written, dst, dst + len))
+                // (The destination's copy is made if need be: the card writes it.)
+                .then(|| Some((crate::shadow::find_made(s, n)?, crate::shadow::find(d, n)?)))
+                .flatten()
+                .filter(|(from, to)| {
+                    !std::sync::Arc::ptr_eq(from, to) && !from.in_place() && !to.in_place()
+                });
+            let Some((from, to)) = taken else {
+                i += 1;
+                continue;
+            };
+            list.card_copies.lock().unwrap_or_else(|e| e.into_inner()).push(CardCopy {
+                dst: to.buffer.clone(),
+                dst_at: to.offset(d),
+                src: from.buffer.clone(),
+                src_at: from.offset(s),
+                len: n,
+            });
+            deferred.copies[i] = Step::Refresh(from, src, len);
+            deferred.copies.insert(i + 1, Step::Refresh(to.clone(), dst, len));
+            deferred.copies.insert(i + 2, Step::GpuWrite(to, dst, len));
+            moved += 1;
+            i += 3;
+            shift += 2;
+        }
+    }
+    CARD_COPIES.fetch_add(moved as u64, Ordering::Relaxed);
+    moved
+}
+
+/// Title buffer copies done by the card ([`copies_to_card`]) since the
+/// last frame line.
+static CARD_COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
@@ -2605,11 +2764,17 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             fill_check::blocked_copy(written, dst, src, len);
+                            #[cfg(feature = "diagnostics")]
+                            note_blocked(format!(
+                                "buffer copy {src:#x}+{len:#x} -> {dst:#x} (source written {}, destination written {})",
+                                touches(written, src, src + len),
+                                touches(written, dst, dst + len)
+                            ));
                         }
                         return Some(WHY_READ);
                     }
                 }
-                &Step::Fill(_, src, len) => {
+                &Step::Fill(_, src, len) | &Step::FillView(_, src, len, ..) => {
                     if touches(written, src, src + len) {
                         // Not waited for, and checked when the flights land
                         // (`fill_ahead`).
@@ -2623,6 +2788,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             fill_check::blocked(written, src, len);
+                            #[cfg(feature = "diagnostics")]
+                            note_blocked(format!("fill of upload memory from {src:#x}+{len:#x}"));
                         }
                         return Some(WHY_READ);
                     }
@@ -3373,6 +3540,16 @@ fn relay_hand_back(back: &[Declared]) {
 
 /// For the frame-rate line, with [`late`]: what the line of flights did
 /// per frame since the last one.
+/// Diagnostics: what read title memory that flights' shaders write, and
+/// so held a submission until they had landed, since the last line.
+#[cfg(feature = "diagnostics")]
+static BLOCKED: std::sync::Mutex<Option<std::collections::HashMap<String, u64>>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "diagnostics")]
+fn note_blocked(what: String) {
+    *BLOCKED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).entry(what).or_default() += 1;
+}
+
 fn late_line(frames: f64) {
     if !late() {
         return;
@@ -3380,6 +3557,19 @@ fn late_line(frames: f64) {
     #[cfg(feature = "diagnostics")]
     fill_check::line();
     fill_ahead::line(frames);
+    #[cfg(feature = "diagnostics")]
+    {
+        let blocked = BLOCKED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let mut blocked: Vec<_> = blocked.into_iter().collect();
+        blocked.sort_by_key(|b| std::cmp::Reverse(b.1));
+        for (what, n) in blocked.into_iter().take(8) {
+            tracing::info!("  submissions held for flights by a read: {:.2} per frame: {what}", n as f64 / frames);
+        }
+        tracing::info!(
+            "  title buffer copies done by the card instead of held for flights (VICTORY_CARD_COPIES): {:.2} per frame",
+            CARD_COPIES.swap(0, Ordering::Relaxed) as f64 / frames
+        );
+    }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -3866,6 +4056,7 @@ impl Host {
                 indirect_args: Mutex::default(),
                 indirect_windows: Mutex::default(),
                 window_check: OnceLock::new(),
+                card_copies: Mutex::default(),
                 _alive: Counted::new(),
                 meter: AtomicU32::new(u32::MAX),
                 #[cfg(feature = "diagnostics")]
@@ -5391,10 +5582,15 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
+        if late {
+            copies_to_card(runs);
+        }
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if let Some(why) = late_blocked(runs) {
-            if relay_exact() && why == WHY_READ {
+            if why == WHY_READ && read_no_settle() {
+                // Experiment: the read takes what title memory holds now.
+            } else if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
                 relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
@@ -5479,6 +5675,9 @@ impl Host {
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
+            }
+            if let Some(copies) = list.card_copy_list(self) {
+                lists.push(Some(copies));
             }
             lists.push(list.list.cast().ok());
         }
@@ -6491,6 +6690,14 @@ impl HostList {
             .push(Step::Fill(dst as usize, src as usize, len));
     }
 
+    /// As [`HostList::defer_fill`], for the upload memory a constant buffer
+    /// view of `size` bytes in the slot with CPU handle `view` shows.
+    pub(crate) fn defer_fill_view(&self, dst: *mut u8, src: *const u8, len: usize, view: usize, size: u32) {
+        self.deferred()
+            .copies
+            .push(Step::FillView(dst as usize, src as usize, len, view, size));
+    }
+
     /// Brings `[address, address + len)` of a buffer's host copy up to date
     /// when the list is submitted (once per range until a title copy
     /// intervenes), keeping the copy alive until the list is reset.
@@ -6844,6 +7051,68 @@ impl HostList {
         self.window_check.get_or_init(crate::indirect::WindowCheck::new).as_ref()
     }
 
+    /// The list of this submission's title buffer copies done by the card
+    /// ([`copies_to_card`]): each pair of buffers moved to the copy states
+    /// and back, so that the run's own list finds them in the common
+    /// state. Kept alive until the list is reset.
+    fn card_copy_list(&self, host: &Host) -> Option<ID3D12CommandList> {
+        let copies = std::mem::take(&mut *self.card_copies.lock().unwrap_or_else(|e| e.into_inner()));
+        if copies.is_empty() {
+            return None;
+        }
+        let (allocator, list) = host.make_prelude()?;
+        let to = |r: &ID3D12Resource, before, after| transition(r, D3D12_RESOURCE_STATES(before), D3D12_RESOURCE_STATES(after));
+        const COPY_DEST: i32 = 0x400;
+        const COPY_SOURCE: i32 = 0x800;
+        // SAFETY: a new allocator and list of ours; the buffers are kept
+        // alive by the list's copies of the copies (`keep`).
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(&allocator, None)?;
+                let raw = |r: &ID3D12Resource| r.as_raw() as usize;
+                let mut sources: Vec<&ID3D12Resource> = Vec::new();
+                let mut targets: Vec<&ID3D12Resource> = Vec::new();
+                for c in &copies {
+                    if !sources.iter().any(|r| raw(r) == raw(&c.src)) {
+                        sources.push(&c.src);
+                    }
+                    if !targets.iter().any(|r| raw(r) == raw(&c.dst)) {
+                        targets.push(&c.dst);
+                    }
+                }
+                let both = sources.iter().any(|s| targets.iter().any(|t| raw(s) == raw(t)));
+                if both {
+                    for c in &copies {
+                        list.ResourceBarrier(&[to(&c.src, 0, COPY_SOURCE), to(&c.dst, 0, COPY_DEST)]);
+                        list.CopyBufferRegion(&c.dst, c.dst_at, &c.src, c.src_at, c.len);
+                        list.ResourceBarrier(&[to(&c.src, COPY_SOURCE, 0), to(&c.dst, COPY_DEST, 0)]);
+                    }
+                } else {
+                    let mut before: Vec<_> = sources.iter().map(|r| to(r, 0, COPY_SOURCE)).collect();
+                    before.extend(targets.iter().map(|r| to(r, 0, COPY_DEST)));
+                    list.ResourceBarrier(&before);
+                    for c in &copies {
+                        list.CopyBufferRegion(&c.dst, c.dst_at, &c.src, c.src_at, c.len);
+                    }
+                    let mut after: Vec<_> = sources.iter().map(|r| to(r, COPY_SOURCE, 0)).collect();
+                    after.extend(targets.iter().map(|r| to(r, COPY_DEST, 0)));
+                    list.ResourceBarrier(&after);
+                }
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("the title's buffer copies on the card were not recorded ({e})"));
+        }
+        for c in &copies {
+            self.keep(&c.src);
+            self.keep(&c.dst);
+        }
+        self.keep(&allocator);
+        self.keep(&list);
+        list.cast().ok()
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
@@ -6898,7 +7167,7 @@ impl HostList {
                     crate::watch::wrote(dst, len);
                     len
                 }
-                &Step::Fill(dst, src, len) => {
+                &Step::Fill(dst, src, len) | &Step::FillView(dst, src, len, ..) => {
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
