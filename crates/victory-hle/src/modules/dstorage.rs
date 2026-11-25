@@ -486,6 +486,14 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                phases = format_args!(
+                    "{:?}",
+                    PHASES.each_ref().map(|p| format!("{:.2}", p.swap(0, Ordering::Relaxed) as f64 / 1e9 / elapsed.as_secs_f64()))
+                ),
+                xmem = format_args!(
+                    "{:?}",
+                    super::xmem::TIMES.each_ref().map(|p| format!("{:.2}", p.swap(0, Ordering::Relaxed) as f64 / 1e9 / elapsed.as_secs_f64()))
+                ),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -911,6 +919,11 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
 
+/// Nanoseconds workers spent, for the debug summary: opening guarded title
+/// memory for a raw destination, mapping a page window, filling it,
+/// unmapping it, writing pages piece by piece.
+static PHASES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -951,7 +964,9 @@ fn into_destination(
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first.
+        let t = std::time::Instant::now();
         victory_gpu::kernel_will_write(request.destination as usize, len);
+        PHASES[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
@@ -968,12 +983,24 @@ fn into_destination(
     };
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        return fill(window.bytes()).map(drop);
+    let t = std::time::Instant::now();
+    let window = super::xmem::page_window(pages, offset, len);
+    PHASES[1].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if let Some(mut window) = window {
+        let t = std::time::Instant::now();
+        let r = fill(window.bytes()).map(drop);
+        PHASES[2].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let t = std::time::Instant::now();
+        drop(window);
+        PHASES[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        return r;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
-    if super::xmem::write_physical(pages, offset, &data[..n]) {
+    let t = std::time::Instant::now();
+    let written = super::xmem::write_physical(pages, offset, &data[..n]);
+    PHASES[4].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if written {
         Ok(())
     } else {
         // Said aloud: the title never reads a request's result

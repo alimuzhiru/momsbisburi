@@ -142,6 +142,29 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// `VICTORY_STALL=<from>-<to>:<ms>` (frames counted from the first world
+/// frame, as `VICTORY_CAPTURE_WORLD_ALSO`): each present in that range
+/// sleeps `ms` first. An experiment: the title's other threads (streaming)
+/// run on while its frame waits.
+pub(crate) fn stall(frame: u64) {
+    static SPEC: std::sync::OnceLock<Option<(u64, u64, u64)>> = std::sync::OnceLock::new();
+    let spec = SPEC.get_or_init(|| {
+        let v = std::env::var("VICTORY_STALL").ok()?;
+        let (range, ms) = v.split_once(':')?;
+        let (from, to) = range.split_once('-')?;
+        Some((from.trim().parse().ok()?, to.trim().parse().ok()?, ms.trim().parse().ok()?))
+    });
+    let Some((from, to, ms)) = *spec else { return };
+    let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
+    if first == u64::MAX {
+        return;
+    }
+    let after = frame.wrapping_sub(first);
+    if (from..=to).contains(&after) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
