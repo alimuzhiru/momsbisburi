@@ -8517,9 +8517,18 @@ impl<'a> Lower<'a> {
                 // half (`v_permlanex16`). The pick stays inside a half, so a
                 // console wave of 64 run as two host waves of 32 needs no
                 // exchange.
-                // shortcut: a source lane with EXEC clear is read as the host
-                // gives it (the console keeps vdst unless op_sel's fetch
-                // inactive bit is set).
+                // op_sel bit 0 is `fi` (fetch inactive), bit 1 `bound_ctrl`:
+                // without `fi`, a source lane with EXEC clear gives 0 with
+                // `bound_ctrl`, else leaves the destination as it was
+                // (VastyViz's fork, b55abc72). The other op_sel bits (the
+                // console's compiler sets bit 3) mean nothing to a 32-bit move.
+                if v.clamp
+                    || v.omod != 0
+                    || v.dpp.is_some()
+                    || v.sdwa.is_some()
+                {
+                    return Err("permlane modifiers");
+                }
                 self.cross_lane(false)?;
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
@@ -8545,8 +8554,38 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::And, lane, not15)
                 };
                 let from = self.s.m.bin(c, Bin::Or, row, pick);
-                let r = self.read_lane(x, from);
-                int(self, r)
+                if v.opsel & 1 != 0 {
+                    let r = self.read_lane(x, from);
+                    return int(self, r);
+                }
+                // Whether the source lane is in EXEC: a ballot of the lanes
+                // that run this instruction.
+                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let ballot = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let [k0, k1, k31, k32] = [0, 1, 31, 32].map(|x| self.s.m.i32(x));
+                let lo = self.s.m.extract(c, ballot, 0);
+                let hi = self.s.m.extract(c, ballot, 1);
+                let in_lo = self.s.m.cmp(c, pred::IULT, from, k32);
+                let word = self.s.m.select(c, in_lo, lo, hi);
+                let bit = self.s.m.bin(c, Bin::And, from, k31);
+                let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+                let bit = self.s.m.bin(c, Bin::And, bit, k1);
+                let active = self.s.m.cmp(c, pred::NE, bit, k0);
+                let safe = self.s.m.select(c, active, from, lane);
+                let r = self.read_lane(x, safe);
+                if v.opsel & 2 != 0 {
+                    let r = self.s.m.select(c, active, r, k0);
+                    int(self, r)
+                } else {
+                    let keep = match guard {
+                        Some(g) => self.s.m.bin(c, Bin::And, g, active),
+                        None => active,
+                    };
+                    self.write_i(inst, r, Some(keep))
+                }
             }
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
             | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
