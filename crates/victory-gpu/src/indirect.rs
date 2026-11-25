@@ -275,6 +275,21 @@ pub(crate) fn bound_ahead(
     record_clamp_as(c, &list.list, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
+/// [`bound`] or [`bound_ahead`] (`ahead`) into the list's buffer of window
+/// slot `slot` (`HostList::indirect_window_scratch`) instead of its shared
+/// scratch buffer: the records stay there while the list clamps others.
+pub(crate) fn bound_window(
+    list: &HostList,
+    slot: usize,
+    src: (&ID3D12Resource, u64),
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> Option<ID3D12Resource> {
+    let bytes = validate_layout(spec, src.1, None)?;
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_window_scratch(slot, bytes)?);
+    record_clamp_as(c, &list.list, &dst, budget, src, None, spec, ahead).then_some(dst)
+}
+
 fn record_clamp(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -1209,6 +1224,39 @@ void main() {
             b3.as_raw(),
             "grown scratch buffer must persist across reset"
         );
+        list.close();
+        host.execute(&[&list]);
+        list.reset();
+    }
+
+    /// Windows clamp into buffers of their own, one per slot (reused while
+    /// they fit), apart from the list's shared scratch buffer, so a clamp of
+    /// another record leaves a window's records alone.
+    #[test]
+    fn windows_clamp_into_buffers_of_their_own() {
+        let Some(host) = super::host() else {
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            return;
+        };
+        let Some((src_buf, src_ptr)) = host.shared_buffer(64 << 10) else {
+            return;
+        };
+        // SAFETY: a mapped host buffer.
+        unsafe { std::ptr::write_bytes(src_ptr, 0, 64 << 10) };
+        let w0 = bound_window(&list, 0, (&src_buf, 0), (10, 32, 16), true).unwrap();
+        done(&list, &w0);
+        let w1 = bound_window(&list, 1, (&src_buf, 0), (10, 32, 1024), true).unwrap();
+        done(&list, &w1);
+        let shared = bound(&list, (&src_buf, 0), None, (10, 12, 1)).unwrap();
+        done(&list, &shared);
+        assert_ne!(w0.as_raw(), w1.as_raw());
+        assert_ne!(w0.as_raw(), shared.as_raw());
+        assert_ne!(w1.as_raw(), shared.as_raw());
+        let again = bound_window(&list, 0, (&src_buf, 512), (10, 32, 64), true).unwrap();
+        done(&list, &again);
+        assert_eq!(again.as_raw(), w0.as_raw(), "a slot's buffer is reused while it fits");
         list.close();
         host.execute(&[&list]);
         list.reset();

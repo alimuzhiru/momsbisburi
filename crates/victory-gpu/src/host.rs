@@ -770,6 +770,10 @@ pub(crate) struct HostList {
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
+    /// Device-local buffers for windows of indirect records clamped ahead of
+    /// their draws (`draw`'s windows, `VICTORY_INDIRECT_WINDOW=2`), one per
+    /// window slot, so that a window outlives other clamps of the list.
+    indirect_windows: Mutex<Vec<Option<(ID3D12Resource, u64)>>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -2897,6 +2901,7 @@ impl Host {
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
+                indirect_windows: Mutex::default(),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
@@ -5106,6 +5111,30 @@ impl HostList {
         drop(slot);
         if let Some((old_buf, _)) = old {
             self.keep(&old_buf);
+        }
+        Some(buffer)
+    }
+
+    /// The device-local buffer of window slot `slot` for clamped indirect
+    /// records, at least `size` bytes ([`HostList::indirect_scratch`] for
+    /// windows: each slot's own, so clamping into one leaves the others'
+    /// records alone).
+    pub(crate) fn indirect_window_scratch(&self, slot: usize, size: u64) -> Option<ID3D12Resource> {
+        let needed = size.max(64 << 10).next_multiple_of(64 << 10);
+        let mut slots = self.indirect_windows.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() <= slot {
+            slots.resize(slot + 1, None);
+        }
+        if let Some((buffer, cap)) = &slots[slot]
+            && *cap >= needed
+        {
+            return Some(buffer.clone());
+        }
+        let buffer = host()?.uav_buffer(needed)?;
+        name(&buffer, || format!("indirect window {slot} {needed:#x}"));
+        if let Some((old, _)) = slots[slot].replace((buffer.clone(), needed)) {
+            drop(slots);
+            self.keep(&old);
         }
         Some(buffer)
     }

@@ -44,6 +44,17 @@ pub struct Shape {
     /// earlier shader writes, a one-group compute dispatch of its own between
     /// two barriers, then the call through `ExecuteIndirect`.
     pub clamp: bool,
+    /// With `clamp`: the most records one clamp pass takes ahead of the
+    /// draws that read them (0 or 1: each its own pass), as indirect
+    /// windows do: the first record alone, then 16, then twice as many each
+    /// pass up to this.
+    pub window: u32,
+    /// A compute dispatch of ours (that touches no argument) after every
+    /// `every` calls (0: none), as the title's passes between its draws.
+    pub every: u32,
+    /// Those dispatches end the window (window mode 1); else it stays open
+    /// (mode 2).
+    pub restart: bool,
 }
 
 /// Microseconds per `DispatchMesh` of each timed run.
@@ -673,27 +684,28 @@ impl Host {
                     at(0),
                 );
                 // the arguments, in a buffer of their own moved between states as the run's are
+                // (records 12 bytes apart, as many as a window takes)
+                let bytes = 12 * u64::from(shape.window.max(1));
                 let args = make(
                     D3D12_HEAP_TYPE_DEFAULT,
-                    &buffer_desc(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    &buffer_desc(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                 )?;
                 let up = make(
                     D3D12_HEAP_TYPE_UPLOAD,
-                    &buffer_desc(256, D3D12_RESOURCE_FLAG_NONE),
+                    &buffer_desc(bytes, D3D12_RESOURCE_FLAG_NONE),
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
                 )?;
                 let mut p = std::ptr::null_mut();
                 up.Map(0, None, Some(&mut p)).map_err(err)?;
-                std::slice::from_raw_parts_mut(p.cast::<u32>(), 3).copy_from_slice(&[
-                    shape.groups,
-                    1,
-                    1,
-                ]);
+                let records = shape.window.max(1) as usize;
+                for r in std::slice::from_raw_parts_mut(p.cast::<[u32; 3]>(), records) {
+                    *r = [shape.groups, 1, 1];
+                }
                 up.Unmap(0, None);
-                list.CopyBufferRegion(&args, 0, &up, 0, 12);
+                list.CopyBufferRegion(&args, 0, &up, 0, bytes);
                 list.ResourceBarrier(&[barrier(
                     &args,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -758,40 +770,69 @@ impl Host {
             for _ in 0..=shape.runs {
                 list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, q);
                 q += 1;
+                // The window: the records the last pass took, how many of
+                // them were drawn, and how many the next pass takes.
+                let most = shape.window.max(1);
+                let (mut taken, mut drawn, mut next) = (0u32, 0u32, 1u32);
                 for d in 0..shape.draws {
                     if let Some((croot, cpso, _, args, _, signature, user)) = &clamp {
-                        list.ResourceBarrier(&[
-                            uav_wait(),
-                            barrier(
-                                args,
-                                D3D12_RESOURCE_STATE_COMMON,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            ),
-                        ]);
-                        list.SetComputeRootSignature(croot);
-                        list.SetPipelineState(cpso);
-                        list.SetComputeRoot32BitConstants(
-                            0,
-                            user.len() as u32,
-                            user.as_ptr().cast(),
-                            0,
-                        );
-                        list.Dispatch(1, 1, 1);
-                        list.ResourceBarrier(&[
-                            uav_wait(),
-                            barrier(
-                                args,
-                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                            ),
-                        ]);
-                        list.SetPipelineState(&pso);
-                        list.ExecuteIndirect(signature, 1, args, 0, None, 0);
+                        if drawn == taken {
+                            let take = next.min(most);
+                            list.ResourceBarrier(&[
+                                uav_wait(),
+                                barrier(
+                                    args,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                ),
+                            ]);
+                            list.SetComputeRootSignature(croot);
+                            list.SetPipelineState(cpso);
+                            list.SetComputeRoot32BitConstants(
+                                0,
+                                user.len() as u32,
+                                user.as_ptr().cast(),
+                                0,
+                            );
+                            list.Dispatch(take.div_ceil(64), 1, 1);
+                            list.ResourceBarrier(&[
+                                uav_wait(),
+                                barrier(
+                                    args,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                ),
+                            ]);
+                            list.SetPipelineState(&pso);
+                            (taken, drawn) = (take, 0);
+                            next = if take == 1 { 16 } else { take * 2 };
+                        }
+                        // the window's records leave the indirect state after
+                        // each draw and come back to it by promotion
+                        let at = 12 * u64::from(drawn);
+                        list.ExecuteIndirect(signature, 1, args, at, None, 0);
                         list.ResourceBarrier(&[barrier(
                             args,
                             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                             D3D12_RESOURCE_STATE_COMMON,
                         )]);
+                        drawn += 1;
+                        if shape.every > 0 && (d + 1) % shape.every == 0 {
+                            // a pass of the title's between its draws
+                            list.SetComputeRootSignature(croot);
+                            list.SetPipelineState(cpso);
+                            list.SetComputeRoot32BitConstants(
+                                0,
+                                user.len() as u32,
+                                user.as_ptr().cast(),
+                                0,
+                            );
+                            list.Dispatch(1, 1, 1);
+                            list.SetPipelineState(&pso);
+                            if shape.restart {
+                                (taken, drawn, next) = (0, 0, 1);
+                            }
+                        }
                     } else {
                         list6.DispatchMesh(shape.groups, 1, 1);
                     }

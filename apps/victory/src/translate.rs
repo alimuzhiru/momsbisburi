@@ -344,7 +344,8 @@ pub fn run(
 }
 
 /// The GPU benchmark of `VICTORY_BENCH`'s pipelines (`emit::bench`), shaped
-/// by `VICTORY_BENCH_SHAPE=<groups>,<calls>,<runs>,<pattern>,<user>[,each]`
+/// by `VICTORY_BENCH_SHAPE=<groups>,<calls>,<runs>,<pattern>,<user>[,each][,clamp]
+/// [,win=<records>][,every=<calls>][,restart]` (see `emit::bench::Shape`)
 /// (default `64,200,9,0,0`; pattern and user data dwords in hex): the
 /// median and the spread of the microseconds per `DispatchMesh`.
 fn bench(benches: &[(String, Option<String>)], kept: &[(String, emit::HostShader)]) -> Result<()> {
@@ -359,6 +360,11 @@ fn bench(benches: &[(String, Option<String>)], kept: &[(String, emit::HostShader
             })
             .unwrap_or(default)
     };
+    let tagged = |tag: &str| {
+        shape_env
+            .split(',')
+            .find_map(|f| f.trim().strip_prefix(tag).and_then(|v| v.parse::<u32>().ok()))
+    };
     let shape = emit::bench::Shape {
         groups: num(64, false),
         draws: num(200, false),
@@ -367,6 +373,9 @@ fn bench(benches: &[(String, Option<String>)], kept: &[(String, emit::HostShader
         user: num(0, true),
         each: shape_env.contains("each"),
         clamp: shape_env.contains("clamp"),
+        window: tagged("win=").unwrap_or(1),
+        every: tagged("every=").unwrap_or(0),
+        restart: shape_env.contains("restart"),
     };
     println!("bench {shape:?}");
     let host = Host::new(false).map_err(anyhow::Error::msg)?;

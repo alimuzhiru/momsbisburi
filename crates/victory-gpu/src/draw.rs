@@ -81,69 +81,72 @@ fn write_skip() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
 }
 
-/// A run of indirect records clamped in one pass ([`windows`]): the host
-/// copy they came from (its number), their kind and stride, the offset of
-/// the first in that copy, how many, and the list's scratch buffer that
-/// holds them clamped, record `i` at `i * step`.
-#[derive(Clone)]
-struct Window {
-    copy: u64,
-    kind: u32,
-    stride: u32,
-    /// How far apart the records are in the copy, and in the scratch
-    /// buffer: what the title walks them by ([`windows`]).
-    step: u32,
-    base: u64,
-    records: u32,
-    scratch: ID3D12Resource,
+/// While a command is prepared with indirect windows of mode 2
+/// (`crate::argwindow`): the title memory its shaders may write (start, end),
+/// and whether they may write memory not known here.
+#[derive(Default)]
+struct Writes {
+    ranges: Vec<(u64, u64)>,
+    unknown: bool,
 }
 
-/// The most records clamped in one pass ([`windows`]).
-const WINDOW_MOST: u64 = 64;
+thread_local! {
+    /// The writes of the command being prepared ([`State::command_starts`]),
+    /// while windows of mode 2 are kept across commands.
+    static WRITES: std::cell::RefCell<Option<Writes>> = const { std::cell::RefCell::new(None) };
+}
 
-/// Whether indirect draws that read record after record of one argument
-/// buffer are clamped a window at a time (`VICTORY_INDIRECT_WINDOW=1`; off
-/// by default).
-///
-/// The title issues its mesh draws one record per call, each from the next
-/// slot of the same argument buffer: 3,460 a frame in gameplay, and before
-/// each our clamp ran as a compute dispatch of its own between two waits,
-/// so the card went from drawing to compute and back for every record. In
-/// the timing run of the lit scene (run 79) a shadow draw of next to
-/// nothing cost 14-16 microseconds, 4,126 records a frame.
-///
-/// With the switch, when a draw asks for a record a short step after the
-/// one drawn before, the clamp takes that record and the ones that step
-/// apart after it (16, then twice as many each time, [`WINDOW_MOST`] at
-/// most, never past the buffer) into
-/// the list's scratch buffer in one pass, and the draws that follow read
-/// their record there with no pass of ours, until one of these: a compute
-/// dispatch, a direct draw, an indirect call with a count buffer or more
-/// than one record, a draw whose shaders can store to buffers, a record
-/// outside the window, another host list.
-///
-/// The step is the one the title is seen to take, not the stride its
-/// command signature names: it draws one record a call, for which the
-/// stride means nothing, and the title names 12 bytes (the three
-/// words of a mesh dispatch) for records it keeps 32 bytes apart (2,173 of
-/// a frame's 3,349 mesh records in run 87's listed frame; 283 are 16
-/// apart, which ends a window). Walked by the named stride the window
-/// never opened: run 87, with the switch, still clamped 5,068 records a
-/// frame one at a time.
-///
-/// What it costs the guard against garbage records: nothing against a
-/// hang (every record is bounded as before and charged to the list's
-/// budget as before), but the budget is charged when a window is clamped,
-/// so also for records of the window's tail that are never drawn. Those
-/// hold garbage in this title (slots of all ones: run 93 spent lists'
-/// budgets on them and emptied the draws after), so in a window a record
-/// that asks for more than can run is left empty and charges nothing
-/// (`crate::indirect::bound_ahead`); a tail record that looks real is
-/// charged what it asks, a few thousand of 2^27. And arguments the title's CPU side changes are seen as
-/// before, at the next submission.
-fn windows() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
+/// Shaders of the command being prepared may write `len` bytes of title
+/// memory at `start` (noted only while [`WRITES`] is collecting).
+fn note_write(start: u64, len: u64) {
+    WRITES.with_borrow_mut(|w| {
+        if let Some(w) = w {
+            w.ranges.push((start, start.saturating_add(len.max(1))));
+        }
+    });
+}
+
+/// Shaders of the command being prepared may write title memory not known
+/// here.
+fn note_unknown() {
+    WRITES.with_borrow_mut(|w| {
+        if let Some(w) = w {
+            w.unknown = true;
+        }
+    });
+}
+
+/// What a shader that can store to buffers may write through unordered
+/// access view `view`: the title memory of a buffer view (its range, else
+/// its buffer), nothing for a texture view, memory not known for a buffer
+/// view without either; and the whole of a view's counter buffer.
+fn note_view_write(view: &View) {
+    match view {
+        View::Unordered(r, counter, desc) => {
+            if *counter != 0 {
+                match crate::resource::buffer_bytes(*counter as This) {
+                    Some((data, len)) => note_write(data as u64, len),
+                    None => note_unknown(),
+                }
+            }
+            let Some((data, len)) = crate::resource::buffer_bytes(*r as This) else {
+                return;
+            };
+            match desc.and_then(|_| crate::descriptor::host::buffer_range(view)) {
+                Some((at, n)) => note_write(at, n),
+                None => note_write(data as u64, len),
+            }
+        }
+        View::Placed(true, resource, _) if resource[0] == 1 => {
+            match crate::descriptor::host::buffer_range(view)
+                .or_else(|| crate::descriptor::host::buffer_extent(view))
+            {
+                Some((at, n)) => note_write(at, n),
+                None => note_unknown(),
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What one title list has set, and what its host list was last given.
@@ -175,9 +178,9 @@ pub(crate) struct State {
     scissors: Vec<RECT>,
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
-    /// The indirect records clamped last, if later draws may still read
-    /// them ([`windows`]).
-    window: Option<Window>,
+    /// Indirect records clamped ahead of the draws that read them
+    /// (`crate::argwindow`).
+    windows: crate::argwindow::Windows<ID3D12Resource>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -448,6 +451,48 @@ impl State {
     pub(crate) fn host_state_lost(&mut self) {
         // No title heaps (0) differ from what the host list has, too.
         (self.host_pipeline, self.host_roots, self.host_heaps) = (0, [0; 2], [usize::MAX; 2]);
+        // What the others recorded may have written anything.
+        self.end_windows();
+    }
+
+    /// Ends every indirect window.
+    fn end_windows(&mut self) {
+        let _ended = self.windows.clear();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::WindowEndedOther, _ended as u64);
+    }
+
+    /// A command whose shaders may write memory starts: in window mode 1
+    /// it ends the indirect windows (it may write the records they hold
+    /// clamped); in mode 2 what it may write is noted while it is bound
+    /// ([`State::command_bound`]).
+    fn command_starts(&mut self) {
+        if crate::argwindow::mode() == 2 {
+            WRITES.set(Some(Writes::default()));
+        } else if !self.windows.is_empty() {
+            self.end_windows();
+        }
+    }
+
+    /// The command started is bound: the indirect windows whose records
+    /// its shaders may write end (mode 2).
+    fn command_bound(&mut self) {
+        let Some(writes) = WRITES.take() else {
+            return;
+        };
+        if self.windows.is_empty() {
+            return;
+        }
+        let _ended = self.windows.written(&writes.ranges, writes.unknown);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            if writes.unknown {
+                crate::copystat::C::WindowEndedUnknown
+            } else {
+                crate::copystat::C::WindowEndedWrite
+            },
+            _ended as u64,
+        );
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -906,6 +951,16 @@ impl State {
             // copied back into title memory afterwards.
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            // For indirect windows: a shader that stores by raw address or
+            // to buffers it picks from the heap by a computed index may
+            // write anything.
+            let stores = t.stores || !write_skip();
+            if stores
+                && (t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                    || t.host.root_srvs.contains(&victory_shader::emit::SLOT_STRIDES))
+            {
+                note_unknown();
+            }
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
@@ -1043,6 +1098,15 @@ impl State {
                         None
                     }
                 };
+                // A root view has no size: the rest of the title's buffer,
+                // or anything as a root descriptor.
+                if stores && let Some(a) = address {
+                    if !crate::pipeline::host::bounded_root_srvs() {
+                        note_unknown();
+                    } else if let Some(s) = crate::shadow::find(a, 1) {
+                        note_write(a, s.left(a));
+                    }
+                }
                 if !self.root_uav(list, address, param, compute, writes) {
                     return false;
                 }
@@ -1051,6 +1115,7 @@ impl State {
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        self.command_bound();
         #[cfg(feature = "diagnostics")]
         crate::capture::binding("");
         true
@@ -1692,6 +1757,7 @@ impl State {
         float: bool,
         rects: &[RECT],
     ) {
+        self.command_starts();
         let Some(view) = crate::descriptor::view(cpu) else {
             once!("an unordered access clear of a slot without a view");
             return;
@@ -1714,6 +1780,7 @@ impl State {
             return;
         };
         readable(list, ResourceType::Uav, &view);
+        self.command_bound();
         self.bind_heaps(list);
         list.keep(&resource);
         let gpu = visible.gpu(slot);
@@ -1733,7 +1800,7 @@ impl State {
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         // It may write the arguments a window holds clamped.
-        self.window = None;
+        self.command_starts();
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -1866,7 +1933,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        self.window = None;
+        self.command_starts();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = mesh_test() != 1
@@ -2189,7 +2256,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        self.window = None;
+        self.command_starts();
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -2294,7 +2361,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        self.window = None;
+        self.command_starts();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -2414,84 +2481,108 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
-        // A window of records clamped in one pass (`windows`): for single
-        // records without a count buffer, drawn by shaders that store to no
-        // buffer. Anything else ends the window: it uses the scratch buffer
-        // or may write the arguments.
+        // Windows of records clamped in one pass (`crate::argwindow`): for
+        // single records without a count buffer, drawn by shaders that store
+        // to no buffer.
         const WINDOW_USE: usize = usize::MAX - 0x77;
+        let mode = crate::argwindow::mode();
         let offset = args.offset(arguments);
-        let windowed = windows()
+        let windowed = mode > 0
             && kind != DISPATCH
             && max == 1
             && count.is_none()
             && !p.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
-        // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
-            self.window = None;
+        // reset) has other buffers, or these with old bytes.
+        if list.first_use(WINDOW_USE) && !self.windows.is_empty() {
+            self.end_windows();
         }
-        let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
-        let hit = self
-            .window
-            .as_ref()
-            .filter(|w| same(w) && offset >= w.base)
-            .filter(|w| (offset - w.base) % u64::from(w.step) == 0 && (offset - w.base) / u64::from(w.step) < u64::from(w.records))
-            .map(|w| (w.scratch.clone(), offset - w.base));
+        if mode == 2 {
+            // What this command's shaders may write ends the windows of it
+            // (`command_bound`); its own clamp goes elsewhere.
+            WRITES.set(Some(Writes::default()));
+        } else if !windowed && !self.windows.is_empty() {
+            // Mode 1: it uses the scratch buffer or may write the arguments.
+            self.end_windows();
+        }
+        let key = crate::argwindow::Key { copy: args.id(), kind, stride };
+        let hit = if windowed {
+            self.windows.hit(key, offset).map(|(w, at)| (w.scratch.clone(), at, w.refresh))
+        } else {
+            None
+        };
         let (bounded, at) = match hit {
-            Some(hit) => hit,
+            Some((scratch, at, (address, bytes))) => {
+                // A title copy into the buffer recorded since the clamp
+                // reaches the host copy before the list runs, as it would
+                // for a record clamped now.
+                args.refresh(list, address, bytes);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WindowHits, 1);
+                (scratch, at)
+            }
             None => {
-                // A record a short step after the last window's last one
-                // (the same step as that window's, if it had one): the
-                // title walks the buffer, so the ones that step apart
-                // after it are clamped with it.
-                let (step, records) = match &self.window {
-                    Some(w) if windowed && same(w) => {
-                        let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
-                        let step = offset.saturating_sub(last);
-                        let walks = step >= u64::from(stride)
-                            && step <= 256
-                            && step % 4 == 0
-                            && (w.records == 1 || step == u64::from(w.step));
-                        if walks {
-                            let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
-                            (step as u32, (if w.records == 1 { 16 } else { w.records * 2 }).min(fit).max(1))
-                        } else {
-                            (stride, max)
-                        }
-                    }
-                    _ => (stride, max),
+                let (step, records) = if windowed {
+                    self.windows.plan(mode, key, offset, args.left(arguments))
+                } else {
+                    (stride, max)
                 };
-                args.refresh(list, arguments, len.max(u64::from(step) * u64::from(records)));
+                let refresh = (arguments, len.max(u64::from(step) * u64::from(records)));
+                args.refresh(list, refresh.0, refresh.1);
                 if let Some((s, at)) = &counter {
                     s.refresh(list, *at, 4);
                 }
                 // Bounded first: the clamp binds a compute pipeline of its
                 // own and copies clamped active records into a scratch
-                // buffer at offset 0.
+                // buffer at offset 0 (in mode 2 a window's, into a buffer of
+                // the window's slot).
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let slot = (windowed && mode == 2).then(|| self.windows.slot(key));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
-                } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                let ahead = windowed && records > 1;
+                let bounded = match slot {
+                    Some(slot) => crate::indirect::bound_window(
+                        list,
+                        slot,
+                        (&args.buffer, offset),
+                        (kind, step, records),
+                        ahead,
+                    ),
+                    None if ahead => {
+                        crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    }
+                    None => crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records)),
                 };
                 let Some(bounded) = bounded else {
-                    self.window = None;
+                    if mode != 2 && !self.windows.is_empty() {
+                        self.end_windows();
+                    }
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
-                self.window = windowed.then(|| Window {
-                    copy: args.id(),
-                    kind,
-                    stride,
-                    step,
-                    base: offset,
-                    records,
-                    scratch: bounded.clone(),
-                });
+                if windowed {
+                    // The title memory the records were clamped from.
+                    let end = arguments + u64::from(records) * u64::from(step.max(stride));
+                    let window = crate::argwindow::Window::new(
+                        key,
+                        step,
+                        offset,
+                        records,
+                        (arguments, end),
+                        refresh,
+                        slot.unwrap_or(0),
+                        bounded.clone(),
+                    );
+                    let _ended = self.windows.open(mode, window);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::copystat::add(crate::copystat::C::WindowOpened, 1);
+                        crate::copystat::add(crate::copystat::C::WindowEndedOther, _ended as u64);
+                    }
+                }
                 (bounded, 0)
             }
         };
@@ -2618,6 +2709,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    if kind == ResourceType::Uav && (STORES.get() || !write_skip()) {
+        note_view_write(view);
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {

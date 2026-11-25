@@ -127,6 +127,16 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Indirect windows (`crate::argwindow`): opened (each one of the
+    /// bounded commands above), draws served from one, and windows ended by
+    /// a command that may write their records' memory, by one whose writes
+    /// are not known, and otherwise (another command in mode 1, another
+    /// window in its place, a new host list).
+    WindowOpened,
+    WindowHits,
+    WindowEndedWrite,
+    WindowEndedUnknown,
+    WindowEndedOther,
 }
 const COUNTERS: usize = 80;
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
@@ -1242,6 +1252,17 @@ pub(crate) fn log(frames: f64) {
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    if c[C::WindowOpened as usize] + c[C::WindowHits as usize] > 0.0 {
+        tracing::info!(
+            "  indirect windows (VICTORY_INDIRECT_WINDOW={}), per frame: {:.0} opened, {:.0} draws served              from one; ended {:.0} by a write to their records, {:.0} by writes not known, {:.0} otherwise",
+            crate::argwindow::mode(),
+            c[C::WindowOpened as usize],
+            c[C::WindowHits as usize],
+            c[C::WindowEndedWrite as usize],
+            c[C::WindowEndedUnknown as usize],
+            c[C::WindowEndedOther as usize],
+        );
+    }
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();
