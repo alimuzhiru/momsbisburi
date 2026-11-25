@@ -1890,8 +1890,11 @@ impl HostHeap {
         // were most of the 26,000 to 43,000 records a frame this pass
         // mirrored in run 200 and in the play session after it, each then
         // made and brought up to date once more by the pass over buffer
-        // views (some 50 ms a frame). `VICTORY_HEAP_SYNC_TABLES=1`: they
-        // are mirrored too, as in run 200.
+        // views (some 50 ms a frame). Only with `VICTORY_HEAP_SYNC_TABLES=0`:
+        // in this tree (rt-lighting with the VItoriaBr merge) leaving them
+        // lost textures the shaders pick by index from those slots: hair
+        // came out blond with a dither pattern, room walls untextured
+        // (run sync1); mirrored again, the picture is right (sync2).
         if !sync_tables() && self.tabled_lately(index, crate::frame::current()) {
             COPIED_TABLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return false;
@@ -2228,11 +2231,12 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 type Kept = Option<ID3D12Resource>;
 
 /// Whether the pass over records copied in as bytes also mirrors slots
-/// that draws read through tables lately (`VICTORY_HEAP_SYNC_TABLES=1`;
-/// off by default: [`HostHeap::mirror_copied`]).
+/// that draws read through tables lately (on by default here;
+/// `VICTORY_HEAP_SYNC_TABLES=0` leaves them to their draws as the fork's
+/// 9376fd6 does: [`HostHeap::mirror_copied`]).
 fn sync_tables() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_TABLES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC_TABLES").is_none_or(|v| v != "0"))
 }
 
 /// Since the last frame line: slots on changed heap pages that
