@@ -98,6 +98,10 @@ enum Command {
         /// contains this text.
         #[arg(long)]
         only: Option<String>,
+        /// Only translate into the shader cache `run` reads (the warm-up):
+        /// every container found, once, nothing else checked or listed.
+        #[arg(long, conflicts_with_all = ["validate", "pipelines", "list"])]
+        cache: bool,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -164,20 +168,30 @@ fn main() -> Result<()> {
         } => shader::run(paths, verbose || disasm, disasm, only.as_deref(), effects),
         Command::Translate {
             paths,
+            jobs,
+            cache: true,
+            ..
+        } => {
+            // The cache is the run's: translate as the run does on this
+            // machine (its GPU's wave size and view heap cap), unless the
+            // switches below say otherwise.
+            #[cfg(windows)]
+            if !victory_gpu::shader_cache::as_on_this_host() {
+                eprintln!("no host GPU: translating with the switches' or the default host settings");
+            }
+            translate_switches();
+            translate::warm(paths, jobs)
+        }
+        Command::Translate {
+            paths,
             validate,
             pipelines,
             list,
             jobs,
             only,
+            cache: false,
         } => {
-            // `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap is capped
-            if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_view_heap_limit(n);
-            }
-            // `VICTORY_HOST_WAVE=32`: translate as for a GPU whose waves are at most 32 lanes
-            if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
-                victory_shader::emit::set_host_max_wave(n);
-            }
+            translate_switches();
             translate::run(paths, validate, pipelines, list, jobs, only.as_deref())
         }
         Command::Run {
@@ -237,4 +251,16 @@ pub(crate) fn default_paths(paths: Vec<PathBuf>) -> Result<Vec<PathBuf>> {
         "no paths given and none configured (see victory.example.toml)"
     );
     Ok(all)
+}
+
+/// `VICTORY_VIEW_LIMIT=<null slot>`: translate as on a host whose view heap
+/// is capped; `VICTORY_HOST_WAVE=32`: as for a GPU whose waves are at most
+/// 32 lanes.
+fn translate_switches() {
+    if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+        victory_shader::emit::set_view_heap_limit(n);
+    }
+    if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+        victory_shader::emit::set_host_max_wave(n);
+    }
 }

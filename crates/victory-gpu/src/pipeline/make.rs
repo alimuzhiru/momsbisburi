@@ -140,6 +140,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// At the title's creation of a pipeline: starts it at once if an earlier
 /// run drew with it (during loading, so the world's first frames find it).
 pub(crate) fn early(p: &Arc<Pending>) {
+    super::library::note_created(&p.key);
     if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
@@ -371,10 +372,10 @@ mod tests {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         let p = Arc::new(p);
 
-        assert!(!super::super::library::wanted_early(&p.key));
+        assert!(!super::super::library::noted(&p.key));
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
-        assert!(super::super::library::wanted_early(&p.key));
+        assert!(super::super::library::noted(&p.key));
     }
 
     #[test]
