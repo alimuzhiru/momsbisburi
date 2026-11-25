@@ -1619,32 +1619,115 @@ unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
+/// The frame line of `VICTORY_VIEW_MARKS=1` (`crate::shadow::view_marks`),
+/// per frame: the compares of copies in the card's memory by marked pages
+/// against those of whole ranges, the pieces sent up whose hashes were made
+/// unknown against those hashed again, and the pages the last compare found
+/// marked (in the bitmap since the compare before it).
+fn marks_line(frames: f64) {
+    if !crate::shadow::view_marks() {
+        return;
+    }
+    let c: Vec<f64> = MARK_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let marked: u64 = {
+        let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        work.as_ref().map_or(0, |work| {
+            // SAFETY: the counts' dwords at the end of the mapped results;
+            // the card may be writing them (a count of then or of now).
+            unsafe {
+                let at = (work.differs.1 as *const u8).add(work.differs.2 as usize).cast::<u32>();
+                (0..(MARK_COUNTS / 4) as usize).map(|i| u64::from(at.add(i).read_volatile())).sum()
+            }
+        })
+    };
+    tracing::info!(
+        "view marks (VICTORY_VIEW_MARKS=1) per frame: {:.0} ranges compared by marked pages ({:.0} pieces looked at, {:.0} \
+         flagged and fetched), {:.0} ranges compared whole (writes declared without marks: {:.0} pieces, {:.0} flagged); \
+         after sends {:.0} pieces' hashes made unknown, {:.0} hashed again; {:.1} copies got exact hashes, {:.1} bitmap \
+         clears; {marked} pages were marked at the last clear",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]
+    );
+}
+
+/// The bytes at the end of `CardWork::differs` where [`CARD_COMPARE`]'s mode
+/// 4 counts the marked pages it clears (`VICTORY_VIEW_MARKS=1`): a dword per
+/// 32 bitmap dwords.
+const MARK_COUNTS: u64 = (victory_shader::emit::MARK_PAGES as u64 / 32 / 32) * 4;
+
+/// With `VICTORY_VIEW_MARKS=1`, since the last frame line: ranges compared
+/// by their marked pages, their pieces, of those the pieces flagged
+/// (fetched); ranges compared whole although marks are on (their copy had
+/// writes declared without marks), their pieces, flagged; pieces sent up
+/// whose hashes were made unknown, pieces hashed again; copies whose hashes
+/// became exact; compares that counted and cleared the bitmap.
+static MARK_STATS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
 /// The compare of a declared range of a copy in the card's memory with
 /// its bytes from before, one thread per 64 KiB piece (cut at multiples of
 /// 64 KiB of title memory, as `Shadow::card_piece` cuts them): `differs`
 /// gets a dword per piece, 1 where a byte differs. The offsets are widened
 /// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
 /// byte just outside the range costs a fetch that finds nothing.
+///
+/// With `VICTORY_VIEW_MARKS=1` (`crate::shadow::view_marks`): `marks` is
+/// the title page of the copy's piece 0 when every write declared for the
+/// copy is marked, and a piece whose page is not marked in the written-pages
+/// bitmap (`written`) is not hashed: unchanged. Mode 3 makes the hashes of
+/// the pieces sent up unknown (all zero) instead of hashing them again; an
+/// unknown hash differs from every piece's, and the compare then keeps the
+/// piece's. Mode 4 counts the bits of `pieces` dwords of the bitmap from
+/// dword `first`, 32 dwords per thread, into dword `thread` of `differs`
+/// from byte `out_at`, and clears them.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
+#define NONE 0xffffffffu
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
     uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
     uint pieces;
     uint out_at;   // the first piece's dword in `differs`, in bytes
-    uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
+    uint compare;  // 0: the hashes are stored; 1: compared with those stored (2: and then stored); 3: made unknown; 4: the marks counted and cleared
+    uint marks;    // 1 and 2: the title page of piece 0, whose pieces are hashed only where marked; NONE: all
 };
 ByteAddressBuffer now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
-// last sent up (or hashed whole, the first time).
+// last sent up (or hashed whole, the first time); all zero: unknown.
 RWByteAddressBuffer hashes : register(u0);
 RWByteAddressBuffer differs : register(u1);
+// A bit per 64 KiB title page written through views (`VICTORY_VIEW_MARKS`).
+RWByteAddressBuffer written : register(u2);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    if (compare == 4u) {
+        if (id.x * 32u >= pieces) return;
+        uint counted = 0u;
+        uint end = min(id.x * 32u + 32u, pieces);
+        [loop]
+        for (uint i = id.x * 32u; i < end; i++) {
+            uint w = written.Load((first + i) * 4u);
+            if (w != 0u) {
+                counted += countbits(w);
+                written.Store((first + i) * 4u, 0u);
+            }
+        }
+        differs.Store(out_at + id.x * 4u, counted);
+        return;
+    }
     if (id.x >= pieces) return;
     uint piece = first + id.x;
+    if (compare == 3u) {
+        hashes.Store4(piece * 16u, uint4(0u, 0u, 0u, 0u));
+        return;
+    }
+    if (compare != 0u && marks != NONE) {
+        uint page = marks + piece;
+        if (((written.Load((page >> 5) * 4u) >> (page & 31u)) & 1u) == 0u) {
+            differs.Store(out_at + id.x * 4u, 0u);
+            return;
+        }
+    }
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
@@ -1657,10 +1740,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         h = h.yzwx ^ (h >> 15);
     }
     if (compare != 0u) {
-        differs.Store(out_at + id.x * 4u, any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
+        uint4 was = hashes.Load4(piece * 16u);
+        differs.Store(out_at + id.x * 4u, any(h != was) ? 1u : 0u);
         // With the copy-back on its own thread: the next compare of the
-        // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
+        // piece finds what is written from here on. An unknown hash is
+        // replaced by the piece's (what the merge changes is sent up, and
+        // its hash made again then).
+        if (compare == 2u || all(was == uint4(0u, 0u, 0u, 0u))) hashes.Store4(piece * 16u, h);
     } else {
         hashes.Store4(piece * 16u, h);
     }
@@ -1878,6 +1964,11 @@ struct CardRange {
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
+    /// With `crate::shadow::view_marks`, when every write declared for the
+    /// copy in the submission is marked: the title page of the copy's piece
+    /// 0 ([`CARD_COMPARE`]'s `marks`), whose unmarked pieces the compare
+    /// takes as unchanged; else `MARK_NONE`.
+    marks: u32,
 }
 
 /// What a submission does for copies in the card's memory.
@@ -1917,8 +2008,10 @@ enum Step {
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
     Host(Box<dyn Fn() + Send>),
-    /// Shaders write a range (address, bytes) of a buffer's host copy.
-    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    /// Shaders write a range (address, bytes) of a buffer's host copy;
+    /// whether through views of it whose writes mark their pages
+    /// (`crate::shadow::view_marks`).
+    GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize, bool),
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
     Texture(std::sync::Arc<crate::texture::Staging>),
@@ -3564,7 +3657,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
     let mut back: Vec<Declared> = Vec::new();
     for list in runs {
         for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
+            if let Step::GpuWrite(shadow, address, len, _) = step {
                 let range = (*address, *address + *len);
                 match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
                     Some((_, ranges)) => {
@@ -3962,6 +4055,8 @@ impl Host {
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
+        // SAFETY: the mapping's last bytes; nothing of ours ran with it.
+        unsafe { std::ptr::write_bytes(data.add((RESULTS - MARK_COUNTS) as usize), 0, MARK_COUNTS as usize) };
         name(&differs, || "card compare results".into());
         // SAFETY: the blob's own bytes; the root signature is inside the
         // shader.
@@ -3982,7 +4077,9 @@ impl Host {
                 fetch: list()?,
                 root,
                 pso,
-                differs: (differs, data as usize, RESULTS),
+                // (The last `MARK_COUNTS` bytes hold the compare's counts of
+                // marked pages.)
+                differs: (differs, data as usize, RESULTS - MARK_COUNTS),
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -4091,25 +4188,41 @@ impl Host {
         if !crate::shadow::cards() {
             return None;
         }
-        // The ranges this submission's shaders may write, per copy.
-        let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
+        // The ranges this submission's shaders may write, per copy, and
+        // whether every one was declared through views whose writes mark
+        // their pages (`crate::shadow::view_marks`).
+        let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, bool)> = Vec::new();
         for list in runs {
             for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
+                if let Step::GpuWrite(shadow, address, len, marked) = step
                     && shadow.carded()
                 {
                     let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
+                    match declared.iter_mut().find(|(s, _, _)| Arc::ptr_eq(s, shadow)) {
+                        Some((_, ranges, all)) => {
+                            *all &= *marked;
                             if !ranges.contains(&range) {
                                 ranges.push(range);
                             }
                         }
-                        None => declared.push((shadow.clone(), vec![range])),
+                        None => declared.push((shadow.clone(), vec![range], *marked)),
                     }
                 }
             }
         }
+        // A copy with writes declared without marks keeps exact hashes from
+        // now on: what is sent up of it is hashed again.
+        let marks_on = crate::shadow::view_marks();
+        if marks_on {
+            for (shadow, _, all) in &declared {
+                if !*all && shadow.marked() && shadow.card_make_exact() {
+                    MARK_STATS[8].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        // The bitmap of marked pages, or (for the compare's root parameter,
+        // which it then never reads) the results.
+        let written = crate::shadow::view_writes().filter(|_| marks_on);
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4141,7 +4254,7 @@ impl Host {
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
-        for (shadow, _) in &declared {
+        for (shadow, _, _) in &declared {
             if shadow.card_make_before(|size| {
                 let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
@@ -4250,19 +4363,29 @@ impl Host {
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                        list.SetComputeRootUnorderedAccessView(4, written.unwrap_or(&work.differs.0).GetGPUVirtualAddress());
+                        let first_time = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                        let runs: Vec<crate::shadow::CardSpan> = if first_time {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
                             ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
                         };
+                        // A copy whose writes are all marked: the pieces
+                        // sent up get unknown hashes, not hashed again (a
+                        // pass of a 64 KiB walk per thread each).
+                        let unknown = !first_time && !shadow.card_exact();
                         // The same pieces in fewer passes (`rehash_runs`).
                         let runs = if rehash_runs() { crate::shadow::joined_piece_runs(runs) } else { runs };
                         CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                         CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
                         for run in runs {
-                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            let mode = if unknown { 3 } else { 0 };
+                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, mode, victory_shader::emit::MARK_NONE];
+                            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                             list.Dispatch(run.pieces.div_ceil(64), 1, 1);
+                            if marks_on {
+                                MARK_STATS[if unknown { 6 } else { 7 }].fetch_add(u64::from(run.pieces), Ordering::Relaxed);
+                            }
                         }
                     }
                     crate::cardmeter::end(list, timed);
@@ -4290,7 +4413,8 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
+        for (shadow, ranges, all) in &declared {
+            let marks = if marks_on && *all { shadow.mark_page0() } else { victory_shader::emit::MARK_NONE };
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -4312,6 +4436,7 @@ impl Host {
                     span,
                     at,
                     compared,
+                    marks,
                 });
                 if compared {
                     at += span.pieces;
@@ -4319,6 +4444,7 @@ impl Host {
             }
         }
         work.taken = at;
+        let clear_marks = written.is_some() && plan.ranges.iter().any(|r| r.compared);
         if plan.ranges.iter().any(|r| r.compared) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -4345,12 +4471,14 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, written.unwrap_or(&work.differs.0).GetGPUVirtualAddress());
                     for r in plan.ranges.iter().filter(|r| r.compared) {
                         let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                             continue;
                         };
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                        let constants =
+                            [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if flown { 2 } else { 1 }, r.marks];
+                        list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                         list.Dispatch(r.span.pieces.div_ceil(64), 1, 1);
@@ -4390,6 +4518,33 @@ impl Host {
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
                     }
+                    // The marks these compares read (and those of earlier
+                    // submissions without a compare) are counted and
+                    // cleared, behind every read of them; the next
+                    // submission's lists mark afresh.
+                    if clear_marks && let Some(bitmap) = written {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        let results = work.differs.0.GetGPUVirtualAddress();
+                        list.SetComputeRootShaderResourceView(1, results);
+                        list.SetComputeRootUnorderedAccessView(2, results);
+                        list.SetComputeRootUnorderedAccessView(3, results);
+                        list.SetComputeRootUnorderedAccessView(4, bitmap.GetGPUVirtualAddress());
+                        let words = victory_shader::emit::MARK_PAGES / 32;
+                        let constants = [0, 0, 0, words, work.differs.2 as u32, 4, 0];
+                        list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+                        list.Dispatch(words.div_ceil(32 * 64), 1, 1);
+                        MARK_STATS[9].fetch_add(1, Ordering::Relaxed);
+                    }
                     crate::cardmeter::end(list, timed);
                     list.Close()?;
                     list.cast()
@@ -4425,6 +4580,20 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        if crate::shadow::view_marks() {
+            // SAFETY: the mapping of the results, which the plan's compare
+            // (it has run) wrote, and which no later plan has been given.
+            let differs = unsafe { std::slice::from_raw_parts(work.differs.1 as *const u32, (work.differs.2 / 4) as usize) };
+            for r in plan.ranges.iter().filter(|r| r.compared) {
+                let flagged = (0..r.span.pieces)
+                    .filter(|&p| differs.get((r.at + p) as usize).is_some_and(|&d| d != 0))
+                    .count() as u64;
+                let k = if r.marks == victory_shader::emit::MARK_NONE { 3 } else { 0 };
+                MARK_STATS[k].fetch_add(1, Ordering::Relaxed);
+                MARK_STATS[k + 1].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                MARK_STATS[k + 2].fetch_add(flagged, Ordering::Relaxed);
+            }
+        }
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
@@ -6511,15 +6680,18 @@ impl HostList {
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
     /// host copy: copied back into title memory once the list has run.
+    /// `marked`: they mark the pages they write there
+    /// (`crate::shadow::view_marks`).
     pub(crate) fn defer_gpu_write(
         &self,
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
+        marked: bool,
     ) {
         self.deferred()
             .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+            .push(Step::GpuWrite(shadow.clone(), address, len, marked));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -6934,7 +7106,7 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::GpuWrite(shadow, address, len) => {
+                Step::GpuWrite(shadow, address, len, _) => {
                     // The shaders start from the title's data: this copy's
                     // pending refresh first. The other copies' wait for
                     // the next flush of all (flushing all of them at every
@@ -7626,6 +7798,7 @@ impl Meter {
             }
         }
         crate::shadow::back_line(frames);
+        marks_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
@@ -8668,7 +8841,7 @@ void main() {
             unsafe { dword(from(k)).write_volatile(titles(k)) };
             let list = host.new_list().expect("a host list");
             shadow.refresh(&list, title as u64, LEN as u64);
-            shadow.gpu_writes(&list, (title as usize + (30 + k) * PIECE) as u64, PIECE as u64);
+            shadow.gpu_writes(&list, (title as usize + (30 + k) * PIECE) as u64, PIECE as u64, false);
             // SAFETY: an open list; the copy's buffer, with unordered
             // access; the shader's own root signature.
             unsafe {
@@ -8821,7 +8994,7 @@ void main() {
         let record = |piece: usize, first: u32, last: u32, spin: u32| {
             let list = host.new_list().expect("a host list");
             shadow.refresh(&list, title as u64, LEN as u64);
-            shadow.gpu_writes(&list, (title as usize + piece * PIECE) as u64, PIECE as u64);
+            shadow.gpu_writes(&list, (title as usize + piece * PIECE) as u64, PIECE as u64, false);
             // SAFETY: an open list; the copy's buffer, with unordered
             // access; the shader's own root signature.
             unsafe {

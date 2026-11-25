@@ -109,6 +109,8 @@ mod semantics_tests;
 mod shader;
 mod threading;
 #[cfg(all(test, windows))]
+mod marks_tests;
+#[cfg(all(test, windows))]
 mod stride_tests;
 #[cfg(all(test, windows))]
 mod synthetic_tests;
@@ -131,6 +133,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_max_wave, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
+    MARK_NONE, MARK_PAGES, SLOT_MARKS, SLOT_MARKS_COUNT, SLOT_WRITES,
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_VIEW_BYTES, SLOT_VIEWS, SLOT_VIEWS_COUNT, USER_BVH_LIVE, USER_DATA_SPACE,
     USER_MEMORY_BASE, USER_MEMORY_TAG, USER_VIEW_ADDRESS, USER_VIEW_BIAS, BENCH_SLOTS, bench_bindings,
@@ -152,6 +155,28 @@ pub fn loop_limit() -> u32 {
     *LIMIT.get_or_init(|| {
         parse_loop_limit(std::env::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
     })
+}
+
+/// Whether translated programs mark the 64 KiB title pages they write
+/// through unordered buffer views (`VICTORY_VIEW_MARKS=1`; off by default):
+/// see [`SLOT_MARKS`]. Off, translations are as they were without it. The
+/// host reads the same switch (`victory-gpu`'s `shadow::view_marks`): the
+/// compare of copies in the card's memory then looks only at marked pages.
+/// The switch is part of the shader cache's key (every `"VICTORY_*"` name
+/// in this crate is).
+pub fn view_marks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = MARKS_FOR_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_MARKS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`view_marks`] for the tests on this thread, if set.
+    pub(crate) static MARKS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Which of a translated program's group barriers wait for the whole
