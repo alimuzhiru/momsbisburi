@@ -31,10 +31,14 @@
 //! is charged to the list's budget although it is never drawn. Windows
 //! double, so that charge is at most about what the run drew before it.
 
-/// Which windows: 0 none, 1 or 2 (see the module notes).
+/// Which windows: 0 none, 1 or 2 (see the module notes). 0 for the rest
+/// of the run from the first error the card's driver reports to the
+/// system (`crate::drvwatch`): losses of the card in runs with windows
+/// were announced that way seconds ahead.
 pub(crate) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_INDIRECT_WINDOW").ok().as_deref()))
+    let mode = *MODE.get_or_init(|| parse_mode(std::env::var("VICTORY_INDIRECT_WINDOW").ok().as_deref()));
+    if mode != 0 && crate::drvwatch::tripped() { 0 } else { mode }
 }
 
 /// [`mode`] of the switch's value. Pure, for testing.

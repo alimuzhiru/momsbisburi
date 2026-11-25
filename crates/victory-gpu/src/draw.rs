@@ -2281,6 +2281,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // A program that walks ray-tracing structures nothing has built.
+        if crate::pipeline::walk_held(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -3125,6 +3131,13 @@ impl State {
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
         }
+        // A program that walks ray-tracing structures nothing has built:
+        // dropped before the argument clamp, like a skipped one.
+        if crate::pipeline::walk_held(self.pipeline as This) {
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
+            return false;
+        }
         const DRAW: u32 = 0;
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
@@ -3220,18 +3233,28 @@ impl State {
         }
         let key = crate::argwindow::Key { copy: args.id(), kind, stride };
         let hit = if windowed {
-            self.windows.hit(key, offset).map(|(w, at)| (w.scratch.clone(), at, w.refresh))
+            self.windows.hit(key, offset).map(|(w, at)| (w.scratch.clone(), at, w.refresh, w.step))
         } else {
             None
         };
         let (bounded, at) = match hit {
-            Some((scratch, at, (address, bytes))) => {
+            Some((scratch, at, (address, bytes), step)) => {
                 // A title copy into the buffer recorded since the clamp
                 // reaches the host copy before the list runs, as it would
                 // for a record clamped now.
                 args.refresh(list, address, bytes);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::WindowHits, 1);
+                // Diagnostics of windows (mode 1, the shared scratch
+                // buffer): the record clamped again and compared
+                // (`crate::indirect::window_check`).
+                if mode == 1
+                    && crate::indirect::window_check()
+                    && crate::indirect::check_hit(list, (&args.buffer, offset), (kind, step), &scratch, at)
+                {
+                    self.host_pipeline = 0;
+                    self.host_roots[1] = 0;
+                }
                 (scratch, at)
             }
             None => {
@@ -3306,7 +3329,6 @@ impl State {
             _ => false,
         };
         if !ran {
-            crate::indirect::done(list, &bounded);
             why("prepare failed");
             return false;
         }
@@ -3332,7 +3354,9 @@ impl State {
         if kind == MESH {
             self.mesh_scissor(list, false);
         }
-        crate::indirect::done(list, &bounded);
+        // The scratch buffer stays readable as arguments: the next draw of
+        // the window reads it with no barrier, and the next clamp moves it
+        // back (`crate::indirect`).
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
