@@ -1157,6 +1157,19 @@ mod host {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
+                    // Sticks as the stand-in pad has them: W/A/S/D the left
+                    // stick, J/L/I/K the right (the camera), full deflection.
+                    match vk {
+                        b'A' => pad.left_x = -1.0,
+                        b'D' => pad.left_x = 1.0,
+                        b'W' => pad.left_y = 1.0,
+                        b'S' => pad.left_y = -1.0,
+                        b'J' => pad.right_x = -1.0,
+                        b'L' => pad.right_x = 1.0,
+                        b'I' => pad.right_y = 1.0,
+                        b'K' => pad.right_y = -1.0,
+                        _ => {}
+                    }
                 }
             }
             Some(pad)
