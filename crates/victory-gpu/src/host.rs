@@ -2814,7 +2814,8 @@ fn copies_to_card(runs: &[&HostList]) -> usize {
             });
             deferred.copies[i] = Step::Refresh(from, src, len);
             deferred.copies.insert(i + 1, Step::Refresh(to.clone(), dst, len));
-            deferred.copies.insert(i + 2, Step::GpuWrite(to, dst, len));
+            // A copy of ours, not a store through a marking view: compared whole.
+            deferred.copies.insert(i + 2, Step::GpuWrite(to, dst, len, false));
             moved += 1;
             i += 3;
             shift += 2;
