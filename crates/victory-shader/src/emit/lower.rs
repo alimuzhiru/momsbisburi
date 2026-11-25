@@ -79,6 +79,8 @@ pub(crate) struct Lowered {
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
+    #[cfg(test)]
+    pub barrier_modes: Vec<u32>,
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
@@ -1459,6 +1461,37 @@ fn half_input_partners(io: &StageIo, inputs: &[SigElement]) -> HashMap<u8, u8> {
     partners
 }
 
+/// Whether the title's `s_barrier` waits for the group (`VICTORY_GROUP_SYNC`,
+/// [`super::group_sync`]): `0` never, `1` where every lane arrives (not
+/// `divergent`), `2` always, `auto` (3) always but where it would wait for
+/// a host wave that never visits it: a barrier not every lane runs, in a
+/// group of one console wave on a host whose waves are narrower. Groups of
+/// more than one console wave keep their sync across waves.
+fn barrier_waits(setting: u8, host_wave: u32, console_wave: u32, group_threads: Option<u32>, divergent: bool) -> bool {
+    let single_console_wave = group_threads.is_some_and(|t| t <= console_wave);
+    match setting {
+        0 => false,
+        1 => !divergent,
+        2 => true,
+        _ => !(host_wave != 0 && host_wave < console_wave && single_console_wave && divergent),
+    }
+}
+
+/// The DXIL barrier mode of the title's `s_barrier`: the memory fences
+/// always (a shared-memory fence, and a UAV fence when the program writes
+/// UAVs), the wait for the group as [`barrier_waits`] says.
+fn barrier_mode(
+    setting: u8,
+    host_wave: u32,
+    console_wave: u32,
+    group_threads: Option<u32>,
+    divergent: bool,
+    writes_uavs: bool,
+) -> u32 {
+    let waits = barrier_waits(setting, host_wave, console_wave, group_threads, divergent);
+    8 | if writes_uavs { 2 } else { 0 } | u32::from(waits)
+}
+
 fn unsupported(offset: usize, what: Why) -> Stop {
     Stop::Fail(ShaderError::Unsupported { offset, what })
 }
@@ -2577,6 +2610,8 @@ impl<'a> Lower<'a> {
             root_uavs,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
+            #[cfg(test)]
+            barrier_modes: self.s.m.barrier_modes(),
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
             #[cfg(test)]
@@ -5687,17 +5722,18 @@ impl<'a> Lower<'a> {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
-                let mut mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
-                // Without the wait for the group (bit 0) where not every
-                // lane arrives, or where the switch says so.
-                let waits = match super::group_sync() {
-                    0 => false,
-                    1 => !self.fence_only.contains(&b),
-                    _ => true,
-                };
-                if !waits {
-                    mode &= !1;
-                }
+                let setting = super::group_sync();
+                let divergent = self.fence_only.contains(&b);
+                let group_threads = self.s.threads.map(|t| t.iter().product());
+                let mode = barrier_mode(
+                    setting,
+                    host_max_wave(),
+                    self.wave(),
+                    group_threads,
+                    divergent,
+                    self.writes_uavs,
+                );
+                let waits = mode & 1 != 0;
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s
@@ -5793,11 +5829,11 @@ impl<'a> Lower<'a> {
         let st = self.x.st;
         let n = p.blocks.len();
         let all_lanes = all_lane_blocks(st);
-        let waits_at = |b: usize| match super::group_sync() {
-            0 => false,
-            1 => !self.fence_only.contains(&b),
-            _ => true,
-        };
+        // (as the barrier is lowered: [`barrier_waits`])
+        let (setting, host_wave, console_wave) = (super::group_sync(), host_max_wave(), self.wave());
+        let group_threads = self.s.threads.map(|t| t.iter().product());
+        let waits_at =
+            |b: usize| barrier_waits(setting, host_wave, console_wave, group_threads, self.fence_only.contains(&b));
         let exchanges = self.exchange.as_ref().is_some_and(|e| !e.1) && !self.local;
         let run = |b: usize, mut state: (bool, bool)| -> (bool, bool) {
             let tracked = self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);

@@ -187,6 +187,11 @@ thread_local! {
 /// barrier is the wave's, whatever lanes are live, and a wave that ended
 /// is not waited for.) `VICTORY_GROUP_SYNC`:
 /// - unset or `2`: every barrier waits, as before.
+/// - `auto` (or `3`): on hosts narrower than the console wave, the title's
+///   barriers not every lane runs, in groups of one console wave, keep
+///   their memory fences but do not wait (VItoriaBr's default; here off
+///   until measured in the game). Other hosts, uniform barriers and groups
+///   of several console waves keep their group sync.
 /// - `1`: the title's `s_barrier` waits only in a block every lane runs,
 ///   in a program no lane can be cut out of at the iteration limit.
 /// - `0`: no barrier waits, neither the title's nor the ones the
@@ -198,12 +203,26 @@ thread_local! {
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn group_sync() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_GROUP_SYNC.get() {
+        return mode;
+    }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_GROUP_SYNC").ok().as_deref().map(str::trim) {
+    *MODE.get_or_init(|| parse_group_sync(std::env::var("VICTORY_GROUP_SYNC").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_GROUP_SYNC: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+fn parse_group_sync(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
         Some("0") => 0,
         Some("1") => 1,
+        Some("auto" | "3") => 3,
         _ => 2,
-    })
+    }
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -942,6 +961,16 @@ mod tests {
     use super::bitcode::Attr;
     use super::lower::LOOP_LIMIT;
     use super::parse_loop_limit;
+
+    #[test]
+    fn group_sync_defaults_to_every_barrier_waiting_and_takes_auto() {
+        for value in [None, Some(""), Some("invalid"), Some("2")] {
+            assert_eq!(super::parse_group_sync(value), 2);
+        }
+        for (value, mode) in [("0", 0), (" 1 ", 1), ("auto", 3), (" 3", 3)] {
+            assert_eq!(super::parse_group_sync(Some(value)), mode);
+        }
+    }
 
     #[test]
     fn the_clean_up_switch_parses_or_runs_every_pass() {
