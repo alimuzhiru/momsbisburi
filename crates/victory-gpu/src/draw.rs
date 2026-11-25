@@ -827,6 +827,9 @@ impl State {
         if kind == USER_MEMORY_TAG {
             return crate::pipeline::memory_tag(self.pipeline as This);
         }
+        if kind == victory_shader::emit::USER_BVH_LIVE {
+            return u32::from(crate::pipeline::bvh_live());
+        }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
             // (`root_uav`, `root_srv_table`).

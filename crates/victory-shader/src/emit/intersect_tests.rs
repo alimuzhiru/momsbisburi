@@ -540,6 +540,13 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
         let (root, pso) = host
             .compute_pipeline(&shader)
             .unwrap_or_else(|e| panic!("{label}: compute_pipeline failed: {e}"));
+        // (the structures are built: the host's word that says so is 1)
+        let mut constants = vec![0u32; shader.user_data_dwords().max(5) as usize];
+        for u in &shader.user_data {
+            if u.root == crate::native::RootType::Other(super::USER_BVH_LIVE) {
+                constants[u.index as usize] = 1;
+            }
+        }
         for (b, batch) in batches.iter().enumerate() {
             let data = buffer(&scene, batch, pointers);
             let out = host
@@ -547,7 +554,7 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                     &root,
                     &pso,
                     &Dispatch {
-                        roots: vec![(0, Root::Constants(vec![0; 5]))],
+                        roots: vec![(0, Root::Constants(constants.clone()))],
                         views: &[
                             View::Buffer {
                                 data: &data,
@@ -578,6 +585,37 @@ fn run(wide: bool, descriptor: Descriptor, pointers: u64, sort: bool) {
                     want,
                     want.map(f32::from_bits),
                 );
+            }
+            // Not built (the host's word 0): every test misses, a box as a box without
+            // children, a triangle as a triangle the ray passes.
+            if b == 0 {
+                let dead: Vec<u32> = constants.iter().map(|_| 0).collect();
+                let out = host
+                    .dispatch(
+                        &root,
+                        &pso,
+                        &Dispatch {
+                            roots: vec![(0, Root::Constants(dead))],
+                            views: &[
+                                View::Buffer {
+                                    data: &data,
+                                    stride: Stride::Raw,
+                                },
+                                View::RawUav(4 * THREADS),
+                            ],
+                            samplers: &[],
+                            groups: [1, 1, 1],
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+                for t in 0..batch.len().min(THREADS as usize) {
+                    let got = &out[0][4 * t..4 * t + 4];
+                    let none = [bvh::NONE; 4];
+                    let miss = bvh::MISS.map(f32::to_bits);
+                    if batch[t].is_some() {
+                        assert!(got == none || got == miss, "{label}, not built, thread {t}: {got:x?}");
+                    }
+                }
             }
         }
         ran += 1;

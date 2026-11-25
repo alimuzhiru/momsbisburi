@@ -132,7 +132,7 @@ pub use lower::{host_max_wave, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_MEMORY_TAG, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    SLOT_STRIDES_COUNT, USER_BVH_LIVE, USER_DATA_SPACE, USER_MEMORY_BASE, USER_MEMORY_TAG, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     BENCH_SLOTS, bench_bindings, bench_slot, set_bench_bindings, set_view_heap_limit, view_heap_limit,
 };
 

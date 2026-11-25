@@ -388,6 +388,19 @@ fn builder_allowed() -> bool {
     *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
 }
 
+/// Whether the ray-tracing structures are built, so that the title's node tests may walk
+/// them (`victory_shader::emit::USER_BVH_LIVE`): while the builder runs. Not built, what the
+/// tests read made every ray hit something and every surface the traces light black.
+/// `VICTORY_BVH_LIVE=1` walks them anyway, `=0` never.
+#[cfg(windows)]
+pub(crate) fn bvh_live() -> bool {
+    static FORCED: OnceLock<Option<bool>> = OnceLock::new();
+    match *FORCED.get_or_init(|| std::env::var("VICTORY_BVH_LIVE").ok().map(|v| v.trim() == "1")) {
+        Some(forced) => forced,
+        None => builder_running(),
+    }
+}
+
 /// Whether the builder runs now (its stages are dispatched).
 #[cfg(windows)]
 pub(crate) fn builder_running() -> bool {

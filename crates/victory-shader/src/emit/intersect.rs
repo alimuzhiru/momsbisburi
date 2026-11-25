@@ -214,7 +214,39 @@ impl<'a> Lower<'a> {
             );
             results.push((phi, zero));
         }
-        let results = self.end_guarded(gate, &results);
+        let mut results = self.end_guarded(gate, &results);
+        // While the structures are not built (the builder does not run), what the node tests
+        // read is not a structure: left over or never written, it made every ray of the
+        // title's traces hit something, and every surface the traces light came out black
+        // (the cell at the start of the game, its lamps lighting nothing). Then every test
+        // misses, as against an empty structure: no ray-traced shadows or occlusion, the
+        // light itself as without them. The host says which (`USER_BVH_LIVE`);
+        // `VICTORY_BVH_MISS=1` makes every test miss whatever it says.
+        {
+            let c = self.cur;
+            let (k6, k4) = (self.s.m.i32(6), self.s.m.i32(4));
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            let dead = if std::env::var_os("VICTORY_BVH_MISS").is_some_and(|v| v == "1") {
+                self.s.m.bool(true)
+            } else {
+                let live = self.host_word(
+                    crate::native::RootType::Other(crate::emit::USER_BVH_LIVE),
+                    0,
+                    0,
+                );
+                let zero = self.s.m.i32(0);
+                let c = self.cur;
+                self.s.m.cmp(c, pred::EQ, live, zero)
+            };
+            let c = self.cur;
+            for (k, r) in results.iter_mut().enumerate() {
+                let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                let miss = self.s.m.select(c, is_box, none, miss);
+                *r = self.s.m.select(c, dead, miss, *r);
+            }
+        }
         for (k, &r) in results.iter().enumerate() {
             self.write(inst, Reg::V(dst + k as u8), r, guard);
         }
