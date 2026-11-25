@@ -70,6 +70,10 @@ Merged from upstream (main of 2026-11-24, merged commit by commit on 2026-11-25)
   also by its switches and per entry by the host's wave size and view heap
   cap, which the warm-up takes from the GPU it runs on: build the warm-up and
   the run from the same sources, on the machine that plays.
+  On the NVIDIA test machine a pipeline takes some 300 KB of the library
+  (2.5 made per second): the whole pack (27,000 pipelines) would take hours
+  and several GB; `VICTORY_PREBUILD_EARLY=1` makes only what earlier runs drew
+  with, and any pre-build makes those first.
 - Shader accuracy: pixel discards keep helper lanes, denormals flushed in
   min/max/med3, float-to-integer saturation, the rounding mode followed
   (exact f16 rounding is still `VICTORY_F16_NEAREST=1`), bounded relative
@@ -260,6 +264,7 @@ cargo build --profile diag -p victory --features diagnostics   # target\diag\vic
 | `VICTORY_D3D12_WARP=1` | host device on the software adapter (slow; cannot reset the driver) |
 | `VICTORY_PIPELINE_LOG=<file>` | a line per title pipeline created (key, shaders, state), first used, and made or loaded (library name); `translate --cache --pipelines` writes the last kind too |
 | `VICTORY_PREBUILD_KEYS=<file>` | `translate --cache --pipelines` makes nothing and lists each pack record's key, shaders and state (or why it is skipped) |
+| `VICTORY_PREBUILD_EARLY=1` | (this fork) `translate --cache --pipelines` makes only the pack's pipelines that earlier runs drew with (the early list), not the whole pack |
 | `VICTORY_SHADER_LOOP_LIMIT=<n>` | translated shader loops stop after `n` iterations per lane instead of 2^20 (own shader cache entries); if a lower `n` makes world frames much faster, loops hitting the limit are what makes them slow |
 | `VICTORY_AUDIO_CAPTURE=<file.wav>` | records what the title plays (our process only) |
 | `VICTORY_XMA_DUMP=<dir>` | saves the first 32 XMA voices' context and input |

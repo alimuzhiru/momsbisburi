@@ -201,11 +201,18 @@ pub fn run(paths: &[PathBuf], threads: usize) -> Result<()> {
     let lines: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let todo: Mutex<Vec<(bool, Job)>> = Mutex::new(Vec::new());
     let listed = AtomicUsize::new(0);
+    // `VICTORY_PREBUILD_EARLY=1`: only what earlier runs drew with (on an
+    // NVIDIA host a pipeline takes some 300 KB of the library, so the whole
+    // pack would make a library of several GB).
+    let early_only = std::env::var_os("VICTORY_PREBUILD_EARLY").is_some_and(|v| v == "1");
     each(&jobs, threads, |job| match prepare(job) {
         Ok(p) if keys_only.is_some() => {
             lock(&lines).push(format!("{}\t{job:?}\t{}", p.key(), p.describe()))
         }
         Ok(p) if pipeline::prebuilt(&p.key()) => drop(listed.fetch_add(1, Ordering::Relaxed)),
+        Ok(p) if early_only && !pipeline::wanted_early(&p.key()) => {
+            skip("not drawn with in an earlier run (VICTORY_PREBUILD_EARLY)".into());
+        }
         Ok(p) => lock(&todo).push((!pipeline::wanted_early(&p.key()), job)),
         Err(why) => {
             if keys_only.is_some() {
