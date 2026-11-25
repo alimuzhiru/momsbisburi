@@ -150,7 +150,8 @@ static SLABS: Mutex<Vec<Slab>> = Mutex::new(Vec::new());
 /// The bytes of one slab.
 const SLAB_BYTES: u64 = 64 << 20;
 
-/// The most bytes of slabs (`VICTORY_STAGING_SLABS_MB`, 1024 by default; 0:
+/// The most bytes of slabs (`VICTORY_STAGING_SLABS_MB`, 0 by default: off
+/// until shown clean, see `RUN_GAP` in shadow.rs; 0:
 /// no slabs, every staging buffer missing from the pool is made).
 fn slabs_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -158,7 +159,7 @@ fn slabs_most() -> u64 {
         std::env::var("VICTORY_STAGING_SLABS_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(1024)
+            .unwrap_or(0)
             << 20
     })
 }

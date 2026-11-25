@@ -1886,8 +1886,10 @@ fn back_piece(
 }
 
 /// Bytes between two runs of the GPU's bytes up to which [`back_piece`]
-/// joins them into one write: a cache line.
-const RUN_GAP: usize = 64;
+/// joins them into one write when `VICTORY_BACK_RUN_GAP` asks (64: a cache line).
+/// Off by default: with it, runs here corrupted the picture and lost the
+/// device (blocky patches, nvlddmkm 153; 2026-11-25 runs fviA/bis1).
+const RUN_GAP: usize = 0;
 
 /// [`RUN_GAP`], or `VICTORY_BACK_RUN_GAP` (bytes, at most 4,096; `0`: runs
 /// are joined only where they touch, each a write of its own as before).
