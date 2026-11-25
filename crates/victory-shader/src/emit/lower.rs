@@ -6779,8 +6779,19 @@ impl<'a> Lower<'a> {
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value. A table entry
             // chosen at run time asks the host's table of view addresses;
-            // one load may carry two descriptors (8 dwords).
-            if count <= 4
+            // one load may carry two descriptors (8 dwords). Longer loads too
+            // (xiaotu322's fork, e8cb09f) where the code reads the address:
+            // it is in the first two dwords whatever `count` is, the rest
+            // have no value.
+            let address_read = (0..2u8).any(|k| {
+                inst.write(Reg::S(code + k)).is_some_and(|v| {
+                    x.p.blocks.iter().any(|b| {
+                        b.phis.iter().any(|ph| ph.args.contains(&v))
+                            || b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
+                    })
+                })
+            });
+            if (count <= 4 || address_read)
                 && let Some((lo, hi)) = self.view_address(site)
             {
                 for k in 0..count {
