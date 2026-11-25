@@ -832,7 +832,24 @@ impl State {
             return crate::pipeline::memory_tag(self.pipeline as This);
         }
         if kind == victory_shader::emit::USER_BVH_LIVE {
-            return u32::from(crate::pipeline::bvh_live());
+            let live = crate::pipeline::bvh_live();
+            // How the node tests were told, counted: a change is logged, and the counts now
+            // and then (the dark-cell runs: whether their traces were told to miss).
+            static SEEN: [std::sync::atomic::AtomicU64; 2] =
+                [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+            static LAST: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+            let n = SEEN[usize::from(live)].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if LAST.swap(u8::from(live), std::sync::atomic::Ordering::Relaxed) != u8::from(live) {
+                tracing::info!(live, frame = crate::frame::current(), "ray-tracing node tests: structures taken as built (live) or not (every test misses)");
+            }
+            if n.is_power_of_two() && n >= 64 {
+                tracing::info!(
+                    missing = SEEN[0].load(std::sync::atomic::Ordering::Relaxed),
+                    live = SEEN[1].load(std::sync::atomic::Ordering::Relaxed),
+                    "ray-tracing node tests: bindings told so far"
+                );
+            }
+            return u32::from(live);
         }
         if kind == USER_VIEW_BIAS {
             // The view begins on 16 bytes of the copy the address finds
