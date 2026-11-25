@@ -2126,12 +2126,30 @@ fn host_texture_as(
             )
         }
     } else {
+        // A texture the card never draws or writes into (no target, depth
+        // or unordered access) gets what it holds only from uploads and
+        // copies, which write all of it: its memory need not be zeroed
+        // first. Making them took 146 ms of an 884 ms
+        // streaming frame on the title's recording thread (ForwardVI's
+        // frame trace of 25 November, some 3,000 textures a burst).
+        // Here they are still zeroed unless `VICTORY_TEXTURE_ZEROED=0`
+        // (ForwardVI made not-zeroed the default): a texture drawn before
+        // its first upload, or one whose upload is cut short, would show
+        // old memory of the card instead of black.
+        static ZEROED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let flags = if d.flags & (TARGET | DEPTH | UNORDERED) == 0
+            && !*ZEROED.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ZEROED").is_none_or(|v| v != "0"))
+        {
+            D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+        } else {
+            D3D12_HEAP_FLAG_NONE
+        };
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
         unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                flags,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(
                     crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
