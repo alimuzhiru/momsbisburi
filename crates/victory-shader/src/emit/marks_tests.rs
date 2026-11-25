@@ -32,7 +32,7 @@ const PROGRAM: &[u32] = &[
     0x7E08_02FF,
     VALUE, // v_mov_b32 v4, VALUE
     0x7E0A_02FF,
-    VALUE, // v_mov_b32 v5, VALUE
+    VALUE,       // v_mov_b32 v5, VALUE
     0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
     0xE070_1000,
     0x8004_0201, // buffer_store_dword v2, v1, s[16:19], 0 offen
@@ -130,10 +130,16 @@ fn build(marks: bool) -> HostShader {
 #[test]
 fn marks_off_leave_the_translation_alone() {
     let off = build(false);
-    assert!(off.root_srvs.is_empty() && off.root_uavs.is_empty(), "nothing of the marks");
+    assert!(
+        off.root_srvs.is_empty() && off.root_uavs.is_empty(),
+        "nothing of the marks"
+    );
     assert_eq!(off.dxil, build(false).dxil);
     let on = build(true);
-    assert_eq!((on.root_srvs.as_slice(), on.root_uavs.as_slice()), (&[SLOT_MARKS][..], &[SLOT_WRITES][..]));
+    assert_eq!(
+        (on.root_srvs.as_slice(), on.root_uavs.as_slice()),
+        (&[SLOT_MARKS][..], &[SLOT_WRITES][..])
+    );
     assert_ne!(on.dxil, off.dxil);
 }
 
@@ -145,8 +151,12 @@ fn marks_off_leave_the_translation_alone() {
 fn writes_through_views_mark_their_pages() {
     let shader = build(true);
     // Root parameters: user data, then the root views by slot.
-    let mut views: Vec<(u8, bool)> =
-        shader.root_srvs.iter().map(|&s| (s, true)).chain(shader.root_uavs.iter().map(|&s| (s, false))).collect();
+    let mut views: Vec<(u8, bool)> = shader
+        .root_srvs
+        .iter()
+        .map(|&s| (s, true))
+        .chain(shader.root_uavs.iter().map(|&s| (s, false)))
+        .collect();
     views.sort_unstable();
     let at = |slot: u8| 1 + views.iter().position(|v| v.0 == slot).expect("bound") as u32;
     let _one = super::valu_tests::ONE_AT_A_TIME
@@ -167,33 +177,65 @@ fn writes_through_views_mark_their_pages() {
             // 32-byte descriptors).
             ud[u.index as usize] = 32 * u32::from(u.slot);
         }
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![
-                        (0, Root::Constants(ud)),
-                        (
-                            at(SLOT_MARKS),
-                            Root::View {
-                                srv: true,
-                                data: vec![100, 0xFFF0, 200, 0],
-                            },
-                        ),
-                        (at(SLOT_WRITES), Root::Uav(MARK_PAGES / 32)),
-                    ],
-                    views: &[View::RawUav(8), View::RawUav(8)],
-                    samplers: &[],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
-        assert_eq!(out[0], [VALUE, 0, 0, VALUE, VALUE, VALUE, VALUE, 0], "{label}: view A");
-        assert_eq!((out[1][0], out[1][2]), (VALUE, VALUE), "{label}: view B");
-        let marked: Vec<usize> = (0..out[2].len() * 32).filter(|&b| out[2][b / 32] >> (b % 32) & 1 != 0).collect();
-        assert_eq!(marked, [100, 101, 200], "{label}: pages");
+        // The entries as the host makes them, then ones pointing past the
+        // bitmap: their marks go to its last bit, never outside it.
+        let last = MARK_PAGES as usize - 1;
+        let cases: [(Vec<u32>, Vec<usize>); 2] = [
+            (vec![100, 0xFFF0, 200, 0], vec![100, 101, 200]),
+            (vec![MARK_PAGES - 1, 0xFFF0, 0x7FFF_FFF0, 0], vec![last]),
+        ];
+        for (entries, pages) in cases {
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![
+                            (0, Root::Constants(ud.clone())),
+                            (
+                                at(SLOT_MARKS),
+                                Root::View {
+                                    srv: true,
+                                    data: entries.clone(),
+                                },
+                            ),
+                            (at(SLOT_WRITES), Root::Uav(MARK_PAGES / 32)),
+                        ],
+                        views: &[View::RawUav(8), View::RawUav(8)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("{label}: dispatch failed: {e}"));
+            assert_eq!(
+                out[0],
+                [VALUE, 0, 0, VALUE, VALUE, VALUE, VALUE, 0],
+                "{label}: view A"
+            );
+            assert_eq!((out[1][0], out[1][2]), (VALUE, VALUE), "{label}: view B");
+            let marked: Vec<usize> = (0..out[2].len() * 32)
+                .filter(|&b| out[2][b / 32] >> (b % 32) & 1 != 0)
+                .collect();
+            assert_eq!(marked, pages, "{label}: pages");
+        }
         ran += 1;
     }
     assert!(ran > 0, "neither hardware nor WARP SM 6.6 device available");
+}
+
+/// The host's own probe (`host::fmad_probe`) binds only its user data and
+/// its table: it is lowered without marks whatever the switch says (with
+/// them its dispatch read and wrote unbound root views: a TDR at every
+/// device start with `VICTORY_VIEW_MARKS=1`).
+#[test]
+fn the_fmad_probe_has_no_marks() {
+    super::MARKS_FOR_TEST.with(|m| m.set(Some(true)));
+    let probe = super::host::fmad_probe().expect("the probe lowers");
+    let still = super::view_marks();
+    super::MARKS_FOR_TEST.with(|m| m.set(None));
+    assert!(still, "the switch is as it was after the probe");
+    assert!(
+        probe.root_srvs.is_empty() && probe.root_uavs.is_empty(),
+        "no root views"
+    );
 }

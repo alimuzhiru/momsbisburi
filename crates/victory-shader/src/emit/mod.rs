@@ -165,7 +165,6 @@ pub fn loop_limit() -> u32 {
 /// The switch is part of the shader cache's key (every `"VICTORY_*"` name
 /// in this crate is).
 pub fn view_marks() -> bool {
-    #[cfg(test)]
     if let Some(on) = MARKS_FOR_TEST.with(std::cell::Cell::get) {
         return on;
     }
@@ -173,9 +172,10 @@ pub fn view_marks() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_MARKS").is_some_and(|v| v == "1"))
 }
 
-#[cfg(test)]
 thread_local! {
-    /// [`view_marks`] for the tests on this thread, if set.
+    /// [`view_marks`] for what is lowered on this thread, if set: the
+    /// tests, and the host's own probe (`host::fmad_probe`), which binds
+    /// nothing of the marks.
     pub(crate) static MARKS_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 

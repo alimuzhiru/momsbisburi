@@ -539,6 +539,10 @@ impl Host {
     /// 2^-47 fused, 0 not.
     pub fn fuses_fmad(&self) -> Result<bool, String> {
         let shader = fmad_probe().map_err(|e| e.to_string())?;
+        // Its dispatch binds its user data and table, nothing else.
+        if !shader.root_cbvs.is_empty() || !shader.root_srvs.is_empty() || !shader.root_uavs.is_empty() {
+            return Err("the multiply-add probe asks for root views".into());
+        }
         let (root, pso) = self.compute_pipeline(&shader)?;
         let operands = [0x3F7F_FFFF, 0x3F80_0001, 0xBF80_0000];
         let mut user_data = vec![0u32; shader.user_data_dwords().max(1) as usize];
@@ -721,6 +725,11 @@ pub(super) fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
     let st = crate::structure::structure(&p)?;
     let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st))?;
     let io = crate::io::raise(&p, &native)?;
+    // Without write marks whatever `VICTORY_VIEW_MARKS` says: the probe's
+    // dispatch binds only its user data and its table. (With them its store
+    // read the unbound mark table and wrote the unbound bitmap: a fault the
+    // driver answered with a TDR, nvlddmkm 153, at every device start.)
+    let was = super::MARKS_FOR_TEST.with(|m| m.replace(Some(false)));
     let lowered = super::lower::lower(&super::lower::Parts {
         native: &native,
         p: &p,
@@ -731,7 +740,9 @@ pub(super) fn fmad_probe() -> Result<HostShader, crate::ShaderError> {
         outputs: Vec::new(),
         prims: Vec::new(),
         mesh_stride: 0,
-    })?;
+    });
+    super::MARKS_FOR_TEST.with(|m| m.set(was));
+    let lowered = lowered?;
     Ok(HostShader {
         stage: HwStage::Cs,
         dxil: lowered.dxil,
