@@ -17,6 +17,8 @@
 //! `present` (swap chain).
 
 #[cfg(windows)]
+mod ambient;
+#[cfg(windows)]
 mod argwindow;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
