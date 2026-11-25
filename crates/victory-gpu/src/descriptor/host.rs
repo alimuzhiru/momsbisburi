@@ -26,6 +26,13 @@ pub(crate) struct HostHeap {
     sampler: bool,
     /// The record (view index and generation) each slot was last made from.
     made: Mutex<Vec<u64>>,
+    /// The same, read without the lock: a slot made already from the
+    /// record the title has there is the common case (draws ask for every
+    /// slot they read, the pass over buffer views for every slot written),
+    /// and the title's five recording threads queued on `made` for it
+    /// (the profile of 2026-11-25: a third of their time in the lock).
+    /// Written under `made`'s lock, wherever `made` is.
+    made_fast: Vec<std::sync::atomic::AtomicU64>,
     /// A fingerprint of the record each slot held when the pass over
     /// records copied in as bytes last looked at it
     /// ([`HostHeap::mirror_copied`]; 0: never looked at). Made on first use.
@@ -971,6 +978,7 @@ impl HostHeap {
             dynamic: extra,
             sampler,
             made: Mutex::new(vec![0; count as usize]),
+            made_fast: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             kept: Mutex::new(vec![None; (count + extra) as usize]),
             next: Mutex::new((0, vec![false; DYNAMIC as usize])),
@@ -1459,6 +1467,7 @@ impl HostHeap {
         let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
             return;
         };
+        self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
         if key == 0 {
             return;
         }
@@ -1849,6 +1858,12 @@ impl HostHeap {
         };
     }
 
+    /// The CPU handle of slot `index`, as a number (for a constant buffer
+    /// view made again at submission: `crate::host`'s fills on the card).
+    pub(crate) fn cpu_handle(&self, index: u32) -> usize {
+        self.cpu(index).ptr
+    }
+
     /// The shader-visible handle of slot `index`.
     pub(crate) fn gpu(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live shader-visible heap.
@@ -1946,6 +1961,13 @@ impl HostHeap {
         let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
+        // Made from this very record already: nothing to do but say what it views.
+        if tag == VIEW_TAG
+            && self.made_fast[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+            && let Some(view) = view_at(i, generation)
+        {
+            return Some(view);
+        }
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
         let Some(view) = view else {
@@ -1953,6 +1975,7 @@ impl HostHeap {
             // title released): nothing to read.
             if made[index as usize] != 0 {
                 made[index as usize] = 0;
+                self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
                 self.make_null(index);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
@@ -1995,6 +2018,8 @@ impl HostHeap {
                 return Some(view);
             }
             made[index as usize] = if later { 0 } else { key };
+            // (Said made only once the descriptor is: see `made_fast`.)
+            self.made_fast[index as usize].store(0, std::sync::atomic::Ordering::Release);
             let kept = if later {
                 None
             } else {
@@ -2004,6 +2029,7 @@ impl HostHeap {
                 null_for(&view, self.cpu(index));
             }
             self.keep(index, kept.flatten());
+            self.made_fast[index as usize].store(made[index as usize], std::sync::atomic::Ordering::Release);
         }
         Some(view)
     }

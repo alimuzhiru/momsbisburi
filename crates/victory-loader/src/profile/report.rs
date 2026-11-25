@@ -140,7 +140,7 @@ impl Symbols {
                         Some((sym, displacement)) if displacement < 0x10000 => {
                             format!("{}!{sym}", m.name)
                         }
-                        _ => format!("{}+{:#x}", m.name, (a - m.base) & !0xFFF),
+                        _ => format!("{}+{:#x}", m.name, a - m.base),
                     },
                 };
                 Func {
