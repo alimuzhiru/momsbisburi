@@ -2589,7 +2589,7 @@ impl Shadow {
                 };
                 let at = at + first;
                 crate::host::shaders_write(start + at, &title[..n.min(title.len())]);
-                crate::watch::writing(start + at, n);
+                let _open = crate::watch::writing(start + at, n);
                 // Only the GPU's bytes (upstream #2009): the rest of the
                 // stretch is the title's as read, and a title write landing
                 // there since stays.
@@ -2691,7 +2691,7 @@ impl Shadow {
         if self.put_back_own(start + at, &title[..]) {
             return n;
         }
-        crate::watch::writing(start + at, n);
+        let _open = crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "pc relay");
         #[cfg(feature = "diagnostics")]
         trace_back(self, start + at, &title[..]);
@@ -3365,7 +3365,7 @@ impl Shadow {
             }
             if differs != 0 {
                 crate::host::shaders_write(start + at, &title[..]);
-                crate::watch::writing(start + at, n);
+                let _open = crate::watch::writing(start + at, n);
                 merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card");
                 #[cfg(feature = "diagnostics")]
                 trace_back(self, start + at, &title[..]);
@@ -3450,7 +3450,7 @@ impl Shadow {
         if self.put_back_own(start + at, &title[..]) {
             return n;
         }
-        crate::watch::writing(start + at, n);
+        let _open = crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         #[cfg(feature = "diagnostics")]
         trace_back(self, start + at, &title[..]);

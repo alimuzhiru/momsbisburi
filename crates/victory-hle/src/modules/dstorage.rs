@@ -1086,12 +1086,15 @@ fn into_destination(
         // beside first, see `execute`), so a block guarded again meanwhile
         // faults into the guard instead of failing the write.
         let t = std::time::Instant::now();
-        victory_gpu::kernel_will_write(request.destination as usize, len);
+        // Held open until the bytes are in (a check on another thread
+        // guards nothing of it meanwhile).
+        let open = victory_gpu::kernel_will_write(request.destination as usize, len);
         PHASES[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
+        drop(open);
         // Said again now that the bytes are there (upstream's c75fdba holds
         // the blocks open over the read and marks them once more at its
         // end): a copy or a texture pass that took the memory while the
