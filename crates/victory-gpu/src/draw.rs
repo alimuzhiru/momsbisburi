@@ -1945,7 +1945,9 @@ impl State {
         if room {
             host.texture_slots_waiting(frame);
         }
-        let (due, census) = host.texture_slots_due(frame, 4096);
+        // 8,192 a pass (it was 4,096): the pass took about 14 ms a world
+        // frame (RTX 3080 Ti), and the queue held 17,000 due and growing.
+        let (due, census) = host.texture_slots_due(frame, 8192);
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -2003,9 +2005,18 @@ impl State {
         // giant textures under a budget (one alone is allowed when nothing
         // else has been done yet, to avoid starvation).
         let mut done_bytes: u64 = 0;
-        for (index, write) in due {
+        for (at, (index, write)) in due.iter().copied().enumerate() {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 break;
+            }
+            // The host copies the next slots will make, made ahead on a few
+            // threads (`make_ahead`), while the card has room, and no more
+            // bytes of them than this pass may still upload (the pass asks
+            // `room` again every 32 MiB; made ahead past that, they would
+            // take the card's room and wait).
+            if room && makers() > 1 && at % AHEAD == 0 {
+                let left = bytes_at_most.saturating_sub(SPENT.load(Ordering::Relaxed));
+                make_ahead(&ahead(heap, host, &due[at..(at + AHEAD).min(due.len())], left.min(256 << 20)));
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -3771,4 +3782,107 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
+}
+
+/// Slots of the textures pass looked ahead at a time ([`ahead`]).
+const AHEAD: usize = 256;
+
+/// Of `slots` (due in the textures pass), the title textures the pass will
+/// make a host copy of: their memory mapped (and more of it than at the
+/// last look, if not all), a texture the title fills, its host copy not
+/// made yet. Slots looked at again after an upload are left out (most of
+/// them have nothing new). Placed views get their texture object here, as
+/// the pass would.
+///
+/// At most `bytes` of host copies (by their size on the card): the rest
+/// are made by the pass when it reaches them, as before.
+fn ahead(
+    heap: &crate::descriptor::Heap,
+    host: &crate::descriptor::host::HostHeap,
+    slots: &[(u32, u64)],
+    bytes: u64,
+) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut taken = 0u64;
+    for &(index, _) in slots {
+        if taken >= bytes {
+            break;
+        }
+        if host.texture_slot_checked(index).is_some() {
+            continue;
+        }
+        let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else {
+            continue;
+        };
+        let view = match &view {
+            View::Placed(false, resource, desc) => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let len = crate::resource::placed_bytes(resource).unwrap_or(1);
+                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                if mapped == 0 || (mapped < len && mapped <= host.texture_slot_mapped(index)) {
+                    continue;
+                }
+                match crate::descriptor::host::placed_texture(&view) {
+                    Some(view) => view,
+                    None => continue,
+                }
+            }
+            _ => view,
+        };
+        if let View::Shader(resource, _) = view {
+            let resource = resource as This;
+            if crate::resource::buffer_bytes(resource).is_none()
+                && crate::resource::title_fills(resource)
+                && crate::resource::host_waits(resource)
+                && !out.contains(&(resource as usize))
+            {
+                taken = taken.saturating_add(crate::resource::texture_bytes(resource).unwrap_or(0));
+                out.push(resource as usize);
+            }
+        }
+    }
+    out
+}
+
+/// The threads [`make_ahead`] uses: `VICTORY_TEXTURE_MAKERS` (2 to 8;
+/// `auto`: half the processor's threads, 2 to 8). Unset or 1: none made
+/// ahead, each is made when the pass reaches it, as before (ForwardVI made
+/// them ahead by default; here it waits to be checked against the card's
+/// room line, `crate::resource::room`).
+fn makers() -> usize {
+    static MAKERS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAKERS.get_or_init(|| {
+        let auto = || std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        match std::env::var("VICTORY_TEXTURE_MAKERS").as_deref().map(str::trim) {
+            Ok("auto") => auto(),
+            Ok(v) => v.parse::<usize>().map_or(1, |n| n.min(8)),
+            Err(_) => 1,
+        }
+    })
+}
+
+/// Makes the host copies of title textures `resources` on a few threads at
+/// once ([`makers`]).
+///
+/// Why: a streaming burst made 2,000 to 5,000 host textures one after
+/// another on the title's thread that records the frame, each a creation
+/// the driver takes its time over: 175 ms of a 764 ms frame (ForwardVI's
+/// frame trace of 25 November, after the staging slabs). Each texture's
+/// copy is made under a lock of its own, so different ones can be made at
+/// once; the pass then finds them made.
+fn make_ahead(resources: &[usize]) {
+    let makers = makers();
+    if makers <= 1 || resources.len() < 2 {
+        return;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..makers.min(resources.len()) {
+            scope.spawn(|| {
+                while let Some(&resource) = resources.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let _ = crate::resource::host_copy(resource as This);
+                }
+            });
+        }
+    });
 }

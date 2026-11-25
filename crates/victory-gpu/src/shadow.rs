@@ -1376,7 +1376,17 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        // A quarter of the logical cores, 2 to 6; `VICTORY_WIDE_THREADS`
+        // sets it (2 to 12). Half (8 of 16) made the submission's parallel
+        // texture refreshes slower, not faster: 73 ms a frame against 36,
+        // each refresh 0.32 ms against 0.23 (RTX 3080 Ti / 7800X3D).
+        let n = std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or_else(
+                || std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6),
+                |n| n.clamp(2, 12),
+            );
         for i in 0..n {
             let _ = std::thread::Builder::new().name(format!("victory-wide-{i}")).spawn(move || {
                 let workers = WORKERS.get().expect("made above");
@@ -1781,10 +1791,37 @@ fn back_piece(
             i += 1;
         }
         if i > start {
-            runs.push((start, i - start));
+            // Runs a short gap apart are written as one: each run is a
+            // system call (`write_mapped`), and a shader's words leave
+            // bytes that happen to be unchanged between them, which split
+            // a piece into hundreds of runs (the copy-back took 703 ms a
+            // frame instead of 59). The gap's bytes are the title's as just
+            // read; a gap wider than [`RUN_GAP`] is still left alone.
+            match runs.last_mut() {
+                Some((at, len)) if start - (*at + *len) <= run_gap() => *len = i - *at,
+                _ => runs.push((start, i - start)),
+            }
         }
     }
     Some((first, n))
+}
+
+/// Bytes between two runs of the GPU's bytes up to which [`back_piece`]
+/// joins them into one write: a cache line.
+const RUN_GAP: usize = 64;
+
+/// [`RUN_GAP`], or `VICTORY_BACK_RUN_GAP` (bytes, at most 4,096; `0`: runs
+/// are joined only where they touch, each a write of its own as before).
+/// The title's bytes in a joined gap are written back as they were read
+/// just before: a title write landing there in between would be undone.
+fn run_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_BACK_RUN_GAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(RUN_GAP, |gap| gap.min(4096))
+    })
 }
 
 /// Since the last frame-rate line, of [`Shadow::merge_under_writes`]: pages
@@ -1865,7 +1902,7 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
 
 #[cfg(test)]
 mod merge_tests {
-    use super::{PIECE, back_piece, changed_runs};
+    use super::{PIECE, RUN_GAP, back_piece, changed_runs};
 
     /// A piece put back takes the GPU's bytes where the copy changed and
     /// the title's everywhere else, reads and writes title memory only from
@@ -1899,8 +1936,9 @@ mod merge_tests {
         wanted[4] = gpu[9];
         assert_eq!(scratch, wanted);
         assert_eq!(host[5..10], wanted);
-        // Only the GPU's two bytes are written back (upstream #2009).
-        assert_eq!(runs, [(0, 1), (4, 1)]);
+        // The GPU's two bytes, and the title's three between them as read,
+        // in one write: runs closer than `RUN_GAP` are joined.
+        assert_eq!(runs, [(0, 5)]);
         // The copy outside the stretch is left as it was.
         assert!(host[..5] == gpu[..5] && host[10..] == gpu[10..]);
         assert!(scratch.capacity() < PIECE / 2, "scratch of {} bytes for a stretch of 5", scratch.capacity());
@@ -1950,7 +1988,27 @@ mod merge_tests {
         assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((1, 4)));
         assert_eq!(scratch, [20, 3, 44, 50], "the title's byte where both changed");
         assert_eq!(host[1..5], [20, 3, 44, 50], "the copy takes the result");
-        assert_eq!(runs, [(0, 1), (3, 1)], "the GPU's bytes only");
+        assert_eq!(runs, [(0, 4)], "the GPU's bytes, joined over the short gap");
+    }
+
+    /// Runs of the GPU's bytes further apart than `RUN_GAP` stay apart: the
+    /// title's bytes between them are not written (upstream #2009); closer
+    /// ones are one write.
+    #[test]
+    fn runs_further_apart_than_the_gap_stay_apart() {
+        let old = vec![0u8; 4 * RUN_GAP];
+        let mut host = old.clone();
+        for at in [0, 1, 1 + RUN_GAP + 1, 3 * RUN_GAP] {
+            host[at] = 7;
+        }
+        let (mut scratch, mut mask, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+        let read = |first: usize, into: &mut [u8]| {
+            into.copy_from_slice(&old[first..first + into.len()]);
+            true
+        };
+        assert_eq!(back_piece(&mut host, &old, &mut scratch, &mut mask, &mut runs, read), Some((0, 3 * RUN_GAP + 1)));
+        // Bytes 0-1 and 66 are a gap of 64 apart (joined); 192 is further.
+        assert_eq!(runs, [(0, RUN_GAP + 3), (3 * RUN_GAP, 1)]);
     }
 
     /// The runs hold exactly the bytes that differ: putting them into the
@@ -2585,7 +2643,7 @@ impl Shadow {
                 };
                 let at = at + first;
                 crate::host::shaders_write(start + at, &title[..n.min(title.len())]);
-                crate::watch::writing(start + at, n);
+                let _open = crate::watch::writing(start + at, n);
                 // Only the GPU's bytes (upstream #2009): the rest of the
                 // stretch is the title's as read, and a title write landing
                 // there since stays.
@@ -2687,7 +2745,7 @@ impl Shadow {
         if self.put_back_own(start + at, &title[..]) {
             return n;
         }
-        crate::watch::writing(start + at, n);
+        let _open = crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "pc relay");
         #[cfg(feature = "diagnostics")]
         trace_back(self, start + at, &title[..]);
@@ -3401,7 +3459,7 @@ impl Shadow {
             }
             if differs != 0 {
                 crate::host::shaders_write(start + at, &title[..]);
-                crate::watch::writing(start + at, n);
+                let _open = crate::watch::writing(start + at, n);
                 merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card");
                 #[cfg(feature = "diagnostics")]
                 trace_back(self, start + at, &title[..]);
@@ -3486,7 +3544,7 @@ impl Shadow {
         if self.put_back_own(start + at, &title[..]) {
             return n;
         }
-        crate::watch::writing(start + at, n);
+        let _open = crate::watch::writing(start + at, n);
         merge_race(as_read.as_deref(), (self.start, self.len), start + at, &title[..], "card relay");
         #[cfg(feature = "diagnostics")]
         trace_back(self, start + at, &title[..]);
