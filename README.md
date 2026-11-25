@@ -60,6 +60,34 @@ Speed and memory:
 
 - Translated shaders get clean-up passes over the finished module (dead code, constant folding, reuse of values, branch facts); the pack's host instruction count falls by about 43 %, worth about 20 ms of GPU time per frame on the test machine (`VICTORY_SHADER_OPT=0` turns them off).
 
+Merged from upstream (main of 2026-11-24, merged commit by commit on 2026-11-25):
+- The shader warm-up and the pipeline pre-build: `victory translate --cache
+  --pipelines <game dir>\shaders.rpf <game dir>\<the title's exe>
+  <game dir>\XboxBvhBuilder.dll <game dir>\amd_fidelityfx_upscaler_xbox.dll`
+  translates every shader into the run's cache and makes every pipeline of the
+  title's shader pack into the run's pipeline library (see Getting started
+  below). The cache is keyed by the translator's sources and, in this fork,
+  also by its switches and per entry by the host's wave size and view heap
+  cap, which the warm-up takes from the GPU it runs on: build the warm-up and
+  the run from the same sources, on the machine that plays.
+- Shader accuracy: pixel discards keep helper lanes, denormals flushed in
+  min/max/med3, float-to-integer saturation, the rounding mode followed
+  (exact f16 rounding is still `VICTORY_F16_NEAREST=1`), bounded relative
+  moves, lane masks as the numbers their scalar operations make, phi edges no
+  lane takes, one interpolation mode per signature row, upstream's
+  instruction-semantics and control-flow tests.
+- FidelityFX on the host (`VICTORY_FIDELITYFX_DIR`), typed UAV clears, the
+  shader pack and effect listings (`shader-info --effects`), `VICTORY_POKE`,
+  `VICTORY_DUMP_WRITERS`, `VICTORY_PIPELINE_LOG`.
+- Where both sides had built the same thing, this fork's is kept: the BVH
+  test, title memory by address, 64-bit image atomics, the slot-stride table,
+  gathers at a level, cube gradients, 16-bit parameter packing, computed
+  barycentrics, wave sections, rectangle lists, twins of depth textures, root
+  view binding, the heap passes and change tracking, the pipeline queue and
+  library. Upstream's page table, bindless views, change journal and the frame
+  cost work built on them are not taken; each merge commit says what was
+  taken and why.
+
 Most of the newer speed changes sit behind environment switches that are off
 by default (`VICTORY_LATE_WAIT`, `VICTORY_RELAY`, `VICTORY_WIDE_BACK`,
 `VICTORY_CARD_BUFFERS_MIN_MB`, `VICTORY_INPLACE`, `VICTORY_BVH_BUILDER`, ...).
