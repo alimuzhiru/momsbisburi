@@ -599,7 +599,10 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
                     addr: Some(addr),
                     gds: false,
                     ..
-                } if (name.starts_with("ds_read_b") || name.starts_with("ds_read2_b")) => {
+                } if name.starts_with("ds_read")
+                    && !name.contains("addtid")
+                    && !name.contains("_d16") =>
+                {
                     vec![*addr]
                 }
                 _ => continue,
@@ -607,17 +610,33 @@ fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSet<Value> {
             if st.guards[b][i].is_some() {
                 continue; // lanes outside EXEC keep another value
             }
+            // `v_movrel*` / `v_swap*` may read from `reg` up; the others read the
+            // operand's own dwords (VastyViz's fork, 241a4c58).
+            let relative = name.starts_with("v_movrel") || name.starts_with("v_swap");
             let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
+                Operand::Vector { reg, dwords } => {
+                    let read: Vec<Value> = inst
+                        .reads
+                        .iter()
+                        .filter(|r| {
+                            matches!(r.0, Reg::V(x) if if relative {
+                                x >= reg
+                            } else {
+                                x.checked_sub(reg).is_some_and(|d| d < dwords)
+                            })
+                        })
+                        .map(|r| r.1)
+                        .collect();
                     !read.is_empty() && read.iter().all(|x| same.contains(x))
                 }
                 // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
+                Operand::Scalar { code, dwords } if code != NULL => inst
+                    .reads
+                    .iter()
+                    .filter(|r| {
+                        matches!(r.0, Reg::S(x) if x.checked_sub(code).is_some_and(|d| d < dwords))
+                    })
+                    .all(|r| !is_mask(r.1) || same.contains(&r.1)),
                 _ => true,
             });
             if alike {
@@ -2610,10 +2629,14 @@ impl<'a> Lower<'a> {
                         Val::I32(self.s.m.i32(0))
                     }
                     // The ordered section's collision id, and (`operand`) the
-                    // id of the last wave that left it: 0, so no wave waits;
-                    // the host's rasterizer-ordered views order the accesses.
+                    // id of the last wave that left it (0): overlap bit 31
+                    // clear, so no wave waits, and wave id 1 != collision id
+                    // 0, so the wrap-around wait test (`wave_id + ~collision_id
+                    // <u exiting + ~collision_id`) exits at once too; the
+                    // host's rasterizer-ordered views order the accesses
+                    // (VastyViz's fork, e54d509d).
                     None if self.pops && self.x.io.initialized_sgprs == Some(n + 1) => {
-                        Val::I32(self.s.m.i32(0))
+                        Val::I32(self.s.m.i32(1 << 16))
                     }
                     None => Val::Missing("a hardware SGPR input"),
                 },
@@ -6081,6 +6104,20 @@ impl<'a> Lower<'a> {
                 l.s.m.cmp(c, pred::NE, o, z)
             };
             return match name {
+                "s_quadmask_b64" => {
+                    let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
+                    let low = self.quad_mask(a);
+                    let high = self.quad_mask(b);
+                    let k8 = self.s.m.i32(8);
+                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
+                    let mask = self.s.m.bin(c, Bin::Or, low, high);
+                    let zero = self.s.m.i32(0);
+                    self.set(lo, Val::I32(mask));
+                    self.set(hi, Val::I32(zero));
+                    let nonzero = self.s.m.cmp(c, pred::NE, mask, zero);
+                    self.set(scc, Val::Bit(nonzero));
+                    Ok(())
+                }
                 "s_bcnt1_i32_b64" => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let i32t = self.s.t.i32;
@@ -6206,6 +6243,10 @@ impl<'a> Lower<'a> {
         let (r, carry): (V, Option<V>) = match name {
             "s_mov_b32" => (src32(self, 0)?, None),
             "s_movk_i32" => (sext16(self), None),
+            "s_quadmask_b32" => {
+                let pixels = src32(self, 0)?;
+                (self.quad_mask(pixels), None)
+            }
             "s_cselect_b32" => {
                 let cond = self.scc_in(inst)?;
                 let (a, b) = (src32(self, 0)?, src32(self, 1)?);
@@ -6398,6 +6439,30 @@ impl<'a> Lower<'a> {
             self.vals.insert(scc, val);
         }
         Ok(())
+    }
+
+    /// Packs whether each consecutive group of four bits of `pixels` has a set
+    /// bit into the low byte (bit `i` for bits `4i..4i+3`).
+    fn quad_mask(&mut self, pixels: V) -> V {
+        let c = self.cur;
+        let one = self.s.m.i32(1);
+        let shifted = self.s.m.bin(c, Bin::LShr, pixels, one);
+        let mut mask = self.s.m.bin(c, Bin::Or, pixels, shifted);
+        // Fold each nibble into its bottom bit, then gather those bits into
+        // the low byte in three stages without needing a 64-bit operation.
+        for (distance, keep) in [
+            (2, 0x1111_1111),
+            (3, 0x0303_0303),
+            (6, 0x000f_000f),
+            (12, 0x0000_00ff),
+        ] {
+            let distance = self.s.m.i32(distance);
+            let shifted = self.s.m.bin(c, Bin::LShr, mask, distance);
+            let combined = self.s.m.bin(c, Bin::Or, mask, shifted);
+            let keep = self.s.m.i32(keep);
+            mask = self.s.m.bin(c, Bin::And, combined, keep);
+        }
+        mask
     }
 
     /// `a + b (+ cin)` or `a - b (- cin)` with the carry (borrow) out, as the
@@ -6742,8 +6807,19 @@ impl<'a> Lower<'a> {
             // the memory behind it (a ray-tracing structure): the address
             // from the host, the other dwords have no value. A table entry
             // chosen at run time asks the host's table of view addresses;
-            // one load may carry two descriptors (8 dwords).
-            if count <= 4
+            // one load may carry two descriptors (8 dwords). Longer loads too
+            // (xiaotu322's fork, e8cb09f) where the code reads the address:
+            // it is in the first two dwords whatever `count` is, the rest
+            // have no value.
+            let address_read = (0..2u8).any(|k| {
+                inst.write(Reg::S(code + k)).is_some_and(|v| {
+                    x.p.blocks.iter().any(|b| {
+                        b.phis.iter().any(|ph| ph.args.contains(&v))
+                            || b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
+                    })
+                })
+            });
+            if (count <= 4 || address_read)
                 && let Some((lo, hi)) = self.view_address(site)
             {
                 for k in 0..count {
@@ -7476,7 +7552,7 @@ impl<'a> Lower<'a> {
         sampler: bool,
         props: (u32, u32),
     ) -> Result<V, Why> {
-        let props = if self.pops && props.0 & 0x1000 != 0 {
+        let props = if self.pops && props.0 & 0x1000 != 0 && !matches!(src, Source::Built { .. }) {
             self.s.flags |= flags::ROVS;
             (props.0 | 0x2000, props.1)
         } else {
@@ -7500,23 +7576,8 @@ impl<'a> Lower<'a> {
                 Ok(h)
             }
             Source::Constant(words) if sampler => {
-                let words: [u32; 4] = words
-                    .get(..4)
-                    .and_then(|w| w.try_into().ok())
-                    .ok_or("a sampler constant")?;
-                let n = match self.samplers.iter().position(|w| *w == words) {
-                    Some(n) => n,
-                    None => {
-                        self.samplers.push(words);
-                        self.samplers.len() - 1
-                    }
-                };
-                if props.0 & 0x8000 != 0 {
-                    // shortcut: one sampler used with and without comparison
-                    // would need two static samplers; it becomes a comparison one.
-                    self.s.cmp_samplers |= 1 << n;
-                }
-                Ok(self.s.sampler_handle(self.cur, n as u32))
+                let n = self.register_sampler(words, props.0 & 0x8000 != 0)?;
+                Ok(self.s.sampler_handle(self.cur, n))
             }
             Source::Constant(_) => Err("a constant resource descriptor"),
             Source::Built { address, .. } => {
@@ -7553,55 +7614,39 @@ impl<'a> Lower<'a> {
                     _ => Err("a typed root view"),
                 }
             }
-            Source::Phi { block, args }
-                if sampler && matches!(args[..], [Source::Constant(_), Source::Constant(_)]) =>
+            Source::Phi { .. } | Source::Select { .. }
+                if sampler && src.leaves().iter().any(|l| matches!(l, Source::Constant(_))) =>
             {
-                // One of two immediate samplers, chosen by uniform control
-                // flow: what reads it runs with both, the edge taken picks
-                // the result (static samplers cannot be indexed).
-                let [a, b] = &args[..] else {
-                    unreachable!()
+                // Immediate samplers (and maybe heap ones) chosen by uniform
+                // control flow: static samplers cannot be indexed, so what
+                // reads the handle runs with each and the result is chosen
+                // by a uniform tag (VastyViz's fork, a9895237).
+                let mut statics = Vec::new();
+                let (tag, heap) = self.sampler_tag(src, props.0 & 0x8000 != 0, &mut statics, 8)?;
+                let c = self.cur;
+                let Some(&n0) = statics.first() else {
+                    return Err("a descriptor chosen by control flow");
                 };
-                let ha = self.handle(site, a, sampler, props)?;
-                let hb = self.handle(site, b, sampler, props)?;
-                let join = self.block[*block].ok_or("a descriptor chosen by control flow")?;
-                let mut incoming = Vec::new();
-                for (j, &q) in self.x.p.blocks[*block].preds.iter().enumerate() {
-                    if self.block[q].is_none() {
-                        continue;
-                    }
-                    let tail = self.tail[q].ok_or("a descriptor chosen by control flow")?;
-                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
-                    incoming.push((self.s.m.bool(j == 0), at));
+                let first = self.s.sampler_handle(c, n0);
+                let mut alternatives = Vec::new();
+                for (k, &n) in statics.iter().enumerate().skip(1) {
+                    let h = self.s.sampler_handle(c, n);
+                    let k = self.s.m.i32(k as u32);
+                    alternatives.push((self.s.m.cmp(c, pred::EQ, tag, k), h));
                 }
-                let phi = self.s.m.phi(join, self.s.t.i1);
-                self.s.m.set_phi(phi, incoming);
-                self.s.sampler_choices.push((ha, hb, phi));
-                Ok(ha)
+                if let Some(index) = heap {
+                    let h = self.s.heap_handle(c, index, true, false, props);
+                    let k = self.s.m.i32(u32::MAX);
+                    alternatives.push((self.s.m.cmp(c, pred::EQ, tag, k), h));
+                }
+                if !alternatives.is_empty() {
+                    self.s.sampler_choices.push((first, alternatives));
+                }
+                Ok(first)
             }
-            Source::Phi { block, args } => {
+            Source::Phi { .. } | Source::Select { .. } => {
                 let _ = site;
-                let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                let h = self.s.heap_handle(self.cur, phi, sampler, false, props);
-                self.note_view(h, phi, sampler, props);
-                Ok(h)
-            }
-            Source::Select { scc, args } => {
-                // The heap index of each choice, picked by SCC (uniform).
-                let [
-                    Source::Loaded { load: a, first: fa },
-                    Source::Loaded { load: b, first: fb },
-                ] = args[..]
-                else {
-                    return Err("a descriptor chosen by a condition");
-                };
-                let cond = match self.get(*scc)? {
-                    Val::Bit(x) => x,
-                    _ => return Err("SCC without a value"),
-                };
-                let set = self.heap_index(a, fa, sampler)?;
-                let clear = self.heap_index(b, fb, sampler)?;
-                let index = self.s.m.select(self.cur, cond, set, clear);
+                let index = self.uniform_heap_index(src, sampler, 8)?;
                 let h = self.s.heap_handle(self.cur, index, sampler, false, props);
                 self.note_view(h, index, sampler, props);
                 Ok(h)
@@ -7618,45 +7663,154 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// The heap index a descriptor phi picks. Each predecessor computes its
-    /// heap index at its end and the join picks one with a phi; a
-    /// predecessor whose descriptor is itself chosen by control flow (a
-    /// phi of an earlier join, which dominates it) gives that join's phi,
-    /// at most `depth` joins deep.
-    fn descriptor_phi(
-        &mut self,
-        block: usize,
-        args: &[Source],
-        sampler: bool,
-        depth: u32,
-    ) -> Result<V, Why> {
-        const WHY: Why = "a descriptor chosen by control flow";
-        let p = self.x.p;
-        let mut incoming = Vec::new();
-        for (&q, arg) in p.blocks[block].preds.iter().zip(args) {
-            if self.block[q].is_none() {
-                continue;
+    /// The static sampler (index in `SAMPLER_SPACE`) of an immediate
+    /// sampler descriptor, registered on first use.
+    fn register_sampler(&mut self, words: &[u32], cmp: bool) -> Result<u32, Why> {
+        let words: [u32; 4] = words
+            .get(..4)
+            .and_then(|w| w.try_into().ok())
+            .ok_or("a sampler constant")?;
+        let n = match self.samplers.iter().position(|w| *w == words) {
+            Some(n) => n,
+            None => {
+                self.samplers.push(words);
+                self.samplers.len() - 1
             }
-            let tail = self.tail[q].ok_or(WHY)?;
-            let at = self.edges.get(&(q, block)).copied().unwrap_or(tail);
-            let index = match arg {
-                Source::Loaded { load, first } => {
-                    let here = std::mem::replace(&mut self.cur, at);
-                    let index = self.heap_index(*load, *first, sampler);
-                    self.cur = here;
-                    index?
-                }
-                Source::Phi { block: inner, args: inner_args } if depth > 0 => {
-                    self.descriptor_phi(*inner, inner_args, sampler, depth - 1)?
-                }
-                _ => return Err(WHY),
-            };
-            incoming.push((index, at));
+        };
+        if cmp {
+            // shortcut: one sampler used with and without comparison
+            // would need two static samplers; it becomes a comparison one.
+            self.s.cmp_samplers |= 1 << n;
         }
-        let join = self.block[block].ok_or(WHY)?;
-        let phi = self.s.m.phi(join, self.s.t.i32);
-        self.s.m.set_phi(phi, incoming);
-        Ok(phi)
+        Ok(n as u32)
+    }
+
+    /// A uniform sampler `Phi`/`Select` tree with immediate samplers among
+    /// its leaves: `(tag, heap index)`, the tag `k` picking static sampler
+    /// `statics[k]` and `u32::MAX` the heap sampler at the heap index
+    /// (VastyViz's fork, a9895237).
+    fn sampler_tag(
+        &mut self,
+        src: &Source,
+        cmp: bool,
+        statics: &mut Vec<u32>,
+        depth: u32,
+    ) -> Result<(V, Option<V>), Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        match src {
+            Source::Constant(words) => {
+                let n = self.register_sampler(words, cmp)?;
+                let id = match statics.iter().position(|&x| x == n) {
+                    Some(i) => i,
+                    None => {
+                        statics.push(n);
+                        statics.len() - 1
+                    }
+                };
+                Ok((self.s.m.i32(id as u32), None))
+            }
+            Source::Loaded { load, first } => {
+                let index = self.heap_index(*load, *first, true)?;
+                Ok((self.s.m.i32(u32::MAX), Some(index)))
+            }
+            Source::Phi { block, args } if depth > 0 => {
+                let p = self.x.p;
+                let (mut tags, mut heaps) = (Vec::new(), Vec::new());
+                for (&q, arg) in p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or(WHY)?;
+                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let r = self.sampler_tag(arg, cmp, statics, depth - 1);
+                    self.cur = here;
+                    let (t, h) = r?;
+                    tags.push((t, at));
+                    heaps.push((h, at));
+                }
+                if tags.is_empty() {
+                    return Err(WHY);
+                }
+                let join = self.block[*block].ok_or(WHY)?;
+                let tag = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(tag, tags);
+                let heap = if heaps.iter().any(|h| h.0.is_some()) {
+                    let zero = self.s.m.i32(0);
+                    let incoming = heaps.into_iter().map(|(h, at)| (h.unwrap_or(zero), at)).collect();
+                    let phi = self.s.m.phi(join, self.s.t.i32);
+                    self.s.m.set_phi(phi, incoming);
+                    Some(phi)
+                } else {
+                    None
+                };
+                Ok((tag, heap))
+            }
+            Source::Select { scc, args } if depth > 0 => {
+                let [a, b] = args.as_slice() else {
+                    return Err("a descriptor chosen by a condition");
+                };
+                let cond = match self.get(*scc)? {
+                    Val::Bit(x) => x,
+                    _ => return Err("SCC without a value"),
+                };
+                let (ta, ha) = self.sampler_tag(a, cmp, statics, depth - 1)?;
+                let (tb, hb) = self.sampler_tag(b, cmp, statics, depth - 1)?;
+                let tag = self.s.m.select(self.cur, cond, ta, tb);
+                let heap = match (ha, hb) {
+                    (Some(a), Some(b)) => Some(self.s.m.select(self.cur, cond, a, b)),
+                    (a, b) => a.or(b),
+                };
+                Ok((tag, heap))
+            }
+            _ => Err(WHY),
+        }
+    }
+
+    /// The heap index a uniform descriptor tree (`Loaded`, `Phi`, `Select`)
+    /// picks: each predecessor of a `Phi` computes its heap index at its end
+    /// and the join picks one with a phi; a `Select` picks by SCC (uniform);
+    /// at most `depth` levels deep (VastyViz's fork, a9895237).
+    fn uniform_heap_index(&mut self, src: &Source, sampler: bool, depth: u32) -> Result<V, Why> {
+        const WHY: Why = "a descriptor chosen by control flow";
+        match src {
+            Source::Loaded { load, first } => self.heap_index(*load, *first, sampler),
+            Source::Phi { block, args } if depth > 0 => {
+                let p = self.x.p;
+                let mut incoming = Vec::new();
+                for (&q, arg) in p.blocks[*block].preds.iter().zip(args) {
+                    if self.block[q].is_none() {
+                        continue;
+                    }
+                    let tail = self.tail[q].ok_or(WHY)?;
+                    let at = self.edges.get(&(q, *block)).copied().unwrap_or(tail);
+                    let here = std::mem::replace(&mut self.cur, at);
+                    let index = self.uniform_heap_index(arg, sampler, depth - 1);
+                    self.cur = here;
+                    incoming.push((index?, at));
+                }
+                if incoming.is_empty() {
+                    return Err(WHY);
+                }
+                let join = self.block[*block].ok_or(WHY)?;
+                let phi = self.s.m.phi(join, self.s.t.i32);
+                self.s.m.set_phi(phi, incoming);
+                Ok(phi)
+            }
+            Source::Select { scc, args } if depth > 0 => {
+                let [a, b] = args.as_slice() else {
+                    return Err("a descriptor chosen by a condition");
+                };
+                let cond = match self.get(*scc)? {
+                    Val::Bit(x) => x,
+                    _ => return Err("SCC without a value"),
+                };
+                let set = self.uniform_heap_index(a, sampler, depth - 1)?;
+                let clear = self.uniform_heap_index(b, sampler, depth - 1)?;
+                Ok(self.s.m.select(self.cur, cond, set, clear))
+            }
+            _ => Err(WHY),
+        }
     }
 
     /// The bytes per element of the buffer view `src` names, if the program
@@ -8037,27 +8191,33 @@ impl<'a> Lower<'a> {
             return self.dot_product(inst, name, guard);
         }
         match name {
-            "v_mad_u64_u32" => {
-                // a * b + c, c and the result 64 bits wide; the carry out
-                // of the sum is this lane's bit of the mask it names.
+            "v_mad_u64_u32" | "v_mad_i64_i32" => {
+                // a * b + c, c and the result 64 bits wide (a and b signed
+                // for the i64 form); the carry out of the unsigned sum is
+                // this lane's bit of the mask it names.
+                let signed = name == "v_mad_i64_i32";
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
                 let x = self.src64(inst, 2)?;
                 let i64t = self.s.m.int(64);
                 self.s.flags |= flags::INT64;
-                let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                let ext = if signed { Cast::SExt } else { Cast::ZExt };
+                let a = self.s.m.cast(c, ext, a, i64t);
+                let b = self.s.m.cast(c, ext, b, i64t);
                 let product = self.s.m.bin(c, Bin::Mul, a, b);
                 let r = self.s.m.bin(c, Bin::Add, product, x);
-                let carry = self.s.m.cmp(c, pred::IULT, r, x);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
                 let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
-                if let Some(Operand::Scalar { code, .. }) = v.carry
+                // The signed form's carry out is not the unsigned one's: a
+                // mask read from it stays missing (below).
+                if !signed
+                    && let Some(Operand::Scalar { code, .. }) = v.carry
                     && let Some(w) = inst.write(Reg::S(code))
                 {
+                    let carry = self.s.m.cmp(c, pred::IULT, r, x);
                     self.lane_bits.insert(w, carry);
                 }
                 for &(_, w) in &inst.writes {
@@ -8575,9 +8735,18 @@ impl<'a> Lower<'a> {
                 // half (`v_permlanex16`). The pick stays inside a half, so a
                 // console wave of 64 run as two host waves of 32 needs no
                 // exchange.
-                // shortcut: a source lane with EXEC clear is read as the host
-                // gives it (the console keeps vdst unless op_sel's fetch
-                // inactive bit is set).
+                // op_sel bit 0 is `fi` (fetch inactive), bit 1 `bound_ctrl`:
+                // without `fi`, a source lane with EXEC clear gives 0 with
+                // `bound_ctrl`, else leaves the destination as it was
+                // (VastyViz's fork, b55abc72). The other op_sel bits (the
+                // console's compiler sets bit 3) mean nothing to a 32-bit move.
+                if v.clamp
+                    || v.omod != 0
+                    || v.dpp.is_some()
+                    || v.sdwa.is_some()
+                {
+                    return Err("permlane modifiers");
+                }
                 self.cross_lane(false)?;
                 let x = s(self, 0)?;
                 let (s1, s2) = (s(self, 1)?, s(self, 2)?);
@@ -8603,8 +8772,38 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(c, Bin::And, lane, not15)
                 };
                 let from = self.s.m.bin(c, Bin::Or, row, pick);
-                let r = self.read_lane(x, from);
-                int(self, r)
+                if v.opsel & 1 != 0 {
+                    let r = self.read_lane(x, from);
+                    return int(self, r);
+                }
+                // Whether the source lane is in EXEC: a ballot of the lanes
+                // that run this instruction.
+                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let ballot = self
+                    .s
+                    .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let [k0, k1, k31, k32] = [0, 1, 31, 32].map(|x| self.s.m.i32(x));
+                let lo = self.s.m.extract(c, ballot, 0);
+                let hi = self.s.m.extract(c, ballot, 1);
+                let in_lo = self.s.m.cmp(c, pred::IULT, from, k32);
+                let word = self.s.m.select(c, in_lo, lo, hi);
+                let bit = self.s.m.bin(c, Bin::And, from, k31);
+                let bit = self.s.m.bin(c, Bin::LShr, word, bit);
+                let bit = self.s.m.bin(c, Bin::And, bit, k1);
+                let active = self.s.m.cmp(c, pred::NE, bit, k0);
+                let safe = self.s.m.select(c, active, from, lane);
+                let r = self.read_lane(x, safe);
+                if v.opsel & 2 != 0 {
+                    let r = self.s.m.select(c, active, r, k0);
+                    int(self, r)
+                } else {
+                    let keep = match guard {
+                        Some(g) => self.s.m.bin(c, Bin::And, g, active),
+                        None => active,
+                    };
+                    self.write_i(inst, r, Some(keep))
+                }
             }
             "v_cvt_f32_i32" | "v_cvt_f32_u32" | "v_cvt_f32_ubyte0" | "v_cvt_f32_ubyte1"
             | "v_cvt_f32_ubyte2" | "v_cvt_f32_ubyte3" => {
@@ -8628,6 +8827,35 @@ impl<'a> Lower<'a> {
                 let bits = self.f64_to_f32_bits(lo, hi);
                 let r = self.as_float(bits);
                 float(self, r)
+            }
+            // `v_cvt_f64_f32`, into two VGPRs: widened with `fpext` (Ported from
+            // xiaotu322's fork, e5fd371).
+            "v_cvt_f64_f32" => {
+                if v.clamp || v.omod != 0 {
+                    return Err("an output modifier on a double result");
+                }
+                let a = f(self, 0)?;
+                self.s.flags |= flags::DOUBLES;
+                let f64t = self.s.m.double();
+                let d = self.s.m.cast(c, Cast::FPExt, a, f64t);
+                self.write_f64(inst, d, guard)
+            }
+            // The four VOP3 double arithmetic forms (xiaotu322's fork, e5fd371):
+            // `v_add_f64` and `v_mul_f64` are one DXIL instruction each; DXIL has
+            // no `FMin`/`FMax` for doubles, so min/max compare and select.
+            "v_add_f64" | "v_mul_f64" | "v_min_f64" | "v_max_f64" => {
+                if v.clamp || v.omod != 0 {
+                    return Err("an output modifier on a double result");
+                }
+                let a = self.f64_src(inst, 0)?;
+                let b = self.f64_src(inst, 1)?;
+                let r = match name {
+                    "v_add_f64" => self.s.m.bin(c, Bin::Add, a, b),
+                    "v_mul_f64" => self.s.m.bin(c, Bin::Mul, a, b),
+                    "v_max_f64" => self.f64_max_min(true, a, b),
+                    _ => self.f64_max_min(false, a, b),
+                };
+                self.write_f64(inst, r, guard)
             }
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
@@ -9063,8 +9291,16 @@ impl<'a> Lower<'a> {
                 let x = crate::resource::inline(k).ok_or("a special operand")?;
                 Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
             }
+            // A signed 64-bit operand sign-extends its 32-bit literal (RDNA 2
+            // ISA, 6.2.1): those of `*_i64` and `v_mad_i64_i32`'s addend.
+            Operand::Literal(x)
+                if inst.name().ends_with("_i64") || inst.name() == "v_mad_i64_i32" =>
+            {
+                Ok(self.s.m.int_const(i64t, i64::from(x as i32)))
+            }
             _ => {
-                // Literals and the null register: zero-extended.
+                // Literals of unsigned and bit operands, and the null
+                // register: zero-extended.
                 let x = self.operand(inst, &op)?;
                 Ok(self.s.m.cast(c, Cast::ZExt, x, i64t))
             }
@@ -9121,6 +9357,61 @@ impl<'a> Lower<'a> {
             hi = self.s.m.bin(c, Bin::Xor, hi, sign);
         }
         Ok((lo, hi))
+    }
+
+    /// A `double` operand: [`Self::f64_pair`]'s words (modifiers applied)
+    /// as an `f64`, declaring `flags::DOUBLES` for the validator.
+    fn f64_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let (lo, hi) = self.f64_pair(inst, k)?;
+        self.s.flags |= flags::DOUBLES | flags::INT64;
+        let bits = self.join64(lo, hi);
+        let f64t = self.s.m.double();
+        Ok(self.s.m.cast(self.cur, Cast::Bitcast, bits, f64t))
+    }
+
+    /// Writes the `double` `r` into the VGPR pair the instruction names.
+    fn write_f64(&mut self, inst: &Inst, r: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Vector { reg, .. }) = v.dst else {
+            return Err("a 64-bit result");
+        };
+        self.s.flags |= flags::INT64;
+        let i64t = self.s.m.int(64);
+        let bits = self.s.m.cast(self.cur, Cast::Bitcast, r, i64t);
+        let (lo, hi) = self.split64(bits);
+        self.write(inst, Reg::V(reg), lo, guard);
+        self.write(inst, Reg::V(reg + 1), hi, guard);
+        Ok(())
+    }
+
+    /// The hardware's maximum (`max`) or minimum of two doubles: a compare
+    /// and a select (DXIL has no `FMin`/`FMax` for `f64`), with -0 ordered
+    /// below +0 and a NaN operand giving the other one (IEEE mode).
+    /// After xiaotu322's fork (e5fd371), with the NaN case added.
+    fn f64_max_min(&mut self, max: bool, a: V, b: V) -> V {
+        let c = self.cur;
+        let i64t = self.s.m.int(64);
+        let f64t = self.s.m.double();
+        let ia = self.s.m.cast(c, Cast::Bitcast, a, i64t);
+        let ib = self.s.m.cast(c, Cast::Bitcast, b, i64t);
+        let ordered = self
+            .s
+            .m
+            .cmp(c, if max { pred::OGT } else { pred::OLT }, a, b);
+        let b_nan = self.s.m.cmp(c, pred::UNO, b, b);
+        let take_a = self.s.m.bin(c, Bin::Or, ordered, b_nan);
+        let r = self.s.m.select(c, take_a, a, b);
+        // Both zeros: `(a | b) & 0x7FFF_FFFF_FFFF_FFFF == 0`.
+        let magnitude = self.s.m.int_const(i64t, 0x7FFF_FFFF_FFFF_FFFF);
+        let either = self.s.m.bin(c, Bin::Or, ia, ib);
+        let either = self.s.m.bin(c, Bin::And, either, magnitude);
+        let zero = self.s.m.int_const(i64t, 0);
+        let zeros = self.s.m.cmp(c, pred::EQ, either, zero);
+        let sign = self.s.m.bin(c, if max { Bin::And } else { Bin::Or }, ia, ib);
+        let signed = self.s.m.cast(c, Cast::Bitcast, sign, f64t);
+        self.s.m.select(c, zeros, signed, r)
     }
 
     /// Converts IEEE-754 binary64 `(lo, hi)` to binary32 bits with round-to-nearest-even,
@@ -9781,8 +10072,9 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::And, x, m))
     }
 
-    /// Half `high` of source `k` of `v_pk_fmac_f16`, in the low 16 bits: a
-    /// VOP2 operation (no op_sel) whose third source is its destination.
+    /// Half `high` of source `k` of `v_pk_fmac_f16` (VOP2), in the low 16
+    /// bits. Source 2 is the destination (the accumulator); with DPP, source
+    /// 0 is the value of the lane that DPP selects.
     fn fmac_half(&mut self, inst: &Inst, k: usize, high: bool) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
@@ -9790,10 +10082,14 @@ impl<'a> Lower<'a> {
         let op = if k == 2 { v.dst } else { v.src.get(k).copied() };
         let op = op.ok_or("a missing operand")?;
         if matches!(op, Operand::Const(_) | Operand::Literal(_)) {
-            // shortcut: no constant operand seen; its high half is not known.
+            // shortcut: how the hardware spreads a constant over both halves
+            // of this VOP2 operation is not known, so it is refused.
             return Err("a constant operand of v_pk_fmac_f16");
         }
-        let x = self.operand(inst, &op)?;
+        let x = match self.src0 {
+            Some(x) if k == 0 => x,
+            _ => self.operand(inst, &op)?,
+        };
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -9821,6 +10117,11 @@ impl<'a> Lower<'a> {
         };
         if v.omod != 0 || !float && (v.clamp || v.neg != 0 || v.neg_hi != 0) {
             return Err("modifiers on a packed integer operation");
+        }
+        if op == "fmac_f16" && (v.neg != 0 || v.abs != 0 || v.sdwa.is_some()) {
+            // shortcut: DPP or SDWA source modifiers on v_pk_fmac_f16; which
+            // halves they apply to is not modelled.
+            return Err("source modifiers on v_pk_fmac_f16");
         }
         let c = self.cur;
         let f32t = self.s.t.f32;

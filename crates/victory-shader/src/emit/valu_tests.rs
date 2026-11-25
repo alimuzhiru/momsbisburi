@@ -430,6 +430,39 @@ fn v_permlane16_and_x16_read_the_lanes_their_selectors_pick() {
     }
 }
 
+/// `v_pk_fmac_f16` with DPP8 multiplies the `src0` of the lane DPP selects,
+/// not the lane's own.
+#[test]
+fn packed_fmac_with_dpp8_reads_the_selected_lane() {
+    // Lane i reads lane i ^ 1, so lane 0 reads lane 1.
+    let sel = (0..8u32).fold(0, |s, i| s | (i ^ 1) << (3 * i));
+    let shader = build_cs(
+        &[
+            vop1(0x006, 5, vgpr(0)),   // v_cvt_f32_u32 v5, v0 (the lane)
+            vop2(0x2F, 5, vgpr(5), 5), // v_cvt_pkrtz_f16_f32 v5, v5, v5
+            vop1(0x001, 6, vgpr(3)),   // v_mov_b32 v6, v3
+            vop2(0x3C, 6, 0xE9, 2),    // v_pk_fmac_f16 v6, v5, v2 dpp8
+            5 | sel << 8,              // dpp8: src0 v5, lane selects
+            vop1(0x002, 12, vgpr(6)),  // v_readfirstlane_b32 s12, v6
+            vop1(0x001, 0, sgpr(12)),  // v_mov_b32 v0, s12
+        ],
+        8,
+        0,
+    );
+    // Lane 0: (1.0, 1.0) from lane 1 * (3.0, 4.0) + (1.0, 0.5) = (4.0, 4.5).
+    // Its own src0, (0.0, 0.0), would leave (1.0, 0.5).
+    // The cross-lane read declares WaveSize(32), which WARP's pipeline
+    // creation refuses: hardware only.
+    run_cases_on(
+        &shader,
+        &[[0, 0x4400_4200, 0x3800_3C00, 0]],
+        &[("hardware", false)],
+        |backend, _, _, got| {
+            assert_eq!(got, 0x4480_4400, "{backend}");
+        },
+    );
+}
+
 #[test]
 fn v_med3_f32_matches_rdna2_with_nan() {
     // v_med3_f32 v0, v1, v2, v3 (VOP3 opcode 0x157)
@@ -2266,4 +2299,425 @@ fn packed_dot_products_and_clamps_execute_cleanly() {
             assert_eq!(got, 32, "{backend}: v_dot2_u32_u16 opsel got {got}, want 32");
         },
     );
+}
+
+/// SOP1 `op sdst, src0`.
+const fn sop1(op: u8, sdst: u8, src0: u8) -> u32 {
+    0xBE80_0000 | (sdst as u32) << 16 | (op as u32) << 8 | src0 as u32
+}
+
+/// Bit `i` of the result is whether any of bits `4i..4i+3` of `pixels` is set.
+fn quad_mask_reference(pixels: u64) -> u64 {
+    (0..16).fold(0, |m, i| m | u64::from(pixels >> (4 * i) & 0xF != 0) << i)
+}
+
+#[test]
+fn s_quadmask_folds_each_quad_into_one_bit() {
+    // s_quadmask_b32 s6, s0 (SOP1 0x2c); v_mov_b32 v0, s6
+    let b32 = build_valu_cs(&[sop1(0x2C, 6, 0), vop1(0x001, 0, sgpr(6))]);
+    // s_quadmask_b64 s[6:7], s[0:1] (SOP1 0x2d); v_mov_b32 v0, s6 (or s7)
+    let b64_lo = build_valu_cs(&[sop1(0x2D, 6, 0), vop1(0x001, 0, sgpr(6))]);
+    let b64_hi = build_valu_cs(&[sop1(0x2D, 6, 0), vop1(0x001, 0, sgpr(7))]);
+    // SCC is whether the result is nonzero: s_cselect_b32 s12, 1, 0; v_mov_b32 v0, s12
+    let b32_scc = build_valu_cs(&[
+        sop1(0x2C, 6, 0),
+        sop2(0x0A, 12, 0x81, 0x80),
+        vop1(0x001, 0, sgpr(12)),
+    ]);
+    let b64_scc = build_valu_cs(&[
+        sop1(0x2D, 6, 0),
+        sop2(0x0A, 12, 0x81, 0x80),
+        vop1(0x001, 0, sgpr(12)),
+    ]);
+
+    let inputs: Vec<[u32; 4]> = [
+        (0, 0),
+        (0x0000_0001, 0),
+        (0x8000_0000, 0),
+        (0x1248_0F00, 0),
+        (0xF0F0_0F0F, 0x0000_0000),
+        (0x0000_0000, 0x0000_0001),
+        (0x0000_0000, 0x8000_0000),
+        (0xFFFF_FFFF, 0xFFFF_FFFF),
+        (0x0102_0408, 0x8040_2010),
+        (0x1000_0001, 0x0000_F000),
+    ]
+    .iter()
+    .map(|&(lo, hi)| [lo, hi, 0, 0])
+    .collect();
+    let wide = |inp: [u32; 4]| quad_mask_reference(u64::from(inp[0]) | u64::from(inp[1]) << 32);
+
+    run_cases(&b32, &inputs, |backend, _, inp, got| {
+        let want = quad_mask_reference(u64::from(inp[0])) as u32;
+        assert_eq!(
+            got, want,
+            "{backend}: s_quadmask_b32({:#010x}) = {got:#x}, want {want:#x}",
+            inp[0],
+        );
+    });
+    run_cases(&b32_scc, &inputs, |backend, _, inp, got| {
+        let want = u32::from(inp[0] != 0);
+        assert_eq!(
+            got, want,
+            "{backend}: SCC of s_quadmask_b32({:#010x})",
+            inp[0],
+        );
+    });
+    run_cases(&b64_lo, &inputs, |backend, _, inp, got| {
+        let want = wide(inp) as u32;
+        assert_eq!(
+            got, want,
+            "{backend}: s_quadmask_b64({:#010x}_{:#010x}) = {got:#x}, want {want:#x}",
+            inp[1], inp[0],
+        );
+    });
+    run_cases(&b64_hi, &inputs, |backend, _, inp, got| {
+        assert_eq!(
+            got, 0,
+            "{backend}: high dword of s_quadmask_b64({:#010x}_{:#010x})",
+            inp[1], inp[0],
+        );
+    });
+    run_cases(&b64_scc, &inputs, |backend, _, inp, got| {
+        let want = u32::from(inp[0] | inp[1] != 0);
+        assert_eq!(
+            got, want,
+            "{backend}: SCC of s_quadmask_b64({:#010x}_{:#010x})",
+            inp[1], inp[0],
+        );
+    });
+}
+
+/// `v_mad_i64_i32` multiplies signed dwords; a 32-bit literal in a signed
+/// 64-bit operand is sign-extended, in an unsigned one zero-extended (RDNA 2
+/// ISA, 6.2.1 "Literal Expansion to 64 bits").
+#[test]
+fn signed_64_bit_operands_sign_extend_their_literal() {
+    const LITERAL: u16 = 255;
+    const MINUS_100: u32 = -100_i32 as u32;
+    let check = |name: &str, body: &[u32], cases: &[([u32; 4], u32)]| {
+        let shader = build_valu_cs(body);
+        let inputs: Vec<[u32; 4]> = cases.iter().map(|c| c.0).collect();
+        run_cases(&shader, &inputs, |backend, i, inp, got| {
+            let want = cases[i].1;
+            assert_eq!(
+                got, want,
+                "{backend}: {name} {inp:x?} = {got:#x}, want {want:#x}"
+            );
+        });
+    };
+    // VOP3b `op v[5:6], vcc_lo, src0, src1, src2`, then `v_mov_b32 v0, v5`
+    // (low dword) or `v0, v6` (high dword).
+    let mad = |op: u16, src2: u16, literal: Option<u32>, high: bool| {
+        let [a, b] = vop3(op, 5, vgpr(1), vgpr(2), src2);
+        let mut body = vec![a | 106 << 8, b];
+        body.extend(literal);
+        body.push(vop1(0x001, 0, vgpr(5 + u8::from(high))));
+        body
+    };
+    let (mad_u64, mad_i64) = (0x176, 0x177);
+    let minus = |n: i32| n as u32;
+
+    // A signed product and a 64-bit register addend in v[3:4].
+    let lo = [
+        ([minus(-3), 7, 0, 0], minus(-21)),
+        ([minus(-2), minus(-5), 1, 0], 11),
+    ];
+    check("v_mad_i64_i32 lo", &mad(mad_i64, vgpr(3), None, false), &lo);
+    let hi = [
+        ([minus(-3), 7, 0, 0], u32::MAX),
+        ([minus(-2), minus(-5), 1, 0], 0),
+        ([0x8000_0000, 0x8000_0000, 0, 0], 0x4000_0000),
+    ];
+    check("v_mad_i64_i32 hi", &mad(mad_i64, vgpr(3), None, true), &hi);
+
+    // A literal addend of -100: 0 * 0 - 100 and 10 * 10 - 100.
+    let signed = mad(mad_i64, LITERAL, Some(MINUS_100), true);
+    check(
+        "v_mad_i64_i32 -100 hi",
+        &signed,
+        &[([0; 4], u32::MAX), ([10, 10, 0, 0], 0)],
+    );
+    let unsigned = mad(mad_u64, LITERAL, Some(MINUS_100), true);
+    check(
+        "v_mad_u64_u32 0xffffff9c hi",
+        &unsigned,
+        &[([0; 4], 0), ([10, 10, 0, 0], 1)],
+    );
+
+    // v_ashrrev_i64 v[5:6], 4, -100; v_mov_b32 v0, v6.
+    let [a, b] = vop3(0x301, 5, 0x84, LITERAL, 0);
+    let ashr = [a, b, MINUS_100, vop1(0x001, 0, vgpr(6))];
+    check("v_ashrrev_i64 hi", &ashr, &[([0; 4], u32::MAX)]);
+
+    // v_cmp_*_i64 s6, v[1:2], -100, then v_cndmask_b32 v0, 0, 1, s6.
+    let compare = |op: u16| {
+        let [a, b] = vop3(op, 6, vgpr(1), LITERAL, 0);
+        let [c, d] = vop3(0x101, 0, 0x80, 0x81, sgpr(6));
+        [a, b, MINUS_100, c, d]
+    };
+    let pair = |n: i64| [n as u32, (n >> 32) as u32, 0, 0];
+    let eq = [(pair(-100), 1), ([MINUS_100, 0, 0, 0], 0), (pair(0), 0)];
+    check("v_cmp_eq_i64", &compare(0x0A2), &eq);
+    let lt = [(pair(-200), 1), (pair(-50), 0), (pair(0), 0)];
+    check("v_cmp_lt_i64", &compare(0x0A1), &lt);
+}
+
+/// `v_cvt_f64_f32` widens one dword into a VGPR pair (xiaotu322's fork,
+/// e5fd371): the pair's high dword is the double's sign, exponent and top
+/// mantissa bits.
+#[test]
+fn v_cvt_f64_f32_widens_one_dword_into_two() {
+    let body = [
+        vop1(0x010, 2, vgpr(1)), // v_cvt_f64_f32 v[2:3], v1
+        vop1(0x001, 0, vgpr(3)), // v_mov_b32 v0, v3 (the high half)
+    ];
+    let shader = build_valu_cs(&body);
+    let cases: [[u32; 4]; 4] = [
+        [0x3f80_0000, 0, 0, 0], // 1.0
+        [0x4000_0000, 0, 0, 0], // 2.0
+        [0xbf80_0000, 0, 0, 0], // -1.0
+        [0, 0, 0, 0],
+    ];
+    run_cases(&shader, &cases, |backend, i, input, got| {
+        let d = f64::from(f32::from_bits(input[0]));
+        let high = (d.to_bits() >> 32) as u32;
+        assert_eq!(got, high, "{backend}: case {i}");
+    });
+}
+
+/// The four VOP3 double arithmetic forms compute in double (xiaotu322's
+/// fork, e5fd371): two f32 inputs widened, the operation applied, the
+/// result narrowed back.
+#[test]
+fn the_double_arithmetic_forms_compute_in_double() {
+    const FORMS: &[(u16, &str)] = &[
+        (0x164, "v_add_f64"),
+        (0x165, "v_mul_f64"),
+        (0x166, "v_min_f64"),
+        (0x167, "v_max_f64"),
+    ];
+    for &(op, name) in FORMS {
+        let mut body = vec![
+            vop1(0x010, 8, vgpr(1)),  // v[8:9] = (double)v1
+            vop1(0x010, 10, vgpr(2)), // v[10:11] = (double)v2
+        ];
+        body.extend_from_slice(&vop3(op, 12, vgpr(8), vgpr(10), 0));
+        body.push(vop1(0x00f, 0, vgpr(12))); // v0 = (float)v[12:13]
+        let shader = build_valu_cs(&body);
+        let cases: [[u32; 4]; 5] = [
+            [0x3f80_0000, 0x4000_0000, 0, 0], // 1.0, 2.0
+            [0x4000_0000, 0x4040_0000, 0, 0], // 2.0, 3.0
+            [0xc000_0000, 0x3f80_0000, 0, 0], // -2.0, 1.0
+            [0x4120_0000, 0x4120_0000, 0, 0], // 10.0, 10.0
+            [0x8000_0000, 0, 0, 0],           // -0.0, +0.0
+        ];
+        run_cases(&shader, &cases, |backend, i, input, got| {
+            let a = f64::from(f32::from_bits(input[0]));
+            let b = f64::from(f32::from_bits(input[1]));
+            let want = match name {
+                "v_add_f64" => a + b,
+                "v_mul_f64" => a * b,
+                // -0 orders below +0.
+                "v_min_f64" if a == 0.0 && b == 0.0 => -0.0,
+                "v_max_f64" if a == 0.0 && b == 0.0 => 0.0,
+                "v_min_f64" => a.min(b),
+                _ => a.max(b),
+            };
+            let want = (want as f32).to_bits();
+            assert_eq!(got, want, "{backend}: {name} case {i}: ({a}, {b})");
+        });
+    }
+}
+
+/// VastyViz's fork, b55abc72: EXEC, fetch inactive and bound_ctrl.
+#[test]
+fn v_permlane16_and_permlanex16_match_rdna2() {
+    // 32 threads (one wave32): v5 starts as 0xDEAD_0000 | lane, v4 is 0x1000_0000 | lane.
+    // Root constants: s0 = sel0 (lanes 0..7, 16..23), s1 = sel1 (lanes 8..15, 24..31),
+    // s2 = 32-bit EXEC mask. Each lane stores v5 to uav[lane].
+    let build = |op: u16, opsel: u8, branched: bool| -> HostShader {
+        let mut words = vec![
+            s_mov_b32(5, 0x80), // s5 = 0
+        ];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&[
+            (0x1C << 25) | (5 << 17) | 0xFF,
+            0xDEAD_0000, // v_or_b32 v5, 0xDEAD0000, v0
+            (0x1C << 25) | (4 << 17) | 0xFF,
+            0x1000_0000, // v_or_b32 v4, 0x10000000, v0
+            vop1(0x001, 3, sgpr(2)), // v_mov_b32 v3, s2
+            (0x16 << 25) | (6 << 17) | (3 << 9) | vgpr(0) as u32, // v_lshrrev_b32 v6, v0, v3
+            (0x1B << 25) | (6 << 17) | (6 << 9) | 0x81, // v_and_b32 v6, 1, v6
+            0x7D8A_0C80, // v_cmp_ne_u32 vcc_lo, 0, v6
+            0xBE8C_3C6A, // s_and_saveexec_b32 s12, vcc_lo
+        ]);
+        if branched {
+            words.push(0xBF88_0002); // s_cbranch_execz +2 (skip 2-dword v_permlane*)
+        }
+        words.extend_from_slice(&[
+            (0x35 << 26) | ((op as u32) << 16) | ((opsel as u32) << 11) | 5,
+            (vgpr(4) as u32) | ((sgpr(0) as u32) << 9) | ((sgpr(1) as u32) << 18),
+            0xBEFE_030C, // s_mov_b32 exec_lo, s12
+            (0x1A << 25) | (7 << 17) | 0x82, // v_lshlrev_b32 v7, 2, v0
+            (0x38 << 26) | (0x1C << 18) | (1 << 12), // buffer_store_dword v5, v7, s[8:11], 0 offen
+            (0x80 << 24) | (2 << 16) | (5 << 8) | 7,
+            S_ENDPGM,
+        ]);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [32, 1, 1],
+            }),
+            code,
+        };
+        let (p, st) = range::build(&native.code, native.wave64, native.vgprs).expect("range::build");
+        let st = st.expect("structure");
+        let res =
+            resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let lowered = lower::lower(&lower::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: lowered.dxil,
+            user_data: lowered.user_data,
+            samplers: lowered.samplers,
+            static_samplers: Vec::new(),
+            root_cbvs: lowered.root_cbvs,
+            root_srvs: lowered.root_srvs,
+            root_uavs: lowered.root_uavs,
+            root_indexed_views: res.root_indexed_views,
+        };
+        if let Ok(mut v) =
+            validator::Validator::load(validator::Validator::default_path().as_deref())
+        {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    };
+
+    let sel0 = 0xF1E2_D3C4u32;
+    let sel1 = 0x0A9B_8576u32;
+    let masks = [0xFFFF_FFFFu32, 0x00FF_0FFF, 0x5555_AAAA, 0x0000_00FF];
+    // Guarded covers all 4 (fi, bound_ctrl) combinations; branched covers fi=0 (both bound_ctrl).
+    let configs: &[(u16, bool, u8, bool)] = &[
+        (0x377, false, 0, false), // v_permlane16_b32, fi:0, bc:0, guarded
+        (0x377, false, 1, false), // v_permlane16_b32, fi:1, bc:0, guarded
+        (0x377, false, 2, false), // v_permlane16_b32, fi:0, bc:1, guarded
+        (0x377, false, 3, false), // v_permlane16_b32, fi:1, bc:1, guarded
+        (0x378, true, 0, false),  // v_permlanex16_b32, fi:0, bc:0, guarded
+        (0x378, true, 1, false),  // v_permlanex16_b32, fi:1, bc:0, guarded
+        (0x378, true, 2, false),  // v_permlanex16_b32, fi:0, bc:1, guarded
+        (0x378, true, 3, false),  // v_permlanex16_b32, fi:1, bc:1, guarded
+        (0x377, false, 0, true),  // v_permlane16_b32, fi:0, bc:0, branched
+        (0x377, false, 2, true),  // v_permlane16_b32, fi:0, bc:1, branched
+        (0x378, true, 0, true),   // v_permlanex16_b32, fi:0, bc:0, branched
+        (0x378, true, 2, true),   // v_permlanex16_b32, fi:0, bc:1, branched
+    ];
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let shaders: Vec<HostShader> = configs
+        .iter()
+        .map(|&(op, _, opsel, branched)| build(op, opsel, branched))
+        .collect();
+    // Fixed `WaveSize(32)` is rejected by WARP, so execute on the hardware adapter when present.
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    for (&(op, cross, opsel, branched), shader) in configs.iter().zip(&shaders) {
+        let Ok((root, pso)) = host.compute_pipeline(shader) else {
+            eprintln!("the hardware device does not take WaveSize(32); not run");
+            return;
+        };
+        let fi = opsel & 1 != 0;
+        let bc = opsel & 2 != 0;
+        for &mask in &masks {
+            let inputs = [sel0, sel1, mask, 0];
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                if let (RootType::Constants, 0) = (u.root, u.slot) {
+                    ud[u.index as usize] = inputs[u.dword as usize];
+                }
+            }
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(32)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap_or_else(|e| panic!("hardware: dispatch failed: {e}"));
+            for lane in 0..32u32 {
+                let old = 0xDEAD_0000 | lane;
+                let want = if mask >> lane & 1 == 0 {
+                    old
+                } else {
+                    let sel = if lane & 8 != 0 { sel1 } else { sel0 };
+                    let pick = sel >> (4 * (lane & 7)) & 15;
+                    let base = (lane & !15) ^ if cross { 16 } else { 0 };
+                    let src = base | pick;
+                    if fi || mask >> src & 1 != 0 {
+                        0x1000_0000 | src
+                    } else if bc {
+                        0
+                    } else {
+                        old
+                    }
+                };
+                assert_eq!(
+                    out[0][lane as usize], want,
+                    "hardware: op={op:#x} opsel={opsel} branched={branched} mask={mask:#010x} lane={lane}",
+                );
+            }
+        }
+    }
 }

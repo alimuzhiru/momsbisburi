@@ -237,10 +237,10 @@ pub(crate) struct Shader {
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
     pub cmp_samplers: u64,
-    /// Immediate samplers uniform control flow chooses between: handles
-    /// `a` and `b` and when `a` is taken. An operation on `a` runs on both,
-    /// and the result is chosen.
-    pub sampler_choices: Vec<(V, V, V)>,
+    /// Samplers uniform control flow chooses between: handle `a`, and
+    /// `(cond, b)` pairs, `b` taken where its `cond` holds (else `a`). An
+    /// operation on `a` runs on each, and the result is chosen.
+    pub sampler_choices: Vec<(V, Vec<(V, V)>)>,
     /// Root CBVs read, by root parameter index, with their handles.
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
@@ -350,25 +350,29 @@ impl Shader {
         let choice = self
             .sampler_choices
             .iter()
-            .copied()
-            .find(|&(a, _, _)| args.contains(&a));
+            .find(|(a, _)| args.contains(a))
+            .cloned();
         let r = self.m.call(block, f, all.clone());
-        let Some((a, b, cond)) = choice else {
+        let Some((a, alternatives)) = choice else {
             return r;
         };
-        for x in &mut all {
-            if *x == a {
-                *x = b;
+        let mut chosen = Vec::new();
+        let mut out = r;
+        for (cond, b) in alternatives {
+            let other_args = all.iter().map(|&x| if x == a { b } else { x }).collect();
+            let other = self.m.call(block, f, other_args);
+            if ret == self.t.res_ret {
+                chosen.push((cond, other));
+            } else {
+                out = self.m.select(block, cond, other, out);
             }
         }
-        let other = self.m.call(block, f, all);
         if ret == self.t.res_ret {
             // Drivers miscompile a select of the result structure (AMD
             // read zeros): its fields are chosen where they are read.
-            self.m.chosen.insert(r, (cond, other));
-            return r;
+            self.m.chosen.insert(r, chosen);
         }
-        self.m.select(block, cond, r, other)
+        out
     }
 
     /// The handle of the user-data constant buffer, made in the entry block.
@@ -618,6 +622,7 @@ impl Shader {
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+                (flags::ROVS, used.rovs),
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
@@ -940,6 +945,7 @@ impl Shader {
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
+        self.m.one_back_edge_each();
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());

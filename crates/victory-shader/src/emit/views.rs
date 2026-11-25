@@ -30,7 +30,7 @@ impl<'a> Lower<'a> {
                     && u.table_offset_dwords <= dword
             })
             .max_by_key(|u| u.table_offset_dwords)?;
-        if used.dwords != 4 || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
+        if !matches!(used.dwords, 4 | 8) || !matches!(used.kind, ResourceType::Srv | ResourceType::Uav) {
             return None;
         }
         let lo = self.host_word(RootType::Other(USER_VIEW_ADDRESS), rp.slot, dword);
