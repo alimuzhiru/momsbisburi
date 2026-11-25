@@ -25,11 +25,14 @@ pub use native::{
     HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource, native_programs,
 };
 
-/// A hash of what this translator is built from: its sources, manifest and
-/// build script, the workspace's lock file and the compiler's version. Caches
+/// A hash of what this translator is built from (its sources). Caches
 /// of translations key on it, so a changed translator never serves an old
 /// translation.
 pub const SOURCE_HASH: &str = env!("VICTORY_SHADER_SOURCE_HASH");
+
+/// Every `VICTORY_*` switch the translator's sources name, comma-separated:
+/// their values join the shader cache's key.
+pub const SWITCHES: &str = env!("VICTORY_SHADER_SWITCHES");
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ShaderError {

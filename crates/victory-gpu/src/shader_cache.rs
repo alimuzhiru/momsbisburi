@@ -71,6 +71,17 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// The offline warm-up (`victory translate --warm`, from the fork):
+/// `container` is translated into the cache unless it is there already.
+/// `Ok(true)`: it was translated now. Needs [`use_shader_cache`] and the
+/// same host facts the run will have ([`as_on_this_host`]).
+pub fn warm(container: &[u8]) -> Result<bool, String> {
+    let cache = CACHE.get().ok_or("no shader cache")?;
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let (result, hit) = cached(cache, &entry_key(), container, translate);
+    result.map(|_| !hit)
+}
+
 /// The switches the translation reads besides the loop limit: which group
 /// barriers wait, which clean-up passes run over the translated code, and
 /// the environment switches that pick the form of a program (without them
@@ -88,7 +99,12 @@ fn settings() -> Vec<u8> {
         "VICTORY_F16_NEAREST",
         "VICTORY_STRICT_JOINS",
         "VICTORY_MESH_OUTPUT_STRICT",
-    ] {
+    ]
+    .into_iter()
+    // And every other `VICTORY_*` switch the translator's source names
+    // (the fork's build script lists them).
+    .chain(victory_shader::SWITCHES.split(',').filter(|n| !n.is_empty()))
+    {
         bytes.extend_from_slice(name.as_bytes());
         bytes.push(b'=');
         if let Some(value) = std::env::var_os(name) {

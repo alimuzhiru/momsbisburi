@@ -107,6 +107,13 @@ enum Command {
         /// (with `--pipelines`, then the shader pack's pipelines).
         #[arg(long, conflicts_with_all = ["validate", "list"])]
         cache: bool,
+        /// Warm the run's shader cache: a file of shader hashes (the 16
+        /// hex digits a run's log names a shader by, anywhere in a line);
+        /// the containers with those hashes are translated into the
+        /// cache and nothing else is done. Set `VICTORY_HOST_WAVE` and
+        /// `VICTORY_VIEW_LIMIT` to what the run's log says of the host.
+        #[arg(long)]
+        warm: Option<PathBuf>,
     },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
@@ -196,8 +203,16 @@ fn main() -> Result<()> {
             jobs,
             only,
             cache: false,
+            warm,
         } => {
             translate_switches();
+            if let Some(file) = warm {
+                #[cfg(windows)]
+                if !victory_gpu::shader_cache::as_on_this_host() {
+                    eprintln!("no host GPU: translating with the switches' or the default host settings");
+                }
+                return translate::warm_listed(paths, &file, jobs);
+            }
             translate::run(paths, validate, pipelines, list, jobs, only.as_deref())
         }
         Command::Run {

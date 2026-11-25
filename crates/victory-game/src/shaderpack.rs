@@ -307,13 +307,25 @@ pub fn find(file: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
     let mut chunk = vec![0u8; 0x20000];
     // One zlib stream at `at`: its output and the bytes it took.
     let mut inflate = |at: usize| {
-        use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
-        use miniz_oxide::inflate::TINFLStatus;
-        let flags = inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER
-            | inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF;
-        let (status, used, out) =
-            decompress(&mut DecompressorOxide::new(), file.get(at..)?, &mut chunk, 0, flags);
-        (status == TINFLStatus::Done).then(|| (chunk[..out].to_vec(), used))
+        let input = file.get(at..)?;
+        let mut state = zlib_rs::Inflate::new(true, 15);
+        let (mut used, mut out) = (0usize, 0usize);
+        loop {
+            match state.decompress(&input[used..], &mut chunk[out..], zlib_rs::InflateFlush::NoFlush) {
+                Ok(zlib_rs::Status::StreamEnd) => {
+                    let (used, out) = (state.total_in() as usize, state.total_out() as usize);
+                    return Some((chunk[..out].to_vec(), used));
+                }
+                Ok(zlib_rs::Status::Ok) => {
+                    let (next_in, next_out) = (state.total_in() as usize, state.total_out() as usize);
+                    if (next_in, next_out) == (used, out) {
+                        return None;
+                    }
+                    (used, out) = (next_in, next_out);
+                }
+                _ => return None,
+            }
+        }
     };
     let zlib = |at: usize| {
         file[at] == 0x78 && u16::from_be_bytes([file[at], file[at + 1]]).is_multiple_of(31)
@@ -354,6 +366,14 @@ pub fn program_id(code: &[u8]) -> Option<[u8; 24]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `data` as one zlib stream.
+    fn zlib(data: &[u8], level: i32) -> Vec<u8> {
+        let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+        let (packed, rc) = zlib_rs::compress_slice(&mut buf, data, zlib_rs::DeflateConfig::new(level));
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        packed.to_vec()
+    }
 
     fn le(out: &mut Vec<u8>, words: &[u32]) {
         for w in words {
@@ -474,10 +494,10 @@ mod tests {
         // Junk (with a zlib stream of something else), then the pack in
         // chunks of 100 bytes, each stream at a multiple of 16.
         let mut archive = vec![0x5A; 0x103];
-        archive.extend(miniz_oxide::deflate::compress_to_vec_zlib(b"not a pack", 6));
+        archive.extend(zlib(b"not a pack", 6));
         for part in pack.chunks(100) {
             archive.resize(archive.len().next_multiple_of(16), 0);
-            archive.extend(miniz_oxide::deflate::compress_to_vec_zlib(part, 6));
+            archive.extend(zlib(part, 6));
         }
         archive.extend([0; 40]);
         assert_eq!(find(&archive).as_deref(), Some(&pack[..]));
