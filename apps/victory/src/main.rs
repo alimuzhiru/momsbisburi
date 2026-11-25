@@ -70,6 +70,10 @@ enum Command {
         /// contains this text.
         #[arg(long)]
         only: Option<String>,
+        /// Instead list the effects of shader databases: technique, pass,
+        /// shaders (name, container hash, engine hash) and pass state.
+        #[arg(long)]
+        effects: bool,
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
@@ -154,7 +158,8 @@ fn main() -> Result<()> {
             verbose,
             disasm,
             only,
-        } => shader::run(paths, verbose || disasm, disasm, only.as_deref()),
+            effects,
+        } => shader::run(paths, verbose || disasm, disasm, only.as_deref(), effects),
         Command::Translate {
             paths,
             validate,
