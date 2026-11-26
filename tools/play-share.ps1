@@ -13,6 +13,7 @@ param(
   [switch]$FrameGen,
   [string]$OptiScaler = '',             # folder of an extracted OptiScaler release
   [switch]$NoAutoA,
+  [switch]$Safe,                        # keep the GPU-command (indirect argument) checks: ~16 instead of ~18.5 fps, no hang risk
   [string]$Exe = (Join-Path $PSScriptRoot '..\target\release\victory.exe')
 )
 if (-not (Test-Path -LiteralPath $Game)) { "Not found: $Game"; exit 1 }
@@ -35,7 +36,13 @@ $set = [ordered]@{
   VICTORY_WINDOW_KB = '1024'; VICTORY_CARD_WINDOW_UPLOAD = '1'; VICTORY_DROP_DXIL = '1'; VICTORY_DESC_DATA = '1'
   VICTORY_VRAM_IDLE_MS = '4000,1000,500'; VICTORY_PIPELINE_WAIT_MS = '2500'; VICTORY_DISCORD = '0'
   VICTORY_OCEAN_READBACK = '1'; VICTORY_GAME_DIR = $dir; VICTORY_DISPLAY_MODE = '1920x1080'
+  # pages that hold what was last sent are not sent again; only changed card copies are checked; heap pass early
+  VICTORY_WINDOW_SAME = '1'; VICTORY_DIRTY_LIST = '1'; VICTORY_AHEAD_EARLY = '1'
+  VICTORY_TRIM_MAPPED = '2'             # the NVIDIA driver's shader-cache files out of the working set (~5 GB less RAM)
+  VICTORY_WAVE_PAIRED_FIRST = 'CS_TransmissionVolumetrics_GenerateTiles'   # fixes the dark tiles on the water
 }
+# Fastest: indirect arguments go to the card unchecked (a garbage record could hang the GPU; none seen).
+if ($Safe) { $set['VICTORY_CLAMP_AHEAD'] = '0' } else { $set['VICTORY_INDIRECT_RAW'] = '2' }
 if (-not $NoAutoA) { $set['VICTORY_AUTO_A'] = '240' }
 foreach ($k in $set.Keys) { Set-Item -Path ("Env:" + $k) -Value $set[$k] }
 

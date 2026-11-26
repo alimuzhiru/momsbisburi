@@ -1,10 +1,15 @@
 # How to run this build
 
 This branch is [Neptune_VI](https://github.com/zm0kiemedia/Neptune_VI) (VIctory Edit by Traffic & zm0kie), latest at
-b900c646, plus two local fixes:
+b900c646, plus these local fixes:
 
 - **Saves:** "Couldn't autosave" no longer happens when Windows refuses to remove an old save version.
 - **Controller:** the automatic A/✕ presses at the start screens also work with a gamepad plugged in.
+- **Speed:** unchanged memory pages are not re-uploaded, only changed GPU copies are checked, and the
+  GPU-command checks can be skipped (`-Safe` keeps them).
+- **RAM:** the NVIDIA driver's shader-cache files are kept out of the game's memory, about 5 GB less.
+- **Water:** the dark tiles and the dashed black band on the water are fixed. A tile list was built wrong by a
+  64-wide shader's translation.
 
 It contains **no game files**. You need your own copy of the game (`game_scarlett_master.exe` and its folder).
 
@@ -12,12 +17,13 @@ It contains **no game files**. You need your own copy of the game (`game_scarlet
 
 On an i9-12900KF, RTX 5070 12 GB, 32 GB RAM, at 1080p in Series S mode:
 
-- about **11 fps** in the first boat mission;
-- no freezes longer than 1 s over 9 minutes.
+- about **18–19 fps** in the first boat mission (about 16 with `-Safe`);
+- about 13 GB of RAM used by the game;
+- one freeze longer than 1 s in 9 minutes.
 
 ## Known issues
 
-- Dark tile patches on the water (being worked on).
+- Ray tracing (`VICTORY_BVH_BUILDER=1`) crashes the game, so it is off.
 - Light halos around trees with the FSR upscaler. `-FrameGen` with DLSS looks cleaner.
 
 ## 1. Build (once)
@@ -56,6 +62,7 @@ After that, run it without `-Warm`:
 |---|---|
 | `-FrameGen -OptiScaler 'D:\OptiScaler'` | DLSS upscaling + frame generation. Copy `nvngx_dlss.dll` (NVIDIA only; many PC games ship it) into the OptiScaler folder first. |
 | `-NoAutoA` | No automatic A/✕ presses at the start screens. |
+| `-Safe` | Keep the GPU-command checks: a bit slower, no risk of a GPU hang. |
 | No `-FsrDll` | The slower Series X path. |
 
 On an 8 GB card, lower `VICTORY_CARD_WINDOWS_MB` and `VICTORY_CARD_BUFFERS_MB` in the script to about 768.
