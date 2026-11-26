@@ -1828,9 +1828,18 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
             return;
         }
     }
+    // (cut) Nothing guarded there (most DirectStorage writes): looked at beside the other
+    // readers, as `writing` does, and the guards' write lock is not taken. The bytes are
+    // there already, so a block guarded after this look was guarded over them.
+    // `VICTORY_WRITTEN_LOOK_FIRST=0`: the write lock always, as before.
+    let blocks = at / BLOCK..end.div_ceil(BLOCK);
+    if look_first() && guards_read().protected.range(blocks.clone()).next().is_none() {
+        crate::descriptor::host::page_written(at, len);
+        return;
+    }
     {
         let mut g = guards();
-        let guarded = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).count() as u64;
+        let guarded = g.protected.range(blocks).count() as u64;
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
@@ -1840,6 +1849,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     // A placed texture there changed with no descriptor written.
     crate::descriptor::host::page_written(at, len);
+}
+
+/// Whether [`title_memory_written`] looks for guarded blocks under the read
+/// lock first (`VICTORY_WRITTEN_LOOK_FIRST`, on unless `0`).
+fn look_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITTEN_LOOK_FIRST").is_none_or(|v| v != "0"))
 }
 
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
