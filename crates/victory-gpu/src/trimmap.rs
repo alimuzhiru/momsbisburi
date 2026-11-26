@@ -13,8 +13,14 @@
 //! on ranges that are not locked (documented: it "removes such pages from the working set").
 //! They go to the standby list (or are written back first, if dirty): still cached, free for
 //! any other use, and soft-faulted back in microseconds if the driver reads them again. Nothing
-//! of the title's or ours is touched: only mapped views backed by a named file outside the
-//! title's ranges, of `VICTORY_TRIM_MAPPED_MIN_MB` (64) or more.
+//! of the title's or ours is touched: only mapped views of a driver's shader cache file
+//! (a `DXCache`, `DxcCache` or `ShaderCache` folder) outside the title's ranges, of
+//! `VICTORY_TRIM_MAPPED_MIN_MB` (64) or more.
+//!
+//! Measured (runs zcBase / zcTrim2, play settings, Series S, 120-540 s): working set median
+//! 18.6 -> 13.3 GB (max 22.1 -> 17.1), the PC's free memory median 2.9 -> 8.3 GB (min 0.4 ->
+//! 4.3), frame time median 78.7 -> 82.0 ms (p90 114 -> 120: within run-to-run noise), VRAM
+//! unchanged.
 //!
 //! `VICTORY_TRIM_MAPPED`: 0 (unset) off; N > 0 the period in seconds (1 = every second).
 
@@ -90,8 +96,14 @@ fn candidates() -> Vec<(usize, usize, String)> {
         .into_iter()
         .filter(|&(base, len)| len >= min_bytes() && !in_title(base))
         .filter_map(|(base, len)| file_of(base).map(|f| (base, len, f)))
-        // Our own pipeline library file is read through as pipelines are made: leave it.
-        .filter(|(_, _, f)| !f.to_ascii_lowercase().contains("host-pipelines"))
+        // Only display drivers' shader caches (NVIDIA `DXCache`, AMD `DxcCache`, Intel
+        // `ShaderCache`): our own pipeline library is a mapped file too, and once saved its old
+        // view shows as a deleted file (`\$Extend\$Deleted\...`, run zcTrim2), so a name
+        // test that excludes ours is not enough.
+        .filter(|(_, _, f)| {
+            let f = f.to_ascii_lowercase();
+            ["\\dxcache\\", "\\dxccache\\", "shadercache"].iter().any(|k| f.contains(k))
+        })
         .collect()
 }
 
