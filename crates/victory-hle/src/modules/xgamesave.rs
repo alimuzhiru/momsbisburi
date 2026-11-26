@@ -185,7 +185,12 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if file.ends_with(".new") {
-            std::fs::remove_dir_all(entry.path())?;
+            // Leftovers of an unfinished commit: removing them is housekeeping,
+            // never a reason to fail the save (Windows can refuse with
+            // ERROR_REPARSE_POINT_ENCOUNTERED, 4395, while something else holds them).
+            if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+                tracing::warn!(dir = %entry.path().display(), %e, "game save: an unfinished version could not be removed; kept and skipped");
+            }
         } else if let Some(n) = file.strip_prefix('v').and_then(|n| n.parse::<u64>().ok()) {
             committed.push(n);
         }
@@ -195,7 +200,13 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         return Ok(None);
     };
     for old in &committed[..committed.len() - 1] {
-        std::fs::remove_dir_all(dir.join(format!("v{old}")))?;
+        // Older versions are garbage once a newer one exists; failing to remove
+        // one (e.g. os error 4395) must not cost the save that is being made:
+        // that showed in game as "Couldn't autosave". Kept; tried again later.
+        let old = dir.join(format!("v{old}"));
+        if let Err(e) = std::fs::remove_dir_all(&old) {
+            tracing::warn!(dir = %old.display(), %e, "game save: an older version could not be removed; kept");
+        }
     }
     let version = dir.join(format!("v{number}"));
     let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "bad save manifest");

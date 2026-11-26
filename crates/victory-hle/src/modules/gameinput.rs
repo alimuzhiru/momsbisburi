@@ -1178,6 +1178,12 @@ mod host {
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            // (local) the auto-press also holds the first pad's A: with a real pad
+            // connected (a DualSense through a virtual Xbox pad) the title reads
+            // that pad, not the keyboard stand-in, and keyboard Enter did nothing.
+            if slot == 0 && auto_a() {
+                pad.buttons |= super::A;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1208,15 +1214,7 @@ mod host {
                     .collect();
                 down.extend(held);
             }
-            // (Neptune) `VICTORY_AUTO_A=<seconds>`: for that long after the start, the key
-            // of the stand-in pad's A is down for a quarter of a second in every four,
-            // whether or not the window has focus: a launch gets through the title's
-            // "press A" screens without the focus being taken from what the user does.
-            static AUTO_A: LazyLock<u64> = LazyLock::new(|| {
-                std::env::var("VICTORY_AUTO_A").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
-            });
-            let run = super::START.elapsed();
-            if run.as_secs() < *AUTO_A && run.as_millis() % 4000 < 250 && !down.contains(&A_KEY) {
+            if auto_a() && !down.contains(&A_KEY) {
                 down.push(A_KEY);
             }
             down.into_iter()
@@ -1239,6 +1237,17 @@ mod host {
             // SAFETY: a valid vibration; an empty slot just fails.
             unsafe { XInputSetState(slot as u32, &speeds) };
         }
+    }
+
+    /// `VICTORY_AUTO_A=<seconds>`: for that long after the start, A (Enter on
+    /// the keyboard, A on the first pad) is down for a quarter of a second in
+    /// every four, whether or not the window has focus.
+    fn auto_a() -> bool {
+        static AUTO_A: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+            std::env::var("VICTORY_AUTO_A").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+        });
+        let run = super::START.elapsed();
+        run.as_secs() < *AUTO_A && run.as_millis() % 4000 < 250
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
