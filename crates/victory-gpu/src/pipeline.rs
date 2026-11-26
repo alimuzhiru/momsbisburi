@@ -72,6 +72,9 @@ pub(crate) struct Shader {
     /// ([`crate::ambient::REFLECTED`]).
     #[cfg(windows)]
     pub(crate) ends_reflections: bool,
+    /// (cut) Its part in the estimate of the indirect light (`crate::ambient_est`).
+    #[cfg(windows)]
+    pub(crate) ambient_role: Option<crate::ambient_est::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -129,6 +132,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 ends_reflections: bytes.windows(crate::ambient::REFLECTED.len()).any(|w| w == crate::ambient::REFLECTED),
                 #[cfg(windows)]
+                ambient_role: (stage == "compute").then(|| crate::ambient_est::role(bytes)).flatten(),
+                #[cfg(windows)]
                 translated: OnceLock::new(),
             })
         })
@@ -150,6 +155,7 @@ pub fn warm(stage: &'static str, container: &[u8], compute: bool) -> (bool, Opti
         resolves_light: container.windows(crate::ambient::PROGRAM.len()).any(|w| w == crate::ambient::PROGRAM),
         draws_sky: container.windows(crate::ambient::SKY.len()).any(|w| w == crate::ambient::SKY),
         ends_reflections: container.windows(crate::ambient::REFLECTED.len()).any(|w| w == crate::ambient::REFLECTED),
+        ambient_role: (stage == "compute").then(|| crate::ambient_est::role(container)).flatten(),
         translated: OnceLock::new(),
     });
     let translated = shader.translated().is_some();

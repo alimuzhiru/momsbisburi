@@ -2421,6 +2421,37 @@ impl State {
     /// output raised to a least level (`crate::ambient`). True if a pass of ours ran on the
     /// list (its state is then set again).
     fn ambient(&self, list: &HostList, p: &crate::pipeline::host::HostPipeline) -> bool {
+        // (cut) The estimate from the frame (`VICTORY_AMBIENT_ESTIMATE`), in place of the
+        // resolve's level: after cool_fox f4b48ad7 (`crate::ambient_est`).
+        if let Some(stage) = p.stages.first()
+            && let Some(role) = stage.shader.ambient_role
+            && crate::ambient_est::on()
+        {
+            use crate::ambient_est::{AIR, DEPTH, LIGHT, RADIANCE, Role};
+            let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
+                let u = stage.translated().used.iter().find(|u| {
+                    u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+                })?;
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                    return None;
+                };
+                match crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)? {
+                    View::Shader(r, _) | View::Unordered(r, ..) if r != 0 => Some(r as This),
+                    _ => None,
+                }
+            };
+            let at = match role {
+                Role::Resolve => LIGHT,
+                Role::Radiance => RADIANCE,
+                Role::Air => AIR,
+            };
+            let Some(image) = view(ResourceType::Uav, at) else {
+                once!(?role, "no estimate of the indirect light: other tables");
+                return false;
+            };
+            let depth = if role == Role::Resolve { view(ResourceType::Srv, DEPTH) } else { None };
+            return crate::ambient_est::after(list, role, image, depth);
+        }
         let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light || s.shader.ends_reflections) else {
             return false;
         };
