@@ -24,7 +24,7 @@ pub fn run(
         victory_gpu::frametime::use_dump_path(cfg.cache_dir.join("frametime.csv"));
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     let label = match victory_game::identify(&hash) {
         Some(build) => format!("{} ({hash})", build.label),
@@ -33,7 +33,28 @@ pub fn run(
     println!("build          {label}");
     victory_gpu::frametime::use_build_label(label);
 
-    let images = cfg.cache_subdir("images")?;
+    let mut images = cfg.cache_subdir("images")?;
+    // `VICTORY_RESOLUTION=WxH` (from ad3lre/victory-nvidia-8gb 639f91e4, Dabagh): caps the title's
+    // resolution ladder before the image is mapped, so the Series X path renders at most WxH instead
+    // of up to 4K (the display mode it is told about is not the lever). A separate image directory
+    // keeps different caps from sharing a DLL.
+    let resolution = std::env::var("VICTORY_RESOLUTION").ok().and_then(|text| {
+        let (w, h) = text.split_once(['x', 'X'])?;
+        let width = w.trim().parse::<u32>().ok()?;
+        let height = h.trim().parse::<u32>().ok()?;
+        (width > 0 && height > 0).then_some((width, height))
+    });
+    if let Some((width, height)) = resolution {
+        let changed = victory_game::output::cap_ladder(&mut prepared.bytes, width, height);
+        println!("resolution     {changed} ladder entry(ies) capped to {width}x{height}");
+        if changed > 0 {
+            images = images.join(format!("{width}x{height}"));
+            if let Some(at) = victory_game::output::assert_site(&prepared.bytes) {
+                prepared.bytes[at] = 0x90;
+                println!("resolution     int3 at file offset {at:#x} patched to nop");
+            }
+        }
+    }
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
