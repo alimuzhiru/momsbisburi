@@ -43,6 +43,8 @@ mod fpsbox;
 mod spread;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod dropcensus;
 pub mod dxgi;
 #[cfg(windows)]
 pub mod external;

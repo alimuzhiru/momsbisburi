@@ -1795,11 +1795,27 @@ extern "system" fn execute_indirect(
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
+        const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
+        if !ran {
+            use crate::dropcensus::Kind;
+            let what = match kind {
+                DISPATCH => Kind::Dispatch,
+                MESH => Kind::Mesh,
+                _ => Kind::Draw,
+            };
+            crate::dropcensus::note(true, what, None);
+        }
     } else {
+        #[cfg(windows)]
+        crate::dropcensus::note(
+            true,
+            crate::dropcensus::Kind::Draw,
+            Some(crate::dropcensus::Why::Arguments),
+        );
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::pipeline::note_why(format!(
             "indirect signature {args:?}: arguments in a buffer {}, count in a buffer {}",

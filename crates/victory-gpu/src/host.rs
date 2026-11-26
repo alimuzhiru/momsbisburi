@@ -8987,6 +8987,17 @@ impl Meter {
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
+        // Over the same frames: which were dropped and why, and the dynamic
+        // descriptor slots (both taken every second, logged with the frame
+        // line).
+        let census = crate::dropcensus::take();
+        let census_text = format!(
+            "dropped per frame by kind and reason ({:.1} draws and mesh draws, which can be models): {}; \
+             dynamic descriptor slots per frame: {}",
+            census.models() as f64 / frames,
+            census.line(frames),
+            crate::dropcensus::slots_line(frames, crate::descriptor::host::DYNAMIC)
+        );
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
@@ -9187,6 +9198,7 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            tracing::info!("{census_text}");
             #[cfg(feature = "diagnostics")]
             {
                 crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);

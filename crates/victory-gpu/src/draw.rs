@@ -354,6 +354,51 @@ fn scissor_test() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_SCISSOR_TEST").as_deref() == Ok("full"))
 }
 
+/// `VICTORY_CBV_IN_PLACE`: how descriptor tables holding constant buffers
+/// are made. 0 (unset): always afresh, in dynamic slots, with the constants
+/// copied at submission (the host wants constant buffers 256-byte aligned,
+/// the console only 16). 1: afresh, but when the dynamic slots run out a
+/// table whose constant buffers are aligned on the host is read from the
+/// title's own slots instead of the draw being dropped. 2: such tables are
+/// always read from the title's slots, which leaves the dynamic slots to
+/// the tables that need them.
+///
+/// Busy world frames (10,000 draws) asked for 30,000 tables a frame and
+/// up to 3,400 were refused ("no free dynamic descriptor slots"): ~1,000
+/// draws and ~2,500 indirect draws a frame (models) were dropped.
+fn cbv_in_place() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_cbv_in_place(std::env::var("VICTORY_CBV_IN_PLACE").ok().as_deref());
+        if mode > 0 {
+            tracing::info!(mode, "tables of constant buffers read from the title's slots where the host can (VICTORY_CBV_IN_PLACE)");
+        }
+        mode
+    })
+}
+
+fn parse_cbv_in_place(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1" | "refused") => 1,
+        Some("2" | "always") => 2,
+        _ => 0,
+    }
+}
+
+/// Whether a constant buffer of `size` bytes at title address `address` can
+/// be viewed in its host copy: 256-byte aligned there, its size rounded
+/// up to 256 inside the copy.
+fn constant_fits(address: u64, size: u32) -> bool {
+    crate::shadow::find(address, u64::from(size))
+        .is_some_and(|s| host_constant_fits(s.gpu(address), s.left(address), size))
+}
+
+/// [`constant_fits`] of a host address with `left` bytes of its copy from
+/// there.
+fn host_constant_fits(gpu: u64, left: u64, size: u32) -> bool {
+    size > 0 && gpu % 256 == 0 && left >= u64::from(size.next_multiple_of(256))
+}
+
 /// An experiment on mesh draws (`VICTORY_MESH_TEST`): 1 for `skip` (none
 /// is issued), 2 for `scissor` (each runs its shaders but rasterises one
 /// pixel), 0 otherwise. It tells a card hung by a mesh shader from one hung
@@ -616,6 +661,7 @@ impl State {
     /// clamped); in mode 2 what it may write is noted while it is bound
     /// ([`State::command_bound`]).
     fn command_starts(&mut self) {
+        crate::dropcensus::begin();
         if crate::argwindow::mode() == 2 {
             WRITES.set(Some(Writes::default()));
         } else if !self.windows.is_empty() {
@@ -988,13 +1034,16 @@ impl State {
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
+            crate::dropcensus::fail(crate::dropcensus::Why::Off);
             return false;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            crate::dropcensus::fail(crate::pipeline::no_host_why(self.pipeline as This));
             return false;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "a draw or mesh dispatch with another kind of pipeline");
+            crate::dropcensus::fail(crate::dropcensus::Why::Kind);
             return false;
         }
         if p.rects && self.topology != RECTANGLES {
@@ -1132,6 +1181,7 @@ impl State {
             MARKS.set(false);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
+                crate::dropcensus::fail(crate::dropcensus::Why::Tables);
                 return false;
             }
             // What the shader stores through root views and raw addresses is
@@ -1173,11 +1223,13 @@ impl State {
                     if *ONLY.get_or_init(|| std::env::var_os("VICTORY_RAW_BUILDER_ONLY").is_some_and(|v| v == "1"))
                         && !crate::pipeline::is_builder(self.pipeline as This)
                     {
+                        crate::dropcensus::fail(crate::dropcensus::Why::Off);
                         return false;
                     }
                 }
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
+                    crate::dropcensus::fail(crate::dropcensus::Why::Views);
                     return false;
                 };
                 Some(ready)
@@ -1248,6 +1300,7 @@ impl State {
                         // (`VICTORY_VIEW_MARKS=1`).
                         let Some(gpu) = self.heap_marks(list) else {
                             once!("a shader marks its writes through views of a heap that is not set, or without its table: dropped");
+                            crate::dropcensus::fail(crate::dropcensus::Why::Views);
                             return false;
                         };
                         // SAFETY: an open list; the table lives as long as
@@ -1284,6 +1337,7 @@ impl State {
                         once!(slot, "a shader reads a root view the title did not set");
                         // A table left unset is undefined: a null view.
                         if tabled && !self.root_srv_table(list, None, param, compute, false) {
+                            crate::dropcensus::fail(crate::dropcensus::Why::Views);
                             return false;
                         }
                         continue;
@@ -1296,6 +1350,7 @@ impl State {
                         });
                     if tabled {
                         if !self.root_srv_table(list, Some(address), param, compute, biased) {
+                            crate::dropcensus::fail(crate::dropcensus::Why::Views);
                             return false;
                         }
                         continue;
@@ -1329,6 +1384,7 @@ impl State {
                     // (`VICTORY_VIEW_MARKS=1`), in the card's memory.
                     let Some(bitmap) = crate::shadow::view_writes() else {
                         once!("a shader marks its writes through views, and there is no bitmap for them: dropped");
+                        crate::dropcensus::fail(crate::dropcensus::Why::Views);
                         return false;
                     };
                     // SAFETY: an open list; the bitmap lives as long as the
@@ -1375,6 +1431,7 @@ impl State {
                     }
                 }
                 if !self.root_uav(list, address, param, compute, writes) {
+                    crate::dropcensus::fail(crate::dropcensus::Why::Views);
                     return false;
                 }
             }
@@ -1468,6 +1525,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
+                    crate::dropcensus::fail(crate::dropcensus::Why::Tables);
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -1539,6 +1597,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| crate::shadow::find(a, 1).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
+                    crate::dropcensus::fail(crate::dropcensus::Why::Tables);
                     return false;
                 };
                 self.dynamic.push((key.0, index, 1));
@@ -2424,11 +2483,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Dispatch, Some(crate::dropcensus::Why::Off));
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
         // A program that walks ray-tracing structures nothing has built.
         if crate::pipeline::walk_held(self.pipeline as This) {
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Dispatch, Some(crate::dropcensus::Why::Off));
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
             return;
@@ -2436,6 +2497,7 @@ impl State {
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Dispatch, Some(crate::dropcensus::Why::BuilderOff));
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -2449,6 +2511,11 @@ impl State {
                 "a dispatch without a host pipeline dropped"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::dropcensus::note(
+                false,
+                crate::dropcensus::Kind::Dispatch,
+                Some(crate::pipeline::no_host_why(self.pipeline as This)),
+            );
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -2458,10 +2525,12 @@ impl State {
         };
         if !p.compute {
             once!("a dispatch with a graphics pipeline");
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Dispatch, Some(crate::dropcensus::Why::Kind));
             return;
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Dispatch, None);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
             if crate::pipeline::is_builder(self.pipeline as This) {
@@ -2777,8 +2846,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = mesh_test() != 1
-            && mesh_kept(self.pipeline)
+        let off = mesh_test() == 1 || !mesh_kept(self.pipeline);
+        if off {
+            crate::dropcensus::fail(crate::dropcensus::Why::Off);
+        }
+        let ran = !off
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -2795,6 +2867,7 @@ impl State {
             };
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Mesh, None);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -2876,6 +2949,41 @@ impl State {
         }
     }
 
+    /// Whether the constant buffers the table at root `slot` holds for the
+    /// draw can be read through the title's own slots: each lies in a host
+    /// copy at a 256-byte aligned host address with its size rounded up to
+    /// 256 inside the copy, and the title's slot (made now if it changed)
+    /// shows that very copy. Then the table needs no dynamic slots.
+    fn constants_in_place(&self, slot: u8, used: &[UsedResource], compute: bool) -> bool {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return false;
+        };
+        let Some(heap) = self.heap_of(table) else {
+            return false;
+        };
+        let Some(host) = heap.host() else {
+            return false;
+        };
+        if heap.samplers() {
+            return false;
+        }
+        used.iter()
+            .filter(|u| u.root == RootType::Table && u.slot == slot && u.kind == ResourceType::Cbv)
+            .all(|u| {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(index) = heap.index(handle).filter(|&i| i < host.count()) else {
+                    return false;
+                };
+                let Some(View::Constant(address, size)) = crate::descriptor::view(handle) else {
+                    return false;
+                };
+                constant_fits(address, size)
+                    && matches!(host.mirror(index, handle, true), Some(View::Constant(..)))
+                    && crate::shadow::find(address, u64::from(size))
+                        .is_some_and(|s| host.shows(index, &s.buffer) == Some(true))
+            })
+    }
+
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -2888,6 +2996,14 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            // A constant buffer read where it is (`constants_in_place`):
+            // its bytes brought up to date when the list is submitted, as
+            // a table made afresh copies them then.
+            if let &View::Constant(address, size) = &view
+                && let Some(shadow) = crate::shadow::find(address, u64::from(size))
+            {
+                shadow.refresh(list, address, u64::from(size.next_multiple_of(256)));
+            }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -2921,11 +3037,14 @@ impl State {
             .filter(|u| u.kind == ResourceType::Cbv)
             .map(|u| u.slot)
             .collect();
+        fresh.sort_unstable();
+        fresh.dedup();
         // Tables reaching past a host heap smaller than the title's (the
         // host's limit, 1,000,000 views on NVIDIA) are made afresh too: the
         // title's slots there have no host slot of their own.
+        let mut past: Vec<u8> = Vec::new();
         for u in used.iter().filter(tables) {
-            if fresh.contains(&u.slot) {
+            if past.contains(&u.slot) {
                 continue;
             }
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
@@ -2939,9 +3058,29 @@ impl State {
                 continue;
             };
             if index >= host.count() {
-                fresh.push(u.slot);
+                past.push(u.slot);
             }
         }
+        // Tables of constants whose constant buffers the host can view
+        // where they are (`VICTORY_CBV_IN_PLACE=2`): read from the title's
+        // own slots like any other table, no dynamic slots.
+        let in_place = cbv_in_place();
+        let mut constants = Vec::new();
+        for &slot in &fresh {
+            if past.contains(&slot) {
+                crate::dropcensus::table(crate::dropcensus::TABLE_FRESH_PAST_HEAP);
+                constants.push(slot);
+            } else if in_place == 2 && self.constants_in_place(slot, used, compute) {
+                crate::dropcensus::table(crate::dropcensus::TABLE_IN_PLACE);
+            } else {
+                if in_place == 2 {
+                    crate::dropcensus::table(crate::dropcensus::TABLE_FRESH_UNALIGNED);
+                }
+                constants.push(slot);
+            }
+        }
+        let mut fresh = constants;
+        fresh.extend(past.iter().copied());
         fresh.sort_unstable();
         fresh.dedup();
         for u in used.iter().filter(tables) {
@@ -3031,7 +3170,18 @@ impl State {
                 continue;
             }
             let Some(first) = host.dynamic(n) else {
-                // No room: the draw must not run with the title's own
+                // No room: a table of constants the host can view where they
+                // are is read from the title's own slots instead
+                // (`VICTORY_CBV_IN_PLACE=1` or `2`), as tables without
+                // constants are.
+                if in_place >= 1 && !past.contains(&slot) && self.constants_in_place(slot, used, compute) {
+                    crate::dropcensus::table(crate::dropcensus::TABLE_IN_PLACE_REFUSED);
+                    for u in &entries {
+                        self.table_entry(list, u, compute);
+                    }
+                    continue;
+                }
+                // Otherwise the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
                 continue;
@@ -3039,6 +3189,13 @@ impl State {
             self.fresh_tables.insert(key, first);
             self.dynamic
                 .push((std::ptr::from_ref(heap) as usize, first, n));
+            let lowest = entries
+                .iter()
+                .map(|u| u.table_offset_dwords / 8)
+                .chain(selected.first().copied())
+                .min()
+                .unwrap_or(0);
+            crate::dropcensus::LEADING.fetch_add(u64::from(lowest.min(n)), std::sync::atomic::Ordering::Relaxed);
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -3194,6 +3351,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Draw, None);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -3284,6 +3442,7 @@ impl State {
         let lost = self.topology == RECTANGLES && !self.completes_rects();
         if lost {
             once!("indexed rectangles not drawn");
+            crate::dropcensus::fail(crate::dropcensus::Why::Kind);
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
@@ -3298,6 +3457,7 @@ impl State {
         }
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::dropcensus::note(false, crate::dropcensus::Kind::Draw, None);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -3318,18 +3478,22 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        crate::dropcensus::begin();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
+            crate::dropcensus::fail(crate::dropcensus::Why::Off);
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            crate::dropcensus::fail(crate::dropcensus::Why::BuilderOff);
             return false;
         }
         // A program that walks ray-tracing structures nothing has built:
         // dropped before the argument clamp, like a skipped one.
         if crate::pipeline::walk_held(self.pipeline as This) {
+            crate::dropcensus::fail(crate::dropcensus::Why::Off);
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why("a walk of ray-tracing structures that are not built (VICTORY_BVH_HOLD=1)".to_owned());
             return false;
@@ -3345,6 +3509,7 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
+            crate::dropcensus::fail(crate::pipeline::no_host_why(self.pipeline as This));
             return false;
         };
         // Indirect rectangles (the title's tiled lighting, 256
@@ -3371,6 +3536,7 @@ impl State {
             _ => false,
         };
         if !matches_kind {
+            crate::dropcensus::fail(crate::dropcensus::Why::Kind);
             why(&format!(
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
@@ -3380,6 +3546,7 @@ impl State {
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
+            crate::dropcensus::fail(crate::dropcensus::Why::Arguments);
             return false;
         };
         let counter = match count {
@@ -3387,6 +3554,7 @@ impl State {
                 Some(s) => Some((s, at)),
                 None => {
                     why("count outside title buffers");
+                    crate::dropcensus::fail(crate::dropcensus::Why::Arguments);
                     return false;
                 }
             },
@@ -3397,10 +3565,12 @@ impl State {
             .flatten()
         else {
             why("no host signature");
+            crate::dropcensus::fail(crate::dropcensus::Why::Arguments);
             return false;
         };
         if kind == MESH && (mesh_test() == 1 || !mesh_kept(self.pipeline)) {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+            crate::dropcensus::fail(crate::dropcensus::Why::Off);
             return false;
         }
         // Windows of records clamped in one pass (`crate::argwindow`): for
@@ -3521,6 +3691,7 @@ impl State {
                         self.end_windows();
                     }
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    crate::dropcensus::fail(crate::dropcensus::Why::Arguments);
                     return false;
                 };
                 self.host_pipeline = 0;
@@ -4039,4 +4210,35 @@ fn make_ahead(resources: &[usize]) {
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cbv_in_place_modes() {
+        assert_eq!(parse_cbv_in_place(None), 0);
+        assert_eq!(parse_cbv_in_place(Some("0")), 0);
+        assert_eq!(parse_cbv_in_place(Some("1")), 1);
+        assert_eq!(parse_cbv_in_place(Some("refused")), 1);
+        assert_eq!(parse_cbv_in_place(Some(" 2 ")), 2);
+        assert_eq!(parse_cbv_in_place(Some("always")), 2);
+        assert_eq!(parse_cbv_in_place(Some("yes")), 0);
+    }
+
+    #[test]
+    fn constants_fit_in_place_only_aligned_and_inside_their_copy() {
+        // Aligned, a 48-byte buffer viewed as 256 bytes inside the copy.
+        assert!(host_constant_fits(0x1_0000_0100, 4096, 48));
+        assert!(host_constant_fits(0x1_0000_0100, 256, 256));
+        // 16-byte aligned only (the console's alignment): afresh.
+        assert!(!host_constant_fits(0x1_0000_0110, 4096, 48));
+        // Rounded up to 256, it would pass the copy's end.
+        assert!(!host_constant_fits(0x1_0000_0100, 200, 48));
+        assert!(!host_constant_fits(0x1_0000_0100, 511, 300));
+        assert!(host_constant_fits(0x1_0000_0100, 512, 300));
+        // An empty view is not one.
+        assert!(!host_constant_fits(0x1_0000_0100, 4096, 0));
+    }
 }

@@ -643,6 +643,18 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// Why a title pipeline has no host pipeline now, for the drop census:
+/// still being made, or none (no pipeline set, refused, not translated).
+#[cfg(windows)]
+pub(crate) fn no_host_why(this: This) -> crate::dropcensus::Why {
+    use crate::dropcensus::Why;
+    if !this.is_null() && make::being_made(&pipeline(this).host) {
+        Why::BeingMade
+    } else {
+        Why::NoPipeline
+    }
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
