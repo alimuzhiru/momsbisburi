@@ -259,6 +259,7 @@ fn sampler() {
 /// Logs one line, called every five seconds from the host's frame stats.
 pub(crate) fn log() {
     sampler();
+    crate::trimmap::start();
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -314,7 +315,7 @@ pub(crate) fn log() {
          card copies {} MB (before twins {} MB); card (VRAM) {} MB in use of {} MB budget, shared {} MB in use; \
          host texture VRAM by kind: filled {} MB, filled placed {} MB, targets {} MB, depth {} MB, uav {} MB, twins {} MB, \
          filled idle but held {} MB, filled duplicates at one address {} MB; evicted under pressure {} {} MB; \
-         evicted with slots (VICTORY_SLOT_EVICT) {} textures {} MB, {} slots reset, {} came back ({} within 2 s, away {} ms in all), {} given up{}{}",
+         evicted with slots (VICTORY_SLOT_EVICT) {} textures {} MB, {} slots reset, {} came back ({} within 2 s, away {} ms in all), {} given up{}{}{}",
         mb(c.WorkingSetSize as u64),
         mb(c.PagefileUsage as u64),
         mb(m.ullAvailPhys),
@@ -371,6 +372,7 @@ pub(crate) fn log() {
         sev[6],
         upload_line(),
         rebar_line(),
+        crate::trimmap::line(),
     );
 }
 

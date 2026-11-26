@@ -71,6 +71,7 @@ pub mod shader_cache;
 mod memory;
 #[cfg(windows)]
 mod ramline;
+mod trimmap;
 #[cfg(windows)]
 mod shadow;
 #[cfg(windows)]
