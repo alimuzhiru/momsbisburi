@@ -40,6 +40,8 @@ $set = [ordered]@{
   VICTORY_WINDOW_SAME = '1'; VICTORY_DIRTY_LIST = '1'; VICTORY_AHEAD_EARLY = '1'
   VICTORY_TRIM_MAPPED = '2'             # the NVIDIA driver's shader-cache files out of the working set (~5 GB less RAM)
   VICTORY_WAVE_PAIRED_FIRST = 'CS_TransmissionVolumetrics_GenerateTiles'   # fixes the dark tiles on the water
+  VICTORY_D16_INTEGER_VIEWS = '1'       # facial animation in cutscenes (16-bit integer face data)
+  VICTORY_SCATTER_PAGE_LOCK = '1'       # shorter stalls at cutscene cuts
 }
 # Fastest: indirect arguments go to the card unchecked (a garbage record could hang the GPU; none seen).
 if ($Safe) { $set['VICTORY_CLAMP_AHEAD'] = '0' } else { $set['VICTORY_INDIRECT_RAW'] = '2' }
