@@ -329,6 +329,37 @@ const REACTIVE_MASK: [(usize, bool); 3] = [
     (24 + 2 * RESOURCE_SIZE, true),
 ];
 
+/// Where an upscale dispatch keeps its history reset (`bool reset`, after the
+/// seven resources, jitter, motion vector scale, the two sizes, sharpening,
+/// sharpness, frame time and pre-exposure: `ffx_upscale.h`), and the words
+/// from the jitter to the flags.
+const RESET: usize = 408;
+const AFTER_RESOURCES: usize = 24 + 7 * RESOURCE_SIZE;
+const TAIL_END: usize = 432;
+
+/// For the log (cut glitches): an upscale dispatch that asks FSR to drop its
+/// history, which the title does at a camera cut. The PC DLL reads the same
+/// field; a cut without one blends the shot before into the new one. Counted,
+/// with the first dispatch's tail dumped once to check the layout.
+fn upscale_reset(desc: *const u8) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static DISPATCHES: AtomicU64 = AtomicU64::new(0);
+    static RESETS: AtomicU64 = AtomicU64::new(0);
+    let n = DISPATCHES.fetch_add(1, Relaxed) + 1;
+    // SAFETY: an upscale dispatch description holds these bytes.
+    let (reset, tail) = unsafe {
+        let tail: Vec<u32> = (AFTER_RESOURCES..TAIL_END).step_by(4).map(|at| desc.add(at).cast::<u32>().read_unaligned()).collect();
+        (desc.add(RESET).read() != 0, tail)
+    };
+    if n == 1 {
+        tracing::info!(tail = ?tail.iter().map(|w| format!("{w:#x}")).collect::<Vec<_>>(), "FidelityFX upscale dispatch: jitter .. flags of the first");
+    }
+    if reset {
+        let resets = RESETS.fetch_add(1, Relaxed) + 1;
+        tracing::info!(dispatch = n, resets, "FidelityFX upscale dispatch with its history reset (a camera cut)");
+    }
+}
+
 /// `ffxDispatch(context, desc)`: the title's command list and textures
 /// become the host's for the call.
 extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut u8) -> u32 {
@@ -347,6 +378,9 @@ extern "system" fn ffxDispatch(context: *mut *mut c_void, desc: *mut u8) -> u32 
             return unsafe { (api.dispatch)(context, desc) };
         }
     };
+    if ty == DISPATCH_UPSCALE {
+        upscale_reset(desc);
+    }
     // SAFETY: the command list's word of a dispatch description.
     let list = unsafe { desc.add(COMMAND_LIST).cast::<usize>().read_unaligned() };
     let mut code = ERROR;

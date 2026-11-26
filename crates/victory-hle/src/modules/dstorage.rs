@@ -569,6 +569,7 @@ impl Lanes {
             // BCPack or for none of them is read from these lines.
             let inflating = INFLATING.swap(0, Ordering::Relaxed) as f64 / 1e9;
             let slowest = SLOWEST.swap(0, Ordering::Relaxed) as f64 / 1e6;
+            let [before, after] = DEST.each_ref().map(|d| d.swap(0, Ordering::Relaxed) as f64 / 1e9);
             tracing::info!(
                 requests = *requests,
                 mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
@@ -584,6 +585,8 @@ impl Lanes {
                 bcpack_mb = self.bcpack.0 / 1_000_000,
                 bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
                 waiting,
+                dest_before_workers = format_args!("{:.2}", before / elapsed.as_secs_f64()),
+                dest_after_workers = format_args!("{:.2}", after / elapsed.as_secs_f64()),
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
@@ -1073,6 +1076,15 @@ static READING: AtomicU64 = AtomicU64::new(0);
 /// the last summary.
 static INFLATING: AtomicU64 = AtomicU64::new(0);
 static SLOWEST: AtomicU64 = AtomicU64::new(0);
+/// Nanoseconds workers spent, since the last summary, on the destination around the decode:
+/// telling the GPU side of the write before it (`kernel_will_write`) or mapping the page
+/// window; and telling it after (`title_memory_written`, `pages_written`, the unmap).
+/// For the summary line: where a worker's time
+/// goes that is neither reading nor inflating nor BCPack.
+static DEST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+fn dest_add(i: usize, since: std::time::Instant) {
+    DEST[i].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
 
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1126,25 +1138,33 @@ fn into_destination(
         // there changes. `fill` writes from user mode (a file read is read
         // beside first, see `execute`), so a block guarded again meanwhile
         // faults into the guard instead of failing the write.
+        let t = std::time::Instant::now();
         victory_gpu::kernel_will_write(request.destination as usize, len);
+        dest_add(0, t);
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
         let filled = fill(out).map(drop);
+        let t = std::time::Instant::now();
         // Said again now that the bytes are there (upstream's c75fdba holds
         // the blocks open over the read and marks them once more at its
         // end): a copy or a texture pass that took the memory while the
         // read was under way took what was there before. Counted; acted on
         // only with `VICTORY_PAGE_WRITES=all`.
         victory_gpu::title_memory_written(request.destination as usize, len, false);
+        dest_add(1, t);
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let pages = &filled(request.destination.cast(), (offset + len).div_ceil(PAGE))[..];
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
-    if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
+    let t = std::time::Instant::now();
+    let window = super::xmem::page_window(pages, offset, len);
+    dest_add(0, t);
+    if let Some(mut window) = window {
         let filled = fill(window.bytes()).map(drop);
+        let t = std::time::Instant::now();
         drop(window);
         // The title maps pages where the card reads them and has them
         // filled afterwards: the GPU side's copies of those addresses
@@ -1152,6 +1172,7 @@ fn into_destination(
         // #571). After a decode that failed part way too: what it wrote
         // is there.
         super::xmem::pages_written(pages, offset, len);
+        dest_add(1, t);
         return filled;
     }
     let mut data = vec![0; len];
