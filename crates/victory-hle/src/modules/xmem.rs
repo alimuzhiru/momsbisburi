@@ -11,7 +11,7 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
@@ -395,16 +395,26 @@ struct Physical {
     shown: HashMap<(usize, usize), Vec<usize>>,
 }
 
-static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
-    Mutex::new(Physical {
+/// (cut) A lock that readers share: every DirectStorage worker looks pages up in it two or
+/// three times a request (`runs`, `written`, `shown_at`), and as one mutex 24 workers queued
+/// on it behind each other and behind the title's own mapping calls. At the first cutscene's
+/// cuts the title thread that maps pages stood 26 % of its time waiting for it and workers 29 %
+/// (run cut1, stack samples); single requests took up to 7 s. Changes still take it alone.
+static PHYSICAL: LazyLock<RwLock<Physical>> = LazyLock::new(|| {
+    RwLock::new(Physical {
         // Page numbers are opaque to titles; 0 stays unused.
         next_page: 0x10_0000,
         ..Default::default()
     })
 });
 
-fn physical() -> MutexGuard<'static, Physical> {
-    PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+fn physical() -> RwLockWriteGuard<'static, Physical> {
+    PHYSICAL.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The page table, to look at only (beside other readers).
+fn physical_read() -> RwLockReadGuard<'static, Physical> {
+    PHYSICAL.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -542,7 +552,7 @@ impl Drop for View {
 fn runs(pages: &[usize], offset: usize, len: usize) -> Option<Vec<(Slice, usize)>> {
     let end = offset.checked_add(len)?;
     let pages = pages.get(offset / PAGE..end.div_ceil(PAGE))?;
-    let physical = physical();
+    let physical = physical_read();
     let mut runs: Vec<(Slice, usize)> = Vec::new();
     for page in pages {
         let slice = physical.pages.get(page)?;
@@ -592,7 +602,7 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
 /// does not see such writes).
 fn written(slice: &Slice, n: usize) {
     let mut shown: Vec<usize> = {
-        let physical = physical();
+        let physical = physical_read();
         (0..n)
             .filter_map(|k| physical.shown.get(&slice.key(k)))
             .flatten()
@@ -667,7 +677,7 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     };
     let mut pieces: Vec<(usize, usize)> = Vec::new();
     {
-        let physical = physical();
+        let physical = physical_read();
         for (i, page) in touched.iter().enumerate() {
             let Some(addresses) = physical.pages.get(page).and_then(|slice| physical.shown.get(&slice.key(0))) else {
                 continue;
@@ -810,6 +820,20 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     let addresses = unsafe { std::slice::from_raw_parts(addresses, n) };
     let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) });
     let _call = Call::begin();
+    // (cut) `VICTORY_SCATTER_PAGE_LOCK=1`: the page table is taken page by page, not for the
+    // whole call. A call maps hundreds of pages, each a view taken away and one made (kernel
+    // calls of about 0.7 ms that stop every processor), and all that while no DirectStorage
+    // worker could finish a request. Each page is mapped as before; another thread may look in
+    // between two of them, as it may between two calls.
+    if scatter_page_lock() {
+        for (i, &address) in addresses.iter().enumerate() {
+            let page = pages.map(|p| &p[i..=i]).filter(|p| p[0] != 0);
+            if !map_pages(&mut physical(), address as usize, 1, page) {
+                return 0;
+            }
+        }
+        return 1;
+    }
     let mut physical = physical();
     for (i, &address) in addresses.iter().enumerate() {
         let page = pages.map(|p| &p[i..=i]).filter(|p| p[0] != 0);
@@ -818,6 +842,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         }
     }
     1
+}
+
+/// `VICTORY_SCATTER_PAGE_LOCK=1` ([`XMemMapPhysicalPagesScatter`]); off by default.
+fn scatter_page_lock() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCATTER_PAGE_LOCK").is_some_and(|v| v == "1"))
 }
 
 /// Maps the physical pages shown at `[from, from + len)` at `to` as well,
