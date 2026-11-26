@@ -889,6 +889,61 @@ fn view_stride(view: &View) -> Option<u32> {
     })
 }
 
+/// (cut) `VICTORY_D16_INTEGER_VIEWS=1`: the table of strides also says, for typed buffer
+/// views, whether their format is an integer one and a signed one
+/// (`victory_shader::emit::VIEW_INTEGER`, `VIEW_SIGNED`), and the slots of per-draw tables
+/// get their words too, for shaders that ask it of views their tables name
+/// (`SLOT_TABLE_STRIDES`). After VIctory 4243a96a and codec_d's DoubleGhosty/cool_fox
+/// f4b48ad7 (`view_stride_and_kind`, `write_stride`), ported by hand.
+pub(crate) fn d16_integer_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_D16_INTEGER_VIEWS").is_some_and(|v| v == "1"))
+}
+
+/// The format kind bits of a typed buffer view ([`d16_integer_views`]); 0 for every other.
+fn view_kind(view: &View) -> u32 {
+    use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
+    const BUFFER: u32 = 1;
+    if !d16_integer_views() {
+        return 0;
+    }
+    let (words, unordered): (&[u32; 10], bool) = match view {
+        View::Shader(_, Some(d)) if d[1] == BUFFER => (d, false),
+        View::Unordered(_, _, Some(d)) if d[1] == BUFFER => (d, true),
+        View::Placed(unordered, resource, d) if resource[0] == BUFFER => match d[..10].try_into() {
+            Ok(w) => (w, *unordered),
+            Err(_) => return 0,
+        },
+        _ => return 0,
+    };
+    // SAFETY: buffer views' union members.
+    let (stride, raw, format) = unsafe {
+        if unordered {
+            let d = uav_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+        } else {
+            let d = srv_desc(words);
+            let b = d.Anonymous.Buffer;
+            (b.StructureByteStride, b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, d.Format.0 as u32)
+        }
+    };
+    if stride != 0 || raw {
+        return 0;
+    }
+    // DXGI's UINT and SINT formats.
+    match format {
+        3 | 7 | 12 | 17 | 25 | 30 | 36 | 42 | 50 | 57 | 62 => VIEW_INTEGER,
+        4 | 8 | 14 | 18 | 32 | 38 | 43 | 52 | 59 | 64 => VIEW_INTEGER | VIEW_SIGNED,
+        _ => 0,
+    }
+}
+
+/// The table of strides' word for `view` ([`view_stride`] and [`view_kind`]).
+fn view_stride_word(view: &View) -> u32 {
+    view_stride(view).unwrap_or(0) | view_kind(view)
+}
+
 /// Host heaps' GPU ranges (start, bytes, bytes per slot, sampler), for
 /// device-removed reports: a shader indexing a heap past its end faults.
 static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
@@ -2199,7 +2254,8 @@ impl HostHeap {
         {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
-            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0)) };
+            let kind = view.map_or(0, view_kind);
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(stride.unwrap_or(0) | kind) };
         }
         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         let was = if stride.is_some() {
@@ -2242,7 +2298,23 @@ impl HostHeap {
         if kept.is_none() {
             null_for(view, self.cpu(index));
         }
+        self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
         self.keep(index, kept.flatten());
+    }
+
+    /// (cut) Dword `index` of the table of strides, for a slot of a per-draw table
+    /// ([`d16_integer_views`]; nothing without it, as before).
+    fn write_stride(&self, index: u32, word: u32) {
+        if !d16_integer_views() {
+            return;
+        }
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping; a dynamic slot is the list's alone until its
+            // submission has run, and a dword written whole.
+            unsafe { (*data as *mut u32).add(index as usize).write_volatile(word) };
+        }
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -2251,6 +2323,7 @@ impl HostHeap {
             self.null_sampler(index);
         } else {
             null_view(self.cpu(index));
+            self.write_stride(index, 0);
         }
         self.keep(index, None);
     }
@@ -2280,6 +2353,7 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.write_stride(index, 1);
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2306,6 +2380,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        self.write_stride(index, 0);
         null_buffer_view(self.cpu(index));
         self.keep(index, None);
     }
@@ -2315,6 +2390,7 @@ impl HostHeap {
     /// root UAV with a size, whose accesses past it do nothing instead of
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.write_stride(index, 1);
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -2345,6 +2421,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        self.write_stride(index, 0);
         self.keep(index, None);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -2381,6 +2458,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
     /// memory (the list's own, which it holds).
     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
+        self.write_stride(index, 0);
         self.keep(index, None);
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -3999,6 +4077,9 @@ impl HostHeap {
             unsafe {
                 host.device.CopyDescriptorsSimple(1, self.cpu(index), views.slot(made.at), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
             };
+            if d16_integer_views() {
+                self.write_stride(index, view_stride_word(&made.view));
+            }
             self.keep(index, made.kept.clone());
             Some(made.listed)
         })

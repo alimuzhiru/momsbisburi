@@ -1321,6 +1321,25 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_TABLE_STRIDES {
+                        // (cut) Ours: the shader asks the format kind of typed views its
+                        // tables name (`VICTORY_D16_INTEGER_VIEWS=1`); the table of strides
+                        // is bound without the pass over the heap's buffer views. After
+                        // codec_d's DoubleGhosty/cool_fox f4b48ad7 (`heap_strides`).
+                        match self.heap_strides(list) {
+                            // SAFETY: an open list; the table lives as long as the heap the
+                            // list holds.
+                            Some(gpu) => unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, gpu);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, gpu);
+                                }
+                            },
+                            None => once!("a shader asks the kind of its tables' views without a view heap set"),
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
@@ -1651,6 +1670,27 @@ impl State {
         AHEAD_STATS[0].fetch_add(1, Ordering::Relaxed);
         AHEAD_STATS[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         true
+    }
+
+    /// (cut) The GPU address of the bound view heap's table of strides, without the pass
+    /// over its buffer views ([`Self::heap_buffers`]): for shaders that ask only the format
+    /// kind of views their tables name (`SLOT_TABLE_STRIDES`).
+    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+        let at = *self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .find(|&&h| !crate::descriptor::heap(h as This).samplers())?;
+        let host = crate::descriptor::heap(at as This).host()?;
+        let gpu = host.strides_gpu()?;
+        // The list may outlive the title's heap object, which owns the table.
+        const ONCE: usize = usize::MAX - 0x5f;
+        if list.first_use(ONCE)
+            && let Some(buffer) = host.strides_buffer()
+        {
+            list.keep(buffer);
+        }
+        Some(gpu)
     }
 
     fn heap_buffers(&self, list: &HostList) -> Option<u64> {
