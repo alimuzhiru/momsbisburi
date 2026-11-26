@@ -466,6 +466,29 @@ fn pairs_on() -> bool {
     std::env::var_os("VICTORY_WAVE_PAIRS").is_none_or(|v| v != "0")
 }
 
+/// Whether `VICTORY_WAVE_PAIRED_FIRST` names the program in `c`: `1` or `all` names every
+/// console wave64 compute program a 32-lane host cannot run as it is; otherwise a comma list of
+/// texts, each looked for in the container's bytes (the title's containers carry the program's
+/// name, `CS_TransmissionVolumetrics_GenerateTiles`). Unset: none (off).
+fn paired_first(c: &Container) -> bool {
+    static NAMES: std::sync::OnceLock<Option<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    let Some(names) = NAMES.get_or_init(|| {
+        let v = std::env::var("VICTORY_WAVE_PAIRED_FIRST").ok()?;
+        let v = v.trim();
+        if v.is_empty() || v == "0" {
+            return None;
+        }
+        Some(v.split(',').map(|n| n.trim().as_bytes().to_vec()).filter(|n| !n.is_empty()).collect())
+    }) else {
+        return false;
+    };
+    names.iter().any(|n| {
+        n.as_slice() == b"1"
+            || n.as_slice() == b"all"
+            || c.parts.iter().any(|part| part.data.windows(n.len()).any(|w| w == n.as_slice()))
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`pairs_on`], for its thread only.
@@ -520,6 +543,18 @@ fn emit_forms(
             }
         };
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // `VICTORY_WAVE_PAIRED_FIRST`: the paired form ([`paired`]) before every other form for
+        // the programs it names (see [`paired_first`]). The forms below run a console wave as two
+        // host waves that hand lane masks and first-lane values to each other; the water's tile
+        // list (`CS_TransmissionVolumetrics_GenerateTiles`) came out of them with two rows of a
+        // group's tiles given the same slots, and those tiles were never lit (the dark patches).
+        if pairs_on() && paired_first(c) {
+            let again = paired(c, native, p, io, res);
+            report("paired lanes, first (VICTORY_WAVE_PAIRED_FIRST)", &again);
+            if again.is_ok() {
+                return again;
+            }
+        }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
         let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
