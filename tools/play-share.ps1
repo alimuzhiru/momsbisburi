@@ -42,6 +42,8 @@ $set = [ordered]@{
   VICTORY_WAVE_PAIRED_FIRST = 'CS_TransmissionVolumetrics_GenerateTiles'   # fixes the dark tiles on the water
   VICTORY_D16_INTEGER_VIEWS = '1'       # facial animation in cutscenes (16-bit integer face data)
   VICTORY_SCATTER_PAGE_LOCK = '1'       # shorter stalls at cutscene cuts
+  VICTORY_TEXTURE_DROP_MIPS = '1'       # largest texture level left out: no card-full refusals (boxes/flat water at cuts), faster
+  VICTORY_DSTORAGE_RECHECK = '1'        # faster streaming at cuts
 }
 # Fastest: indirect arguments go to the card unchecked (a garbage record could hang the GPU; none seen).
 if ($Safe) { $set['VICTORY_CLAMP_AHEAD'] = '0' } else { $set['VICTORY_INDIRECT_RAW'] = '2' }
