@@ -328,6 +328,15 @@ impl<'a> Lower<'a> {
             return Ok(if high { y } else { x });
         }
         let &m = self.x.st.masks.get(&lo).ok_or(LANE_MASK)?;
+        // A mask the scalar unit makes from numbers (a complement, a copy, an AND with a
+        // number...) is that operation on them, as the console computes it: also where its
+        // lanes' bits depend on its own value (no ballot can give that one).
+        if !self.x.st.active.contains(&lo)
+            && let Ok(xy) = self.mask_number(lo)
+        {
+            self.ballots.insert(lo, xy);
+            return Ok(if high { xy.1 } else { xy.0 });
+        }
         let at = match self.def_block.get(&lo) {
             None => self.s.entry,
             Some(&b) if b == self.cur_ir => self.cur,
