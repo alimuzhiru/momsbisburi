@@ -378,6 +378,9 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
     trail.push_back(entry);
 }
 
+/// (fps) Preludes recorded, their transitions, records clamped ahead, twin copies.
+static PRELUDES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// What the submitting thread is doing (0 nothing: between submissions,
 /// 1 preparing one, 2 waiting for the card to run it, 3 copying back what
 /// it wrote), the lists of that submission, and since when ([`now_us`]).
@@ -906,6 +909,9 @@ pub(crate) struct HostList {
     /// records into ([`HostList::clamp_ahead`]), and whether a prelude has
     /// left each in the indirect-argument state. Kept across resets.
     ahead_chunks: Mutex<Vec<(ID3D12Resource, bool)>>,
+    /// (fps) `VICTORY_AHEAD_BATCH`: the upload buffer the prelude's batched
+    /// clamps read their jobs from, its mapping and bytes. Kept across resets.
+    ahead_jobs: Mutex<Option<(ID3D12Resource, usize, usize)>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -4205,6 +4211,7 @@ impl Host {
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 ahead_chunks: Mutex::default(),
+                ahead_jobs: Mutex::default(),
                 _alive: Counted::new(),
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -6103,6 +6110,13 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // (fps) `VICTORY_GPU_TIME`: the submission timed whole on the card.
+        if crate::prof::on()
+            && let Some((first, last)) = crate::prof::submission_stamps(&self.device)
+        {
+            lists.insert(0, Some(first));
+            lists.push(Some(last));
+        }
         let prepared = std::time::Instant::now();
         if late {
             *submitted += 1;
@@ -7014,6 +7028,10 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && ahead.is_empty() {
             return None;
         }
+        PRELUDES[0].fetch_add(1, Ordering::Relaxed);
+        PRELUDES[1].fetch_add((to_copy.len() + barriers.len()) as u64, Ordering::Relaxed);
+        PRELUDES[2].fetch_add(ahead.len() as u64, Ordering::Relaxed);
+        PRELUDES[3].fetch_add(syncs.len() as u64, Ordering::Relaxed);
         let Some((allocator, list)) = self
             .prelude
             .get_or_init(|| host().and_then(|h| h.make_prelude()))
@@ -7026,6 +7044,7 @@ impl HostList {
         let recorded = unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
+                let span = crate::prof::span_begin(list);
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
                 }
@@ -7035,9 +7054,17 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                crate::prof::span_end(list, span, "prelude states");
                 if let Some(budget) = budget {
+                    let span = crate::prof::span_begin(list);
                     let mut chunks = self.ahead_chunks.lock().unwrap_or_else(|e| e.into_inner());
-                    crate::indirect::record_ahead(list, budget, &mut chunks, &ahead);
+                    if crate::indirect::ahead_batch() {
+                        let mut jobs = self.ahead_jobs.lock().unwrap_or_else(|e| e.into_inner());
+                        crate::indirect::record_ahead_batched(list, budget, &mut chunks, &ahead, &mut jobs);
+                    } else {
+                        crate::indirect::record_ahead(list, budget, &mut chunks, &ahead);
+                    }
+                    crate::prof::span_end(list, span, "prelude clamps ahead");
                 }
                 list.Close()
             })
@@ -7521,6 +7548,9 @@ impl HostList {
                         add(C::CopyBytes, len as u64);
                     }
                     batch.title_written();
+                    if crate::newstats::on() {
+                        crate::newstats::note(crate::newstats::COPY, src, len);
+                    }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7531,6 +7561,9 @@ impl HostList {
                     {
                         add(C::Copies, 1);
                         add(C::CopyBytes, len as u64);
+                    }
+                    if crate::newstats::on() {
+                        crate::newstats::note(crate::newstats::FILL, src, len);
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                     len
@@ -8500,6 +8533,18 @@ impl Meter {
             );
         }
         crate::list::thin::line(frames);
+        crate::list::replay::line(frames);
+        crate::newstats::line(frames);
+        {
+            let p = [0, 1, 2, 3].map(|i| PRELUDES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            tracing::info!(
+                "preludes per frame (fps): {:.1}, with {:.0} state transitions, {:.0} records clamped ahead, {:.1} twin copies; \
+                 batched (VICTORY_AHEAD_BATCH): {:.1} dispatches for {:.0} records",
+                p[0], p[1], p[2], p[3],
+                crate::indirect::AHEAD_BATCH[0].swap(0, Ordering::Relaxed) as f64 / frames,
+                crate::indirect::AHEAD_BATCH[1].swap(0, Ordering::Relaxed) as f64 / frames
+            );
+        }
         if crate::draw::passes_ahead() {
             let [lists, micros] = [0, 1].map(|i| crate::draw::AHEAD_STATS[i].swap(0, Ordering::Relaxed) as f64 / frames);
             tracing::info!(

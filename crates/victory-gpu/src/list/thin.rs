@@ -162,6 +162,9 @@ impl Front {
         }
         self.put(CLOSE, &[]);
         self.closed = true;
+        if let Some(recording) = &self.recording {
+            held(&recording.inner).closed_at = Some(std::time::Instant::now());
+        }
         self.hand_over();
     }
 }
@@ -177,6 +180,8 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// the microseconds that took (all threads), recordings translated, and
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
+/// (fps) From a list's close to the end of its translation: sum and most (microseconds).
+static LATE_US: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -205,6 +210,10 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// (fps) `VICTORY_REPLAY_STATS`: its running hashes.
+    replay: super::replay::State,
+    /// (fps) When the title closed it, for the time to its translation's end.
+    closed_at: Option<std::time::Instant>,
 }
 
 impl Recording {
@@ -251,6 +260,11 @@ impl Recording {
                 }
                 (chunk, inner.back as This)
             };
+            if super::replay::on() {
+                let mut state = std::mem::take(&mut held(&self.inner).replay);
+                state.chunk(&chunk, &REPLAY_OPS);
+                held(&self.inner).replay = state;
+            }
             let began = std::time::Instant::now();
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
@@ -259,12 +273,18 @@ impl Recording {
             inner.kept.push(chunk);
             if closed {
                 inner.closed = true;
+                let inner_closed_at = inner.closed_at;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
                 self.moved.notify_all();
                 drop(inner);
                 give_back(kept);
                 STATS[2].fetch_add(1, Relaxed);
+                if let Some(at) = inner_closed_at {
+                    let us = at.elapsed().as_micros() as u64;
+                    LATE_US[0].fetch_add(us, Relaxed);
+                    LATE_US[1].fetch_max(us, Relaxed);
+                }
                 crate::queue::line_moved();
             }
         }
@@ -384,6 +404,14 @@ pub(crate) fn line(frames: f64) {
     }
     let caught = CAUGHT_UP.swap(0, Relaxed) as f64 / frames;
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let (late_sum, late_most) = (LATE_US[0].swap(0, Relaxed) as f64, LATE_US[1].swap(0, Relaxed) as f64);
+    if s[2] > 0.0 {
+        tracing::info!(
+            "lists translated after the title closed them (fps): {:.2} ms on average, {:.1} ms at most",
+            late_sum / (s[2] * frames) / 1000.0,
+            late_most / 1000.0
+        );
+    }
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; caught up for a library {caught:.2} times",
         s[0],
@@ -483,6 +511,34 @@ plain! {
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
 }
+
+/// (fps) The ops as [`super::replay`] sorts them.
+static REPLAY_OPS: super::replay::Ops = super::replay::Ops {
+    patched: &[
+        Plain::GRAPHICS_VIEW as u64,
+        Plain::COMPUTE_VIEW as u64,
+        Plain::GRAPHICS_CONSTANT as u64,
+        Plain::COMPUTE_CONSTANT as u64,
+        Plain::COMPUTE_TABLE as u64,
+        Plain::GRAPHICS_TABLE as u64,
+        COMPUTE_CONSTANTS,
+        GRAPHICS_CONSTANTS,
+        INDEX_BUFFER,
+        VERTEX_BUFFERS,
+    ],
+    ends: &[
+        Plain::DRAW as u64,
+        Plain::DRAW_INDEXED as u64,
+        Plain::DISPATCH as u64,
+        Plain::DISPATCH_X as u64,
+        Plain::DISPATCH_MESH as u64,
+        Plain::DISPATCH_MESH_X as u64,
+        Plain::EXECUTE_INDIRECT as u64,
+    ],
+    pipelines: &[Plain::SET_PIPELINE as u64, RESET],
+    upload: UPLOAD,
+    close: CLOSE,
+};
 
 const fn after(n: u64) -> u64 {
     Plain::END as u64 + n

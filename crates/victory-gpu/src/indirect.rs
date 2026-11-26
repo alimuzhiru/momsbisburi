@@ -194,6 +194,65 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     make_from(device, SOURCE, s!("clamp"))
 }
 
+/// (fps) The clamp of many records of one source buffer in one dispatch
+/// ([`record_ahead_batched`]): [`SOURCE`] with a job per thread, read from
+/// the buffer at `t1` (16 bytes each: kind, stride, source offset,
+/// destination offset), from the job `args_offset` on, `records` of them.
+/// Same root signature and the same clamp of each record.
+fn batch_source() -> String {
+    let mut s = SOURCE.replace("    uint kind;\n    uint stride;\n", "    uint kind_c;\n    uint stride_c;\n");
+    s = s.replace(
+        "    uint eff_count = records;",
+        "    uint4 job = uint4(0, 0, 0, 0);\n    if (id.x < records) { job = count_buf.Load4((args_offset + id.x) * 16u); }\n    uint kind = job.x;\n    uint stride = job.y;\n    uint eff_count = records;",
+    );
+    s = s.replace(
+        "    if ((has_count & 1u) != 0) {\n        eff_count = min(eff_count, count_buf.Load(count_offset));\n    }\n",
+        "",
+    );
+    s = s.replace(
+        "    uint src_at = args_offset + id.x * stride;\n    uint dst_at = id.x * stride;",
+        "    uint src_at = job.z;\n    uint dst_at = job.w;",
+    );
+    // Every piece must have been found: otherwise no shader (and the clamp a record at a time).
+    if s.contains("uint kind;")
+        || !s.contains("uint src_at = job.z;")
+        || !s.contains("uint kind = job.x;")
+        || s.contains("count_buf.Load(count_offset)")
+    {
+        return String::new();
+    }
+    s
+}
+
+fn clamp_batch() -> Option<&'static Clamp> {
+    static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    CLAMP
+        .get_or_init(|| {
+            let device = &host()?.device;
+            let source = batch_source();
+            match make_from(device, &source, s!("clamp_batch")) {
+                Ok(c) => {
+                    tracing::info!("indirect records clamped ahead in one dispatch per source buffer (VICTORY_AHEAD_BATCH=1)");
+                    Some(c)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "no batched argument clamp: one dispatch a record, as before");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// (fps) `VICTORY_AHEAD_BATCH=1` (off by default): a prelude clamps its
+/// records ahead in one dispatch per run of records of one source buffer,
+/// not one dispatch a record. Run fpsS: 2,089 records a frame in 14
+/// preludes, one `Dispatch(1, 1, 1)` each, took 37 ms of the card's frame.
+pub(crate) fn ahead_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_BATCH").is_some_and(|v| v == "1"))
+}
+
 fn make_from(device: &ID3D12Device, source: &str, name: windows::core::PCSTR) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -762,6 +821,126 @@ pub(crate) fn record_ahead(
         chunk.1 = true;
     }
 }
+
+/// (fps) [`record_ahead`] with a dispatch per run of jobs that read one
+/// source buffer and write one buffer of slots ([`ahead_batch`]): the jobs
+/// go into `table`, the list's upload buffer (grown as needed; the prelude
+/// that read it last has run, as for `chunks`). A job whose source offset
+/// does not fit 32 bits is clamped alone, as before.
+pub(crate) fn record_ahead_batched(
+    l: &ID3D12GraphicsCommandList,
+    budget: u64,
+    chunks: &mut [(ID3D12Resource, bool)],
+    jobs: &[Ahead],
+    table: &mut Option<(ID3D12Resource, usize, usize)>,
+) {
+    use windows::core::Interface;
+    let (Some(c), Some(b)) = (clamp(), clamp_batch()) else {
+        return record_ahead(l, budget, chunks, jobs);
+    };
+    let used = jobs.len().div_ceil(AHEAD_SLOTS as usize).min(chunks.len());
+    if used == 0 || !budget.is_multiple_of(4) {
+        return;
+    }
+    let need = jobs.len() * 16;
+    if table.as_ref().is_none_or(|t| t.2 < need) {
+        let size = need.next_power_of_two().max(4096);
+        let Some((buffer, data)) = host().and_then(|h| h.upload_buffer(size as u64)) else {
+            return record_ahead(l, budget, chunks, jobs);
+        };
+        *table = Some((buffer, data as usize, size));
+    }
+    let Some((table_buffer, data, _)) = table.as_ref() else { return };
+    let words = *data as *mut u32;
+    // Runs of jobs: (source buffer, its address, chunk, first job, count);
+    // and the jobs clamped alone.
+    let mut runs: Vec<(usize, u64, usize, u32, u32)> = Vec::new();
+    let mut alone: Vec<usize> = Vec::new();
+    let mut n = 0u32;
+    for (index, (src, offset, kind, stride)) in jobs.iter().enumerate() {
+        let chunk = index / AHEAD_SLOTS as usize;
+        if chunk >= used {
+            break;
+        }
+        // SAFETY: a live buffer.
+        let src_base = unsafe { src.GetGPUVirtualAddress() };
+        if !src_base.is_multiple_of(4) {
+            continue;
+        }
+        if offset.checked_add(u64::from(*stride)).is_none_or(|end| end > u64::from(u32::MAX)) {
+            alone.push(index);
+            continue;
+        }
+        let at = index as u64 % AHEAD_SLOTS * AHEAD_SLOT;
+        // SAFETY: inside the table (`need` bytes, one job each).
+        unsafe {
+            let w = words.add(n as usize * 4);
+            w.write(*kind);
+            w.add(1).write(*stride);
+            w.add(2).write(*offset as u32);
+            w.add(3).write(at as u32);
+        }
+        let key = src.as_raw() as usize;
+        match runs.last_mut() {
+            Some(run) if run.0 == key && run.2 == chunk => run.4 += 1,
+            _ => runs.push((key, src_base, chunk, n, 1)),
+        }
+        n += 1;
+    }
+    AHEAD_BATCH[0].fetch_add(runs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    AHEAD_BATCH[1].fetch_add(u64::from(n), std::sync::atomic::Ordering::Relaxed);
+    let mut first = vec![uav_barrier()];
+    let mut second = vec![uav_barrier()];
+    for (buffer, argument) in &chunks[..used] {
+        let from = if *argument { D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT } else { D3D12_RESOURCE_STATE_COMMON };
+        first.push(transition(buffer, from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        second.push(transition(
+            buffer,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+        ));
+    }
+    // SAFETY: an open list; our root signatures and pipelines; live source
+    // buffers (the list holds them), our ahead buffers, the table and budget.
+    unsafe {
+        l.ResourceBarrier(&first);
+        l.SetComputeRootSignature(&b.root);
+        l.SetPipelineState(&b.pso);
+        l.SetComputeRootUnorderedAccessView(4, budget);
+        l.SetComputeRootShaderResourceView(2, table_buffer.GetGPUVirtualAddress());
+        for &(_, src_gpu, chunk, from, count) in &runs {
+            let constants = [0u32, 0, count, from, 0, 0];
+            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, src_gpu);
+            l.SetComputeRootUnorderedAccessView(3, chunks[chunk].0.GetGPUVirtualAddress());
+            l.Dispatch(count.div_ceil(64), 1, 1);
+        }
+        if !alone.is_empty() {
+            l.SetComputeRootSignature(&c.root);
+            l.SetPipelineState(&c.pso);
+            l.SetComputeRootUnorderedAccessView(4, budget);
+            for index in alone {
+                let (src, offset, kind, stride) = &jobs[index];
+                let buffer = &chunks[index / AHEAD_SLOTS as usize].0;
+                let at = index as u64 % AHEAD_SLOTS * AHEAD_SLOT;
+                let src_gpu = src.GetGPUVirtualAddress().wrapping_add(*offset);
+                let constants = [*kind, *stride, 1u32, 0, 0, 0];
+                l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, src_gpu);
+                l.SetComputeRootShaderResourceView(2, src_gpu);
+                l.SetComputeRootUnorderedAccessView(3, buffer.GetGPUVirtualAddress() + at);
+                l.Dispatch(1, 1, 1);
+            }
+        }
+        l.ResourceBarrier(&second);
+    }
+    for chunk in &mut chunks[..used] {
+        chunk.1 = true;
+    }
+}
+
+/// (fps) Dispatches of batched clamps ahead, and the records they covered.
+pub(crate) static AHEAD_BATCH: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// After indirect execution (or if preparation failed after [`bound`]):
 /// returns the scratch buffer to the common state for the next call.

@@ -3545,6 +3545,19 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        // (fps) `VICTORY_NEW_STATS`: how much of it is new.
+        if to > from && crate::newstats::on() {
+            let path = if self.transient() {
+                crate::newstats::WINDOW
+            } else if self.rebar {
+                crate::newstats::REBAR
+            } else if self.card.is_some() {
+                crate::newstats::CARD
+            } else {
+                crate::newstats::PLAIN
+            };
+            crate::newstats::note(path, from, to - from);
+        }
         // (Neptune) A transient window has no CPU side: the whole pages go into a chunk of
         // pooled upload memory, to be sent as they are (no byte compare, no snapshot).
         if self.transient() {

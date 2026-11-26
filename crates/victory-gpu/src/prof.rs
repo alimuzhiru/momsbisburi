@@ -162,6 +162,18 @@ fn report(agg: &mut Agg) {
         .map(|(k, ms)| format!("{k} {:.2} ms ({:.0}%)", ms / frames, 100.0 * ms / total.max(1e-9)))
         .collect();
     tracing::info!("gpu time top kinds: {}", line.join(", "));
+    {
+        let wall = SUB_WALL.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let gaps = SUB_GAP.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+        let subs = SUB_COUNT.swap(0, Ordering::Relaxed) as f64;
+        let sub_frames = SUB_FRAMES.lock().map(|mut f| std::mem::take(&mut *f).len()).unwrap_or(0).max(1) as f64;
+        tracing::info!(
+            "gpu time submissions (fps): {:.2} ms/frame on the card from the first to the last command of each submission,              {:.1} submissions/frame, {:.2} ms/frame from one submission's end to the next one's start, over {sub_frames} frames",
+            wall / sub_frames,
+            subs / sub_frames,
+            gaps / sub_frames
+        );
+    }
     for (rank, ((kind, name), e)) in all.iter().take(TOP).enumerate() {
         tracing::info!(
             "gpu time top {}: {:.3} ms/frame, {:.1} calls/frame, {:.0} us/call, avg n {:.0}, {kind} {name}",
@@ -186,6 +198,7 @@ pub(crate) fn land(frame: u64, frequency: u64, keys: &[Key], stamps: &[u64]) {
         add(agg, frame, key.kind, &key.name, stamps[i + 1].saturating_sub(stamps[i]), frequency, key.n);
     }
     spans_land(agg, frequency);
+    submissions_land(frequency);
     report(agg);
 }
 
@@ -193,7 +206,7 @@ pub(crate) fn land(frame: u64, frequency: u64, keys: &[Key], stamps: &[u64]) {
 /// stamp pairs. A pair is read when a host list lands later (the queue is
 /// in order, so a pair with both stamps written has run); read slots are
 /// zeroed again.
-const SPANS: u32 = 64;
+const SPANS: u32 = 1024;
 
 struct Ring {
     heap: ID3D12QueryHeap,
@@ -267,6 +280,133 @@ fn spans_land(agg: &mut Agg, frequency: u64) {
             add(agg, frame, label, "", b.saturating_sub(a), frequency, 0);
             false
         });
+        ring.back.Unmap(0, Some(&all));
+    }
+}
+
+/// (fps) Each submission of a sampled frame timed whole on the card: a list
+/// of ours with a stamp goes first, another with a stamp and the resolve
+/// last. Kept apart from the totals above (it covers them).
+const SUBS: u32 = 512;
+
+struct Subs {
+    heap: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    lists: Vec<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)>,
+    next: u32,
+    /// (slot, frame) resolved and not yet read.
+    pending: Vec<(u32, u64)>,
+    /// The end stamp of the last submission read (ticks), for the gaps.
+    last_end: u64,
+}
+
+static SUB_RING: Mutex<Option<Option<Subs>>> = Mutex::new(None);
+/// Microseconds on the card inside submissions, between them, and their count.
+static SUB_WALL: AtomicU64 = AtomicU64::new(0);
+static SUB_GAP: AtomicU64 = AtomicU64::new(0);
+static SUB_COUNT: AtomicU64 = AtomicU64::new(0);
+static SUB_FRAMES: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// The two lists that time a submission of a sampled frame, or none.
+pub(crate) fn submission_stamps(device: &ID3D12Device) -> Option<(ID3D12CommandList, ID3D12CommandList)> {
+    use windows::core::Interface;
+    let frame = crate::frame::current();
+    if !on() || !sampled(frame) {
+        return None;
+    }
+    let mut guard = SUB_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = guard
+        .get_or_insert_with(|| {
+            let (heap, back) = heap_of(device, SUBS * 2)?;
+            let mut lists = Vec::new();
+            for _ in 0..SUBS * 2 {
+                // SAFETY: plain object creation.
+                let made: windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = unsafe {
+                    (|| {
+                        let a: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)?;
+                        l.Close()?;
+                        Ok((a, l))
+                    })()
+                };
+                lists.push(made.ok()?);
+            }
+            Some(Subs { heap, back, lists, next: 0, pending: Vec::new(), last_end: 0 })
+        })
+        .as_mut()?;
+    let slot = ring.next % SUBS;
+    // Still on the card, or not read yet: the slot's lists are not free.
+    if ring.pending.iter().any(|p| p.0 == slot) {
+        return None;
+    }
+    ring.next = ring.next.wrapping_add(1);
+    let (a0, l0) = &ring.lists[slot as usize * 2];
+    let (a1, l1) = &ring.lists[slot as usize * 2 + 1];
+    // SAFETY: lists of ours whose last use has run (its stamps were read).
+    let ok = unsafe {
+        (|| {
+            a0.Reset()?;
+            l0.Reset(a0, None)?;
+            l0.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2);
+            l0.Close()?;
+            a1.Reset()?;
+            l1.Reset(a1, None)?;
+            l1.EndQuery(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2 + 1);
+            l1.ResolveQueryData(&ring.heap, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2, 2, &ring.back, u64::from(slot) * 16);
+            l1.Close()
+        })()
+    };
+    if ok.is_err() {
+        return None;
+    }
+    ring.pending.push((slot, frame));
+    Some((l0.cast().ok()?, l1.cast().ok()?))
+}
+
+/// Reads the submissions' stamps that have landed.
+pub(crate) fn submissions_land(frequency: u64) {
+    let mut guard = SUB_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(ring)) = guard.as_mut() else { return };
+    if ring.pending.is_empty() {
+        return;
+    }
+    let mut data = std::ptr::null_mut();
+    let all = D3D12_RANGE { Begin: 0, End: SUBS as usize * 16 };
+    let us = |ticks: u64| ticks.saturating_mul(1_000_000) / frequency.max(1);
+    // SAFETY: as in `spans_land`.
+    unsafe {
+        if ring.back.Map(0, Some(&all), Some(&mut data)).is_err() {
+            return;
+        }
+        let words = data.cast::<u64>();
+        // In the order sent: the gap to the one before is from its end.
+        let mut last_end = ring.last_end;
+        let mut frames = SUB_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stop = false;
+        ring.pending.retain(|&(slot, frame)| {
+            if stop {
+                return true;
+            }
+            let at = slot as usize * 2;
+            let (a, b) = (words.add(at).read(), words.add(at + 1).read());
+            if a == 0 || b == 0 {
+                // Later ones wait for it, to keep the order.
+                stop = true;
+                return true;
+            }
+            words.add(at).write(0);
+            words.add(at + 1).write(0);
+            SUB_WALL.fetch_add(us(b.saturating_sub(a)), Ordering::Relaxed);
+            SUB_COUNT.fetch_add(1, Ordering::Relaxed);
+            // A gap within a sampled frame only (not across unsampled ones).
+            if last_end != 0 && a > last_end && us(a - last_end) < 200_000 && frames.contains(&frame) {
+                SUB_GAP.fetch_add(us(a - last_end), Ordering::Relaxed);
+            }
+            frames.insert(frame);
+            last_end = b;
+            false
+        });
+        ring.last_end = last_end;
         ring.back.Unmap(0, Some(&all));
     }
 }
