@@ -27,6 +27,18 @@ impl Source<'_> {
         }
     }
 
+    /// How long the container is: the size its header (or its record)
+    /// declares, at most the bytes there. Big ones take longest to translate.
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            Source::Raw { data, .. } => data
+                .get(24..28)
+                .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
+                .min(data.len()),
+            Source::Packed(r) => r.unpacked_size(),
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
         match self {
             Source::Raw { offset, .. } => format!("@{offset:#x}"),

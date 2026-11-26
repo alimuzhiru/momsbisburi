@@ -1,7 +1,7 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -50,14 +50,15 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first, the others in no order (by key).
+    let slow = std::fs::read_to_string(dir.join("slow-pipelines.txt")).unwrap_or_default();
+    let slow = slow_times(&slow);
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
             (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.sort_by_key(|&n| order(keys[n].as_str(), &early, &slow));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -125,6 +126,34 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.iter().sum::<f64>() / 1e3
     );
     Ok(())
+}
+
+/// The longest each pipeline in `slow-pipelines.txt` took, in ms (lines
+/// `<key> <ms>`; a key may be there more than once, blank lines between).
+fn slow_times(listed: &str) -> HashMap<&str, u64> {
+    let mut slow: HashMap<&str, u64> = HashMap::new();
+    for (key, ms) in listed.lines().filter_map(|l| l.split_once(' ')) {
+        let Ok(ms) = ms.trim().parse::<f64>() else { continue };
+        let ms = ms.max(0.0) as u64;
+        let known = slow.entry(key).or_insert(0);
+        *known = (*known).max(ms);
+    }
+    slow
+}
+
+/// Where a pipeline goes in the queue: those earlier runs drew with first,
+/// then those known to take long, then the rest by key; the slowest first
+/// within the first two, so that no long one is left for the end.
+fn order<'a>(key: &'a str, early: &HashSet<&str>, slow: &HashMap<&str, u64>) -> (u8, std::cmp::Reverse<u64>, &'a str) {
+    let ms = slow.get(key).copied();
+    let tier = if early.contains(key) {
+        0
+    } else if ms.is_some() {
+        1
+    } else {
+        2
+    };
+    (tier, std::cmp::Reverse(ms.unwrap_or(0)), key)
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -207,4 +236,23 @@ fn make(dir: &Path, these: &str) -> Result<()> {
     // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drawn_then_slow_then_the_rest() {
+        let listed = "\nbb 1200\n\ncc 4000.4\nbb 2500\ndd x\n";
+        let slow = slow_times(listed);
+        assert_eq!(slow.get("bb"), Some(&2500));
+        assert_eq!(slow.get("cc"), Some(&4000));
+        assert!(!slow.contains_key("dd"));
+        let early: HashSet<&str> = ["ee", "bb"].into_iter().collect();
+        let mut keys = vec!["aa", "bb", "cc", "dd", "ee", "ff"];
+        keys.sort_by_key(|k| order(k, &early, &slow));
+        // Drawn (the slow one first), known slow, then by key.
+        assert_eq!(keys, ["bb", "ee", "cc", "aa", "dd", "ff"]);
+    }
 }

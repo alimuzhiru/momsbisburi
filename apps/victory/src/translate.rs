@@ -393,7 +393,15 @@ pub fn run(
     Ok(())
 }
 
+/// The files [`precompile`] keeps in memory at once, so that their
+/// containers share one queue; past this it works through what it has.
+const PRECOMPILE_HELD: u64 = 4 << 30;
+
 /// Every shader found into the cache runs translate from.
+///
+/// The containers of all files go into one queue, the biggest first: taken in
+/// file order, one big shader near the end kept a single thread busy while
+/// the others had nothing left (longest-processing-time order).
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -404,6 +412,39 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let run = |files: &[Vec<u8>]| {
+        let mut jobs: Vec<Source<'_>> = files.iter().flat_map(|data| sources(data)).collect();
+        jobs.sort_by_key(|job| std::cmp::Reverse(job.size()));
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(jobs.len()) {
+                s.spawn(|| {
+                    while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let Some(bytes) = job.bytes() else { continue };
+                        let hash = blake3::hash(&bytes);
+                        if !lock(&seen).insert(hash) {
+                            continue;
+                        }
+                        match victory_hle::modules::d3d12x::precompile(&bytes) {
+                            Ok(_) => {
+                                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if n.is_multiple_of(1000) {
+                                    println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
+                                }
+                            }
+                            Err(why) => {
+                                let mut failed = lock(&failed);
+                                failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    };
+    // Only files with containers stay in memory.
+    let mut held: Vec<Vec<u8>> = Vec::new();
+    let mut held_bytes = 0u64;
     for root in &paths {
         for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
@@ -412,35 +453,21 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
             let Ok(data) = std::fs::read(entry.path()) else {
                 continue;
             };
-            let jobs = sources(&data);
-            let next = AtomicUsize::new(0);
-            std::thread::scope(|s| {
-                for _ in 0..threads.min(jobs.len()) {
-                    s.spawn(|| {
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            let Some(bytes) = job.bytes() else { continue };
-                            let hash = blake3::hash(&bytes);
-                            if !lock(&seen).insert(hash) {
-                                continue;
-                            }
-                            match victory_hle::modules::d3d12x::precompile(&bytes) {
-                                Ok(_) => {
-                                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                                    if n.is_multiple_of(1000) {
-                                        println!("{n} shaders in the cache, {:.0} s", started.elapsed().as_secs_f64());
-                                    }
-                                }
-                                Err(why) => {
-                                    let mut failed = lock(&failed);
-                                    failed.entry(why).or_insert_with(|| (0, hash.to_hex()[..16].to_owned())).0 += 1;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
+            if sources(&data).is_empty() {
+                continue;
+            }
+            let len = data.len() as u64;
+            if !held.is_empty() && held_bytes + len > PRECOMPILE_HELD {
+                run(&held);
+                held.clear();
+                held_bytes = 0;
+            }
+            held.push(data);
+            held_bytes += len;
         }
     }
+    run(&held);
+    drop(held);
     let failed = failed.into_inner().unwrap_or_else(|e| e.into_inner());
     println!(
         "{} shaders in the cache, {} do not translate, {:.0} s",
@@ -943,6 +970,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    /// The queue's order: a raw container is as long as its header says,
+    /// never past the bytes there.
+    #[test]
+    fn raw_container_size_is_its_header() {
+        let mut bytes = vec![0u8; 200];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24..28].copy_from_slice(&100u32.to_le_bytes());
+        let source = crate::shader::Source::Raw { offset: 0, data: &bytes };
+        assert_eq!(source.size(), 100);
+        bytes[24..28].copy_from_slice(&1000u32.to_le_bytes());
+        let source = crate::shader::Source::Raw { offset: 0, data: &bytes };
+        assert_eq!(source.size(), 200);
+        let source = crate::shader::Source::Raw { offset: 0, data: &bytes[..10] };
+        assert_eq!(source.size(), 0);
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

@@ -27,6 +27,11 @@ pub struct Record<'a> {
 }
 
 impl Record<'_> {
+    /// How long the container is once unpacked, as the record declares.
+    pub fn unpacked_size(&self) -> usize {
+        self.unpacked_size
+    }
+
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
         let mut state = zlib_rs::Inflate::new(false, 15);
