@@ -1131,7 +1131,7 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 fn into_destination(
     request: &Request,
     len: usize,
-    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
         // Opens the guarded blocks and tells the GPU side a placed texture
@@ -1156,7 +1156,51 @@ fn into_destination(
         return filled;
     }
     let offset = (request.page_offset & 0xffff) as usize;
-    let pages = &filled(request.destination.cast(), (offset + len).div_ceil(PAGE))[..];
+    let array = request.destination.cast::<usize>();
+    let n = (offset + len).div_ceil(PAGE);
+    if !recheck() {
+        return into_pages(&filled(array, n, true), offset, len, &mut fill);
+    }
+    // (cut) `VICTORY_DSTORAGE_RECHECK=1`: the array is not waited for when it holds what it
+    // held at enqueue; the request is written to the pages it names, the array read again,
+    // and if the title has named other pages meanwhile written to those too (at most three
+    // times). The wait it replaces held 15,000 requests a run for 10 ms each and found an
+    // array changed 21 times in three runs (nep2BEST, cut0, cut1). After codec_d's
+    // DoubleGhosty/cool_fox f4b48ad7 (`page_list`, `into_pages`, the write-then-read-again
+    // loop in `into_destination`), ported by hand.
+    let mut pages = filled(array, n, false);
+    for _ in 0..3 {
+        let result = into_pages(&pages, offset, len, &mut fill);
+        // SAFETY: as in `filled`: a page number per 64 KiB of destination.
+        let now: Vec<usize> = (0..n).map(|i| unsafe { array.add(i).read_volatile() }).collect();
+        if result.is_err() || now == pages || now.contains(&0) || !super::xmem::pages_known(&now, offset, len) {
+            return result;
+        }
+        let again = RECHECKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if again <= 8 || again.is_power_of_two() {
+            tracing::info!(again, "dstorage: a page array named other pages after the write; written to those too");
+        }
+        pages = now;
+    }
+    Ok(())
+}
+
+/// `VICTORY_DSTORAGE_RECHECK=1` ([`into_destination`]); off by default.
+fn recheck() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_RECHECK").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: requests written again because their array changed after the write.
+static RECHECKED: AtomicU64 = AtomicU64::new(0);
+
+/// Writes a request's bytes into `pages`, from `offset` bytes into the first.
+fn into_pages(
+    pages: &[usize],
+    offset: usize,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     let t = std::time::Instant::now();
@@ -1230,7 +1274,6 @@ fn into_destination(
             len,
             pages = pages.len(),
             first = format_args!("{:#x}", pages.first().copied().unwrap_or(0)),
-            options = format_args!("{:#x}", request.options),
             "dstorage: a destination's physical pages could not be written (unknown page or a host failure); its request fails"
         );
         Err(E_INVALIDARG)
@@ -1317,7 +1360,7 @@ fn stale_wait() -> std::time::Duration {
 /// enqueued the request (a copy taken then holds zeros, or the numbers of
 /// the array's last use), so it is read when the request runs; a number
 /// that is still zero then is waited for, a tenth of a second at most.
-fn filled(array: *const usize, n: usize) -> Vec<usize> {
+fn filled(array: *const usize, n: usize, stale: bool) -> Vec<usize> {
     static LATE: AtomicU64 = AtomicU64::new(0);
     let read = || -> Vec<usize> {
         // SAFETY: the title passes a page number per 64 KiB of destination
@@ -1351,6 +1394,7 @@ fn filled(array: *const usize, n: usize) -> Vec<usize> {
         same_runs(array as usize, Some(0));
     }
     if let Some(before) = before
+        && stale
         && untouched
         && before.iter().any(|&p| p != 0)
         && !pages.contains(&0)
@@ -1565,11 +1609,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
             array[1].store(8, Ordering::Release);
         });
-        assert_eq!(filled(array.as_ptr().cast(), 2), [7, 8]);
+        assert_eq!(filled(array.as_ptr().cast(), 2, true), [7, 8]);
         title.join().unwrap();
         // One never filled is given up on.
         array[0].store(0, Ordering::Release);
-        assert_eq!(filled(array.as_ptr().cast(), 2), [0, 8]);
+        assert_eq!(filled(array.as_ptr().cast(), 2, true), [0, 8]);
     }
 
     #[test]
