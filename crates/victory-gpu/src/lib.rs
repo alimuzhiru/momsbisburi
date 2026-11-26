@@ -82,6 +82,8 @@ mod memory;
 mod shadow;
 #[cfg(windows)]
 mod tiles;
+#[cfg(windows)]
+mod trimmap;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
