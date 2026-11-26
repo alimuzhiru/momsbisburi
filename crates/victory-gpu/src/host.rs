@@ -8307,6 +8307,12 @@ fn logical_processors() -> u32 {
 /// The window's title, before the figures.
 const TITLE: &str = "Neptune (Victory Edit by Traffic & zm0kie)";
 
+/// The window's title: `VICTORY_WINDOW_TITLE` when set, else [`TITLE`].
+fn title() -> &'static str {
+    static T: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    T.get_or_init(|| std::env::var("VICTORY_WINDOW_TITLE").ok().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| TITLE.to_string()))
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -8854,7 +8860,7 @@ impl Meter {
                 }
             }
         }
-        let text = format!("{TITLE}  \u{b7}  {fps:.0} FPS  \u{b7}  {ms:.0} ms");
+        let text = format!("{}  \u{b7}  {fps:.0} FPS  \u{b7}  {ms:.0} ms", title());
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
         // presenting never waits; it takes the newest figures when free, and
@@ -9600,10 +9606,11 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             bottom: height as i32,
         };
         AdjustWindowRect(&mut rect, WS_OVERLAPPEDWINDOW, false)?;
+        let title_wide: Vec<u16> = title().encode_utf16().chain([0]).collect();
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("Neptune (Victory Edit by Traffic & zm0kie)"),
+            windows::core::PCWSTR(title_wide.as_ptr()),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
