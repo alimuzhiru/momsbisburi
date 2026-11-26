@@ -96,6 +96,7 @@ fn settings() -> Vec<u8> {
         "VICTORY_WAVE_DEEP_SKIPS",
         "VICTORY_WAVE_OWN_BITS",
         "VICTORY_WAVE_PAIRS",
+        "VICTORY_WAVE_PAIR_LANES",
         "VICTORY_WAVE_LOCAL",
         "VICTORY_F16_NEAREST",
         "VICTORY_STRICT_JOINS",

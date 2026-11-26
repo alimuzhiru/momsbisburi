@@ -412,18 +412,98 @@ pub fn emit(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_why();
+    lower::pair_lanes::take_form();
     let r = emit_inner(c, native, p, st, io, res);
     let why = lower::take_why();
+    let form = lower::pair_lanes::take_form();
     LAST_WAVE64.set(match &r {
         Ok((_, Some(64))) => Some(why.unwrap_or_default()),
         _ => None,
     });
+    LAST_FORM.set(if r.is_ok() { form } else { 0 });
     r.map(|(shader, _)| shader)
 }
 
 thread_local! {
     /// See [`last_wave64`].
     static LAST_WAVE64: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// See [`last_form`].
+    static LAST_FORM: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// How the last program [`emit`] made on this thread runs a console wave64 compute program on
+/// a host of 32-lane waves when that took more than relabelling its threads: "pair lanes"
+/// (two console lanes per host lane, `VICTORY_WAVE_PAIR_LANES=1`), else the emulation's parts
+/// ("exchange", "LDS barriers", "meetings", "local waves"); empty otherwise.
+pub fn last_form() -> String {
+    let f = LAST_FORM.take();
+    use lower::pair_lanes::*;
+    let mut parts = Vec::new();
+    for (bit, name) in [
+        (FORM_PAIR_LANES, "pair lanes"),
+        (FORM_EXCHANGE, "exchange"),
+        (FORM_SPLIT_LDS, "LDS barriers"),
+        (FORM_MEET, "meetings"),
+        (FORM_LOCAL, "local waves"),
+    ] {
+        if f & bit != 0 {
+            parts.push(name);
+        }
+    }
+    parts.join(" + ")
+}
+
+/// [`lower::pair_lanes`]: `p` in its wave-wide form (every per-lane branch taken by the console
+/// wave together, until no per-lane branch is left), lowered as two console lanes per host
+/// lane.
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    lower::pair_lanes::pair_lanes_fit(native).map_err(|what| ShaderError::Unsupported { offset: 0, what })?;
+    let (st, res) = pair_structure(native, p)?;
+    let io = io::raise(p, native)?;
+    lower::pair_lanes::with_pair_lanes(|| emit_program(c, native, p, &st, &io, &res))
+}
+
+/// The wave-wide form [`paired`] lowers: every per-lane branch taken by the console wave
+/// together, until none is left; and the resources traced on it.
+pub(super) fn pair_structure(
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(structure::Structured, resource::Resources), ShaderError> {
+    use structure::{Atom, LaneExit};
+    let mut wide = std::collections::HashSet::new();
+    for _ in 0..64 {
+        let st = structure::structure_wide(p, &wide)?;
+        let lane: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !st.wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, Atom::Uniform(_))))
+            })
+            .collect();
+        if !lane.is_empty() {
+            wide.extend(lane);
+            continue;
+        }
+        let res = match resource::track(p, &native.layout, native.stage, Some(&st)) {
+            Ok(res) => res,
+            // (as for `widen`: what the per-lane form proves of a descriptor holds whatever way
+            // the host runs the program)
+            Err(e) if !wide.is_empty() => match structure::structure(p) {
+                Ok(per_lane) => resource::track(p, &native.layout, native.stage, Some(&per_lane)).map_err(|_| e)?,
+                Err(_) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        };
+        return Ok((st, res));
+    }
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: "pair lanes: per-lane branches that do not all become the wave's",
+    })
 }
 
 /// Whether the last program [`emit`] made on this thread asks the host for 64-lane waves (on
@@ -443,6 +523,8 @@ fn emit_inner(
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     let original = emit_program(c, native, p, st, io, res);
+    let form = lower::pair_lanes::take_form();
+    lower::pair_lanes::note_form(form);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -453,6 +535,44 @@ fn emit_inner(
         Err(ShaderError::Unsupported { what, .. }) => lower::needs_every_lane(what),
         Err(_) => false,
     };
+    // `VICTORY_WAVE_PAIR_LANES=1`: such a program, or one the two host waves of each console
+    // wave run only by exchanging through LDS, meeting or each on its own, or one refused for
+    // what it does across lanes: first as two console lanes per host lane (one host wave for
+    // the console's, in step), else as before.
+    if lower::pair_lanes::pair_lanes_asked()
+        && native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+    {
+        use lower::pair_lanes::*;
+        let emulated = original.is_ok() && form & (FORM_EXCHANGE | FORM_SPLIT_LDS | FORM_MEET | FORM_LOCAL) != 0;
+        let refused = matches!(&original, Err(ShaderError::Unsupported { .. }));
+        if stuck || emulated || refused {
+            let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+            let mut last = None;
+            let bases = [None, ir::without_skips(p, true), ir::without_early_outs(p)];
+            for (name, base) in ["as it is", "without skips", "without early-outs"].iter().zip(bases.iter()) {
+                let base = match base {
+                    None if last.is_some() => continue,
+                    None => p,
+                    Some(b) => b,
+                };
+                let r = paired(c, native, base);
+                if why {
+                    match &r {
+                        Ok((_, wave)) => eprintln!("WAVE64-PAIR-LANES {name}: wave {wave:?}"),
+                        Err(e) => eprintln!("WAVE64-PAIR-LANES {name}: {e}"),
+                    }
+                }
+                if matches!(&r, Ok((_, wave)) if *wave != Some(64)) {
+                    note_form(FORM_PAIR_LANES);
+                    return r;
+                }
+                last = Some(r);
+            }
+        }
+        note_form(form);
+    }
     // (a mask with lanes elsewhere is only helped by the exact forms: not by each half-wave
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);

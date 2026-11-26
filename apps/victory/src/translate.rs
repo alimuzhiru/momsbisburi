@@ -777,6 +777,23 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 };
                 let graphics = matches!(p.stage, HwStage::Vs | HwStage::Ps);
                 let compute = p.stage == HwStage::Cs;
+                // (with `--list`: the programs that test rays against ray-tracing structures,
+                // and the console's wave size of compute programs)
+                if t.list {
+                    let traces = program
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .any(|i| i.name().starts_with("image_bvh"));
+                    if traces {
+                        t.lines.push(format!("{} {:?}  TRACES RAYS (wave{})", example(), p.stage, if p.wave64 { 64 } else { 32 }));
+                    }
+                    if let victory_shader::native::StageIo::Cs(cs) = &p.io
+                        && p.wave64
+                    {
+                        t.lines.push(format!("{} {:?}  CS-WAVE64 group={:?} lds={}", example(), p.stage, cs.threads, cs.lds_bytes()));
+                    }
+                }
                 let mut raised = None;
                 if graphics || compute || p.stage == HwStage::Ms {
                     t.io_programs += usize::from(graphics);
@@ -820,6 +837,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                                 && emit::host_max_wave() == 32
                             {
                                 t.lines.push(format!("{}  WAVE64 {why}", label()));
+                            }
+                            // (how a console wave64 program runs on 32-lane waves, when it
+                            // takes more than relabelling its threads)
+                            let form = emit::last_form();
+                            if t.list && !form.is_empty() {
+                                t.lines.push(format!("{}  FORM {form}", label()));
                             }
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;

@@ -1172,3 +1172,7 @@ fn an_automatic_barrier_inside_a_lane_branch_runs_on_narrow_hardware() {
     }
     eprintln!("ran automatic divergent barriers on hardware (max wave {}): 1, 10, 32, 33 and 64 active lanes", waves.WaveLaneCountMax);
 }
+
+/// Two console lanes per host lane, on this module's programs.
+#[path = "pair_lanes_tests.rs"]
+mod pair_lanes_tests;
