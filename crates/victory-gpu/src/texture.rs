@@ -43,6 +43,10 @@ pub(crate) struct Staging {
     layout: victory_formats::texture::Layout,
     /// Mips per array slice.
     mips: u32,
+    /// The title's levels the host texture leaves out
+    /// (`crate::resource::drop_levels`): host level `m` is title level
+    /// `m + drop`.
+    drop: u32,
     /// The first of them that is uploaded, and the bytes of title memory
     /// read for it and the smaller ones.
     first: u32,
@@ -137,6 +141,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
+    // Host copies with other levels than each other's: filled from title
+    // memory instead (`crate::resource::drop_levels`).
+    if crate::resource::dropped(placed) != crate::resource::dropped(source) {
+        return false;
+    }
     let (Some(to), Some(from)) = (
         crate::resource::host_resource(placed),
         crate::resource::host_resource(source),
@@ -682,6 +691,9 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
 /// placed texture the title may have no memory for the larger ones, and
 /// what lies there is another texture's.
 pub(crate) fn upload_from(list: &HostList, resource: This, texture: &ID3D12Resource, first: u32) {
+    // (`first` is the title's level; a host copy without the title's largest levels,
+    // `crate::resource::drop_levels`, numbers its own from the first it has)
+    let first = first.saturating_sub(crate::resource::dropped(resource));
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1330,7 +1342,7 @@ impl Staging {
             }
             if let Err(e) =
                 self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+                    .detile(tiled, mip + self.drop, slice, linear, pitch, pitch * rows as usize)
             {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
@@ -1643,10 +1655,15 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// for it and the smaller ones, for a texture of `mips` mips a view shows
 /// from `first` on: from `first` only where the layout can end behind the
 /// smaller mips (one 2-D slice: `bytes_from` is the whole layout for any
-/// other), else all of it.
-fn staged_part(layout: &victory_formats::texture::Layout, mips: u32, first: u32) -> (u32, usize) {
-    let first = if first < mips && layout.bytes_from(first) < layout.size { first } else { 0 };
-    (first, layout.bytes_from(first) as usize)
+/// other), else all of it. `mips` and `first` are the host texture's levels; it leaves out
+/// the title's `drop` largest ones (`crate::resource::drop_levels`), whose bytes are not read
+/// either where the layout ends behind them.
+fn staged_part(layout: &victory_formats::texture::Layout, mips: u32, first: u32, drop: u32) -> (u32, usize) {
+    if first < mips && layout.bytes_from(first + drop) < layout.size {
+        return (first, layout.bytes_from(first + drop) as usize);
+    }
+    let size = if drop > 0 { layout.bytes_from(drop) } else { layout.size };
+    (0, size as usize)
 }
 
 /// The staging state of a title texture from mip `first` on, made on first
@@ -1681,7 +1698,8 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
     let host = host()?;
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
-    let (first, size) = staged_part(&layout, u32::from(d.MipLevels), first);
+    let drop = crate::resource::dropped(resource);
+    let (first, size) = staged_part(&layout, u32::from(d.MipLevels), first, drop);
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         u32::from(d.MipLevels)
     } else {
@@ -1722,6 +1740,7 @@ fn staging(resource: This, texture: &ID3D12Resource, first: u32) -> Option<Arc<S
         rows,
         layout,
         mips: u32::from(d.MipLevels),
+        drop,
         first,
         size,
         bytes: total,
@@ -1763,12 +1782,26 @@ mod first_mip_tests {
     #[test]
     fn a_view_of_the_smaller_mips_stages_only_their_memory() {
         let l = layout(1);
-        assert_eq!(super::staged_part(&l, 9, 4), (4, l.bytes_from(4) as usize));
+        assert_eq!(super::staged_part(&l, 9, 4, 0), (4, l.bytes_from(4) as usize));
         assert!(l.bytes_from(4) < l.size);
-        assert_eq!(super::staged_part(&l, 9, 0), (0, l.size as usize));
-        assert_eq!(super::staged_part(&l, 9, 9), (0, l.size as usize), "past the chain");
+        assert_eq!(super::staged_part(&l, 9, 0, 0), (0, l.size as usize));
+        assert_eq!(super::staged_part(&l, 9, 9, 0), (0, l.size as usize), "past the chain");
         let array = layout(2);
-        assert_eq!(super::staged_part(&array, 9, 4), (0, array.size as usize), "slices each hold their chain");
+        assert_eq!(super::staged_part(&array, 9, 4, 0), (0, array.size as usize), "slices each hold their chain");
+    }
+
+    /// A host copy without the title's largest level (`VICTORY_TEXTURE_DROP_MIPS=1`, 8 host
+    /// levels of 9) reads none of that level's bytes: host level 3 is title level 4, and the
+    /// whole host chain is title levels 1 to 8. An array reads all of it, as before.
+    #[test]
+    fn a_host_copy_without_its_largest_level_does_not_read_it() {
+        let l = layout(1);
+        assert_eq!(super::staged_part(&l, 8, 3, 1), (3, l.bytes_from(4) as usize));
+        assert_eq!(super::staged_part(&l, 8, 0, 1), (0, l.bytes_from(1) as usize));
+        assert!(l.bytes_from(1) < l.size);
+        assert_eq!(super::staged_part(&l, 8, 8, 1), (0, l.bytes_from(1) as usize), "past the chain");
+        let array = layout(2);
+        assert_eq!(super::staged_part(&array, 8, 3, 1), (0, array.size as usize));
     }
 
     /// A 2-D view's first mip is its fifth word; other views show all mips.
