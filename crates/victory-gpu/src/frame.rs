@@ -49,11 +49,19 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval");
+    // `VICTORY_FRAME_INTERVAL_US=<us>`: the frame clock ticks this often instead of the title's
+    // interval (the title asks 33,333 us: a 30 fps ceiling). 16667 = 60 fps, 8333 = 120. The title
+    // measures its own frame times, so it follows the faster clock. Unset: the title's interval.
+    let interval = std::env::var("VICTORY_FRAME_INTERVAL_US")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&us| us >= 1000)
+        .map_or(asked, Duration::from_micros);
+    tracing::info!(?interval, ?asked, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
