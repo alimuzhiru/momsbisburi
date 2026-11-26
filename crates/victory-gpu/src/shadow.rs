@@ -244,6 +244,36 @@ pub(crate) fn card_room_kept() -> u64 {
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 
+/// (fps) `VICTORY_DIRTY_LIST=1` (off by default): [`card_dirty`] looks only at the copies
+/// whose flag was set since it last looked ([`FLAGGED`]), not at every copy in the card's
+/// memory; every 128th call walks them all, as before. Run fpsY: the walk (`retain` over
+/// some 5,000 copies, at each of 37 submissions a frame) was 8.5% of the submitting thread.
+pub(crate) fn dirty_list() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_LIST").is_some_and(|v| v == "1"))
+}
+
+/// (fps) The copies whose card flag went up, by address ([`dirty_list`]).
+static FLAGGED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// (fps) The copies in the card's memory by address, for [`FLAGGED`].
+static CARDED_BY: Mutex<Option<std::collections::HashMap<usize, std::sync::Weak<Shadow>>>> = Mutex::new(None);
+
+fn carded_by_insert(shadow: &Arc<Shadow>) {
+    if !dirty_list() {
+        return;
+    }
+    CARDED_BY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(Arc::as_ptr(shadow) as usize, Arc::downgrade(shadow));
+    // A flag set before it was known here.
+    if shadow.card.as_ref().is_some_and(|c| c.flagged.load(Ordering::Acquire)) {
+        FLAGGED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::as_ptr(shadow) as usize);
+    }
+}
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -466,10 +496,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
     let mut uploads: Vec<Uploads> = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
+    let mut visit = |shadow: Arc<Shadow>| {
         // (Neptune) Nothing changed since it was last asked, as for nearly all of the
         // thousands of them at any one submission: no lock taken.
         if shadow.card.as_ref().is_some_and(|c| !c.flagged.swap(false, Ordering::AcqRel)) {
@@ -520,6 +547,33 @@ pub(crate) fn card_dirty(sent_as: u64) -> (Vec<(Arc<Shadow>, Vec<(usize, usize)>
             out.push((shadow, joined(ranges)));
         }
         true
+    };
+    // (fps) Only the flagged ones (`dirty_list`), but all of them now and then.
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    if dirty_list() && CALLS.fetch_add(1, Ordering::Relaxed) % 128 != 0 {
+        let mut ptrs = std::mem::take(&mut *FLAGGED.lock().unwrap_or_else(|e| e.into_inner()));
+        ptrs.sort_unstable();
+        ptrs.dedup();
+        let shadows: Vec<Arc<Shadow>> = {
+            let by = CARDED_BY.lock().unwrap_or_else(|e| e.into_inner());
+            ptrs.iter().filter_map(|p| by.as_ref().and_then(|m| m.get(p)).and_then(|w| w.upgrade())).collect()
+        };
+        for shadow in shadows {
+            visit(shadow);
+        }
+        return (out, uploads);
+    }
+    if dirty_list() {
+        FLAGGED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if let Some(m) = CARDED_BY.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            m.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+    carded.retain(|weak| {
+        let Some(shadow) = weak.upgrade() else {
+            return false;
+        };
+        visit(shadow)
     });
     (out, uploads)
 }
@@ -3652,7 +3706,7 @@ impl Shadow {
         chunks.retain(|c| !(a <= c.0 && c.1 <= b));
         chunks.push((a, b, chunk));
         drop(chunks);
-        card.flagged.store(true, Ordering::Release);
+        self.flag(card);
         n
     }
 
@@ -3704,10 +3758,18 @@ impl Shadow {
                 chunks.push((ca, cb, chunk));
             }
             if !runs.is_empty() {
-                card.flagged.store(true, Ordering::Release);
+                self.flag(card);
             }
         });
         n
+    }
+
+    /// (fps) Sets the card's flag; with [`dirty_list`] the copy goes on [`FLAGGED`] when the
+    /// flag was not set, so [`card_dirty`] looks at it without walking every copy.
+    fn flag(&self, card: &Card) {
+        if !card.flagged.swap(true, Ordering::AcqRel) && dirty_list() {
+            FLAGGED.lock().unwrap_or_else(|e| e.into_inner()).push(std::ptr::from_ref(self) as usize);
+        }
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -3731,7 +3793,7 @@ impl Shadow {
             _ => dirty.push((from, to)),
         }
         drop(dirty);
-        card.flagged.store(true, Ordering::Release);
+        self.flag(card);
     }
 
     /// (Neptune) [`Shadow::card_changed`] for `runs` (offset, bytes; in
@@ -3749,7 +3811,7 @@ impl Shadow {
             }
         }
         drop(dirty);
-        card.flagged.store(true, Ordering::Release);
+        self.flag(card);
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory), the
@@ -4338,6 +4400,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            carded_by_insert(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -4623,6 +4686,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        carded_by_insert(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
