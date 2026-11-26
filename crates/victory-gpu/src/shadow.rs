@@ -103,6 +103,9 @@ struct Card {
     /// upload memory (`crate::windowup`), in the order they were copied, until [`card_dirty`]
     /// takes them for the send.
     chunks: Mutex<Vec<(usize, usize, crate::windowup::Chunk)>>,
+    /// (fps) Transient window with [`window_same`]: the hash of each 4 KiB page (by its
+    /// offset) as last put in a chunk, which the card's side holds or will.
+    same: Mutex<std::collections::HashMap<usize, u64>>,
     /// (Neptune) Whether `dirty` took a range since [`card_dirty`] last looked.
     flagged: std::sync::atomic::AtomicBool,
     /// The card side's bytes as they were when the submission's shaders
@@ -1927,6 +1930,17 @@ pub(crate) fn window_upload() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_WINDOW_UPLOAD").is_some_and(|v| v == "1"))
 }
 
+/// (fps) `VICTORY_WINDOW_SAME=1` (off by default): a transient window's pages that the
+/// write watch calls written but that hold what was last sent ([`Card::same`]) are not
+/// sent again. Run fpsS: of 15 MB a frame sent whole, 97% were as last time.
+pub(crate) fn window_same() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_SAME").is_some_and(|v| v == "1"))
+}
+
+/// (fps) Bytes of transient windows refreshed with [`window_same`], and those sent.
+pub(crate) static WINDOW_SAME: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Transient windows alive, buffers not folded into one, shader writes declared to one.
 pub(crate) static TRANSIENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -2672,6 +2686,10 @@ impl Shadow {
             return false;
         }
         TRANSIENT[2].fetch_add(1, Ordering::Relaxed);
+        // (fps) What the card's side holds is no longer known by the hashes.
+        if let Some(card) = &self.card {
+            card.same.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         if !self.written_said.swap(true, Ordering::Relaxed) {
             tracing::error!(
                 address = format_args!("{address:#x}"),
@@ -3621,6 +3639,9 @@ impl Shadow {
             return 0;
         }
         let n = to - from;
+        if window_same() {
+            return self.copy_to_chunk_same(card, from, to);
+        }
         let Some(chunk) = crate::windowup::alloc(n as u64) else {
             crate::host::fail(format_args!("no upload memory for a window of title memory ({n} bytes)"));
         };
@@ -3632,6 +3653,60 @@ impl Shadow {
         chunks.push((a, b, chunk));
         drop(chunks);
         card.flagged.store(true, Ordering::Release);
+        n
+    }
+
+    /// (fps) [`Shadow::copy_to_chunk`] with [`window_same`]: the title's bytes are read
+    /// into memory of ours and hashed by 4 KiB page; only the runs of pages whose hash is
+    /// not the one last sent go into chunks.
+    fn copy_to_chunk_same(&self, card: &Card, from: usize, to: usize) -> usize {
+        const PAGE4: usize = 4096;
+        let n = to - from;
+        let start = self.start as usize;
+        thread_local! {
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        TITLE.with(|title| {
+            let mut title = title.borrow_mut();
+            title.clear();
+            title.resize(n, 0);
+            crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, n, false);
+            // Runs of changed pages, as offsets into `title`.
+            let mut runs: Vec<(usize, usize)> = Vec::new();
+            {
+                let mut same = card.same.lock().unwrap_or_else(|e| e.into_inner());
+                let mut at = 0;
+                while at < n {
+                    let end = (((from + at) / PAGE4 + 1) * PAGE4 - from).min(n);
+                    let h = crate::newstats::hash(&title[at..end]);
+                    let key = (from + at - start) ^ ((end - at) << 40);
+                    if same.insert(key, h) != Some(h) {
+                        match runs.last_mut() {
+                            Some(r) if r.1 == at => r.1 = end,
+                            _ => runs.push((at, end)),
+                        }
+                    }
+                    at = end;
+                }
+            }
+            WINDOW_SAME[0].fetch_add(n as u64, Ordering::Relaxed);
+            for &(a, b) in &runs {
+                let m = b - a;
+                WINDOW_SAME[1].fetch_add(m as u64, Ordering::Relaxed);
+                let Some(chunk) = crate::windowup::alloc(m as u64) else {
+                    crate::host::fail(format_args!("no upload memory for a window of title memory ({m} bytes)"));
+                };
+                // SAFETY: `m` bytes into a chunk of at least that many.
+                unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(a), chunk.ptr(), m) };
+                let (ca, cb) = (from + a - start, from + b - start);
+                let mut chunks = card.chunks.lock().unwrap_or_else(|e| e.into_inner());
+                chunks.retain(|c| !(ca <= c.0 && c.1 <= cb));
+                chunks.push((ca, cb, chunk));
+            }
+            if !runs.is_empty() {
+                card.flagged.store(true, Ordering::Release);
+            }
+        });
         n
     }
 
@@ -4232,6 +4307,7 @@ fn lookup_tables(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 let card = Card {
                     staging: Some(buffer),
                     chunks: Mutex::default(),
+                    same: Mutex::default(),
                     flagged: std::sync::atomic::AtomicBool::new(true),
                     before: Mutex::default(),
                     dirty: Mutex::default(),
@@ -4491,6 +4567,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let card = Card {
             staging: None,
             chunks: Mutex::default(),
+                    same: Mutex::default(),
             flagged: std::sync::atomic::AtomicBool::new(true),
             before: Mutex::default(),
             dirty: Mutex::default(),
@@ -4509,6 +4586,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 let card = Card {
                     staging: Some(buffer),
                     chunks: Mutex::default(),
+                    same: Mutex::default(),
                     flagged: std::sync::atomic::AtomicBool::new(true),
                     before: Mutex::default(),
                     dirty: Mutex::default(),

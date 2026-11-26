@@ -8539,10 +8539,12 @@ impl Meter {
             let p = [0, 1, 2, 3].map(|i| PRELUDES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             tracing::info!(
                 "preludes per frame (fps): {:.1}, with {:.0} state transitions, {:.0} records clamped ahead, {:.1} twin copies; \
-                 batched (VICTORY_AHEAD_BATCH): {:.1} dispatches for {:.0} records",
+                 batched (VICTORY_AHEAD_BATCH): {:.1} dispatches for {:.0} records; windows (VICTORY_WINDOW_SAME): {:.1} MB refreshed, {:.1} MB sent",
                 p[0], p[1], p[2], p[3],
                 crate::indirect::AHEAD_BATCH[0].swap(0, Ordering::Relaxed) as f64 / frames,
-                crate::indirect::AHEAD_BATCH[1].swap(0, Ordering::Relaxed) as f64 / frames
+                crate::indirect::AHEAD_BATCH[1].swap(0, Ordering::Relaxed) as f64 / frames,
+                crate::shadow::WINDOW_SAME[0].swap(0, Ordering::Relaxed) as f64 / frames / 1048576.0,
+                crate::shadow::WINDOW_SAME[1].swap(0, Ordering::Relaxed) as f64 / frames / 1048576.0
             );
         }
         if crate::draw::passes_ahead() {

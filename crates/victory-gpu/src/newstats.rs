@@ -32,7 +32,7 @@ static BYTES: [[AtomicU64; 2]; 6] = [const { [const { AtomicU64::new(0) }; 2] };
 /// Block address -> hash of its bytes when last copied.
 static SEEN: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
 
-fn hash(block: &[u8]) -> u64 {
+pub(crate) fn hash(block: &[u8]) -> u64 {
     let mut h = [0x9e37_79b9_7f4a_7c15u64, 0x6a09_e667_f3bc_c909, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b];
     let words = block.chunks_exact(32);
     let rest = words.remainder();
