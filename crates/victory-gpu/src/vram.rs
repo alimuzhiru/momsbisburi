@@ -719,6 +719,19 @@ pub(crate) fn log(memory: Option<[[u64; 4]; 2]>) {
         (shared[1].saturating_sub(total[PC])) as f64 / (1u64 << 20) as f64,
         PRIORITIZED.load(Relaxed),
     );
+    {
+        let c = crate::resource::COMPACTED.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>();
+        tracing::info!(
+            "card memory census, texture blocks: {:.0} MB, of them free or resting {:.0} MB; compaction (VICTORY_POOL_COMPACT) since the start:              {} looks, {} blocks drained, {} textures let go ({:.0} MB), {} drained blocks gone",
+            mb(crate::pool::block_bytes()),
+            mb(crate::pool::texture_room()),
+            c[0],
+            c[1],
+            c[2],
+            mb(c[3]),
+            crate::pool::drained()
+        );
+    }
     crate::resource::idle_census_line();
     crate::shadow::card_idle_census_line();
 }

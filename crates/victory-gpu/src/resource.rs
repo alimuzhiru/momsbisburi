@@ -2361,6 +2361,11 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // (The table's lock goes first: the compaction takes it again.)
+    drop(all);
+    if compact_on() {
+        compact(memory);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -4951,4 +4956,147 @@ pub(crate) fn idle_census_line() {
         row(&mb[1][0]),
         row(&mb[1][1]),
     );
+}
+
+/// Whether the blocks of textures are emptied on purpose
+/// (`VICTORY_POOL_COMPACT=1`; off by default).
+///
+/// A block of textures (`crate::pool`, 64 MiB) goes only once no texture
+/// lies in it. The sweep ([`let_go_idle`]) lets go of single textures, and
+/// the holes they leave count as room for new textures ([`room`] weighs the
+/// card's use less `crate::pool::texture_room`) but are the card's memory all
+/// the same: in run vramP1 (census) the blocks held 5,568 MB while the
+/// textures in them came to 3,000-4,700 MB, and the card stood at its budget
+/// with some 500 MB moved out to the PC's memory. With the switch, while the
+/// blocks' free part is more than an eighth of them and the card is near its
+/// line, the blocks whose every texture the sweep could let go (the title
+/// fills it, nothing but its title texture holds it, nothing asked for it
+/// for two seconds) are drained: those textures go (they are made again and
+/// uploaded from title memory at their next use, as any the sweep takes),
+/// no new piece is cut from the block, and it goes once empty. No texture a
+/// list or a descriptor slot holds is touched.
+#[cfg(windows)]
+fn compact_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_COMPACT").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: compaction looks, blocks drained, textures let go and
+/// their bytes ([`compact`]).
+#[cfg(windows)]
+pub(crate) static COMPACTED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// [`compact_on`]'s work, at most once a second, before a submission.
+#[cfg(windows)]
+fn compact(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const IDLE_MS: u64 = 2_000;
+    const IDLE_FRAMES: u64 = 4;
+    const BLOCK: u64 = 64 << 20;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 1000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return;
+    };
+    let pool = crate::pool::block_bytes();
+    let free = crate::pool::texture_room();
+    // Near the line: within a twentieth of the budget under it.
+    if pool == 0 || free < (256 << 20).max(pool / 8) || used + budget / 20 < room_line(budget) {
+        return;
+    }
+    COMPACTED[0].fetch_add(1, Relaxed);
+    // Each block's pieces: all, and those the sweep could let go.
+    let blocks = crate::pool::blocks_free();
+    let mut held: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            continue;
+        };
+        let Some((block, len)) = crate::pool::piece_of(&host.texture) else {
+            continue;
+        };
+        let entry = held.entry(block).or_default();
+        entry.0 += len;
+        let used_at = r.host.used.load(Relaxed);
+        let free_to_go = host.filled
+            && used_at != 0
+            && fills(&r.desc)
+            && crate::host::long_ago(used_at, IDLE_MS, IDLE_FRAMES)
+            && !crate::texture::host_wrote(at)
+            && std::sync::Arc::strong_count(host) == 1
+            && crate::host::references(&host.texture) == 1;
+        if free_to_go {
+            entry.1 += len;
+            candidates.push((block, at));
+        }
+    }
+    // Blocks that can empty, the least held first, for the free part over
+    // a sixteenth of the blocks.
+    let want = free.saturating_sub((128 << 20).max(pool / 16));
+    let mut can: Vec<(u64, usize)> = blocks
+        .iter()
+        .filter(|&&(_, _, draining)| !draining)
+        .filter_map(|&(i, _, _)| {
+            let (all, go) = held.get(&i).copied().unwrap_or((0, 0));
+            (all > 0 && go == all && all <= BLOCK / 2).then_some((all, i))
+        })
+        .collect();
+    can.sort_unstable();
+    let mut gain = 0u64;
+    let mut picked = Vec::new();
+    for (all, i) in can {
+        if gain >= want {
+            break;
+        }
+        gain += BLOCK - all.min(BLOCK);
+        picked.push(i);
+    }
+    if picked.is_empty() {
+        return;
+    }
+    crate::pool::drain(&picked, 10_000);
+    let picked: std::collections::HashSet<usize> = picked.into_iter().collect();
+    let (mut went, mut bytes) = (0u64, 0u64);
+    for (block, at) in candidates {
+        if !picked.contains(&block) {
+            continue;
+        }
+        // SAFETY: as in `let_go_idle` (the table's lock is held).
+        let r = unsafe { &*(at as *const Resource) };
+        let gone = {
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let idle = made.as_ref().is_some_and(|(host, _)| {
+                crate::host::long_ago(r.host.used.load(Relaxed), IDLE_MS, IDLE_FRAMES)
+                    && std::sync::Arc::strong_count(host) == 1
+                    && crate::host::references(&host.texture) == 1
+            });
+            if idle {
+                crate::texture::unstage(at as This);
+                r.host.wanted.store(u32::MAX, Relaxed);
+                made.take()
+            } else {
+                None
+            }
+        };
+        if let Some((host, _)) = gone {
+            r.host.gone.store(true, Relaxed);
+            KINDS[2].fetch_add(1, Relaxed);
+            KINDS[3].fetch_add(host.bytes, Relaxed);
+            went += 1;
+            bytes += host.bytes;
+            crate::host::retire(host);
+        }
+    }
+    COMPACTED[1].fetch_add(picked.len() as u64, Relaxed);
+    COMPACTED[2].fetch_add(went, Relaxed);
+    COMPACTED[3].fetch_add(bytes, Relaxed);
 }
