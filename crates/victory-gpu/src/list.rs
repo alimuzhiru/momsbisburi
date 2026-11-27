@@ -309,7 +309,9 @@ static IDLE: std::sync::Mutex<([Vec<Idle>; SIZE_CLASSES], u64)> =
 /// the title's lists in turn and kept the biggest's memory, the driver's
 /// write-combined blocks of 64 and 32 MB, 8 to 12 GB committed (runs
 /// recoff3, memB0: not the upload buffers, run recon3).
-/// `VICTORY_LIST_SIZED=0`: one pile, the last in first out, as before.
+/// `VICTORY_LIST_SIZED=1` turns it on; off by default: in run memD1 the
+/// driver's write-combined blocks stayed as they were (12.1 GB against
+/// 12.3 in memB0).
 #[cfg(windows)]
 const SIZE_CLASSES: usize = 8;
 
@@ -321,7 +323,7 @@ fn size_class(calls: u64) -> usize {
 #[cfg(windows)]
 fn sized() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_SIZED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_SIZED").is_some_and(|v| v == "1"))
 }
 
 /// The idle host lists of every class.
