@@ -206,8 +206,24 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// What the raise keeps of the light the title's resolve left
+/// (`VICTORY_AMBIENT_TITLE_COLOUR`). Without rays that light is the sky's
+/// outdoors and, in blocks of tiles, what the probes' memory held; on
+/// foliage it comes out red and blue with little green (runs foxplay3,
+/// foxtint-amb0 2026-11-27: magenta and violet leaves, purple palms, where
+/// the old builds and `VICTORY_AMBIENT=constant:..` show them green).
+/// - unset or `0`: its brightness only, in the estimate's colour: the
+///   estimate raised to it, up to `most` times as bright (the fix).
+/// - `1`: its colour too, as before: each channel the larger of the two
+///   (purple light stayed purple, and a purple and a green source made
+///   magenta).
+fn title_colour() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_TITLE_COLOUR").is_some_and(|v| v == "1"))
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -217,6 +233,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float title_colour;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -461,12 +478,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : was;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    // Its brightness in the estimate's colour (`title_colour`: its own
+    // colour too, channel by channel).
+    float lit = dot(found, LUMA);
+    float3 now = title_colour > 0.0 || lit <= 1e-6
+        ? max(was, found)
+        : found * max(1.0, dot(was, LUMA) / lit);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -706,7 +729,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 13];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -716,6 +739,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = if title_colour() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -723,7 +747,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -839,6 +863,54 @@ mod tests {
         }
         // Where the title's light is above the estimate nothing changes.
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+    fn luma(c: [f32; 3]) -> f32 {
+        c.iter().zip(LUMA).map(|(c, l)| c * l).sum()
+    }
+
+    /// The raise's last step as the shader has it: the title's light `was`
+    /// bounded by `most` times the estimate `found`, then combined with it.
+    fn raised(found: [f32; 3], was: [f32; 3], most: f32, title_colour: bool) -> [f32; 3] {
+        let top = (luma(found) * most).max(1e-6);
+        let was = was.map(|c| c * (top / luma(was).max(1e-6)).min(1.0));
+        let lit = luma(found);
+        if title_colour || lit <= 1e-6 {
+            [0, 1, 2].map(|i| was[i].max(found[i]))
+        } else {
+            found.map(|c| c * (luma(was) / lit).max(1.0))
+        }
+    }
+
+    /// Hue as the share of each channel.
+    fn hue(c: [f32; 3]) -> [f32; 3] {
+        let sum: f32 = c.iter().sum();
+        c.map(|v| v / sum)
+    }
+
+    /// Purple light the title left (red and blue, little green) on foliage
+    /// whose estimate is green: before, the channels' maxima made it
+    /// magenta; now it keeps the estimate's colour, as bright as the
+    /// title's light within `most`.
+    #[test]
+    fn the_titles_light_lends_its_brightness_not_its_colour() {
+        let found = [0.10f32, 0.16, 0.08];
+        // Brighter than the estimate (luma 0.40 against 0.14), within `most`.
+        let purple = [0.90f32, 0.15, 1.35];
+        let old = raised(found, purple, 4.0, true);
+        assert!(old[0] > old[1] && old[2] > old[1], "before: magenta {old:?}");
+        let new = raised(found, purple, 4.0, false);
+        for (a, b) in hue(new).iter().zip(hue(found)) {
+            assert!((a - b).abs() < 1e-5, "the estimate's colour: {new:?}");
+        }
+        assert!((luma(new) - luma(purple)).abs() < 1e-5, "the title's brightness");
+        // No darker than the estimate, and at most `most` times as bright.
+        assert_eq!(raised(found, [0.0; 3], 4.0, false), found);
+        assert_eq!(raised(found, [0.30, 0.05, 0.45], 4.0, false), found, "dimmer: the estimate");
+        let bright = raised(found, [9.0, 1.0, 9.0], 4.0, false);
+        assert!((luma(bright) - 4.0 * luma(found)).abs() < 1e-5);
     }
 
     /// The passes compile with the system's compiler and the host takes them.
