@@ -122,6 +122,13 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// Something that gives the process's allocator's free memory back to the
+/// system, called when the PC's memory runs low (the app's, with mimalloc).
+#[cfg(windows)]
+pub fn on_host_memory_pressure(hook: fn()) {
+    residency::on_pressure(hook);
+}
+
 /// What the frame is at (`copystat::phase`), for the sampling profiler.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub fn frame_phase() -> u32 {

@@ -285,6 +285,17 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // With mimalloc: what it holds free goes back to the system when the
+    // PC's memory runs low.
+    #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]
+    victory_hle::on_host_memory_pressure(|| {
+        unsafe extern "C" {
+            fn mi_collect(force: bool);
+        }
+        // SAFETY: mimalloc's own call (linked with the allocator), which
+        // frees what it holds unused; any thread may make it.
+        unsafe { mi_collect(true) }
+    });
     // The profiler alone (no phases: those come from the diagnostics).
     #[cfg(all(windows, feature = "profile", not(feature = "diagnostics")))]
     victory_loader::profile_on_schedule(|| 0);
