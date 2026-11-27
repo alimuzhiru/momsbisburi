@@ -697,7 +697,7 @@ pub(crate) fn note_wait(object: &ID3D12Pageable, us: u64) {
         let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
             desc.Width
         } else {
-            crate::host::host().map_or(0, |h| unsafe { h.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes)
+            crate::host::made_host().map_or(0, |h| unsafe { h.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes)
         };
         (kind_of(props.as_ref(), Some(&desc)), props.as_ref().map_or(CARD, place_of), bytes)
     } else if let Ok(h) = object.cast::<ID3D12Heap>() {
