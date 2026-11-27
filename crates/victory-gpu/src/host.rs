@@ -86,6 +86,8 @@ enum Retired {
     Any(Box<dyn std::any::Any>),
     /// What a descriptor slot showed: 20,000 a frame, without a box each.
     Resource(ID3D12Resource),
+    /// An upload a list gave back, for its shelf ([`crate::reuse`]).
+    Reuse(crate::reuse::Back),
 }
 // SAFETY: what is retired is D3D12 objects (free-threaded) and the
 // reference-counted wrappers holding them, dropped once.
@@ -332,7 +334,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 /// Times, microseconds and the longest of [`mapped`].
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// [`MAPPED`]'s count and microseconds.
+pub(crate) fn mapped_counts() -> [u64; 2] {
+    [MAPPED[0].load(Ordering::Relaxed), MAPPED[1].load(Ordering::Relaxed)]
+}
+
+/// [`RESIDENT`]'s count and microseconds.
+pub(crate) fn resident_counts() -> [u64; 2] {
+    [RESIDENT[0].load(Ordering::Relaxed), RESIDENT[1].load(Ordering::Relaxed)]
+}
+
 /// New memory (made with [`not_resident`]) is resident when this returns.
+#[track_caller]
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
@@ -342,6 +355,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    crate::reuse::resident_by(std::panic::Location::caller(), us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -462,6 +476,7 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    crate::reuse::tick();
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -501,6 +516,19 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
     RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
+/// [`retire`] for an upload a list gave back: on its shelf
+/// ([`crate::reuse::shelve`]) once every submission running now has
+/// finished, instead of freed.
+pub(crate) fn retire_reuse(back: crate::reuse::Back) {
+    let queued = crate::queue::queued();
+    let started = STARTED.load(Ordering::Acquire) + queued;
+    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
+        crate::reuse::shelve(back);
+        return;
+    }
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Reuse(back)));
+}
+
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
 /// is reset, about two frames: the device losses of the night of 2026-11-25
@@ -528,7 +556,11 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    drop(done);
+    for (_, retired) in done {
+        if let Retired::Reuse(back) = retired {
+            crate::reuse::shelve(back);
+        }
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -2385,6 +2417,9 @@ struct Deferred {
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
+    /// Those of `uploads` that go back on a shelf when the list is reset
+    /// ([`crate::reuse`]).
+    reusable: Vec<crate::reuse::Back>,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -2450,6 +2485,12 @@ impl Drop for Deferred {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        // The list's own references first: a buffer goes on its shelf only
+        // if nothing else holds it.
+        self.uploads.clear();
+        for back in std::mem::take(&mut self.reusable) {
+            retire_reuse(back);
+        }
     }
 }
 
@@ -7322,12 +7363,18 @@ impl HostList {
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// One buffer per copy, off a shelf of its size ([`crate::reuse`]) and
+    /// back on it once the list has run and is reset; possibly larger than
+    /// asked for, and holding what its last list left.
+    #[track_caller]
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let kind = if card_steps::stage() > 1 { crate::reuse::Kind::Shared } else { crate::reuse::Kind::Upload };
+        let (buffer, data, back) = crate::reuse::take(host, kind, size)?;
         name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let mut deferred = self.deferred();
+        deferred.hold_upload(buffer.clone(), size);
+        deferred.reusable.extend(back);
         Some((buffer, data))
     }
 
@@ -7355,9 +7402,11 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
+            let (buffer, data, back) = crate::reuse::take(host, crate::reuse::Kind::Upload, len)?;
             name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            let mut deferred = self.deferred();
+            deferred.hold_upload(buffer.clone(), len);
+            deferred.reusable.extend(back);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
@@ -9175,7 +9224,9 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _making = crate::reuse::Making::begin(crate::reuse::UPLOAD);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10347,7 +10398,9 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _making = crate::reuse::Making::begin(crate::reuse::SHARED);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10431,10 +10484,12 @@ impl Host {
     /// A buffer in the card's own memory that the CPU maps, shaders read and
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
+    #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         if !self.mapped_card_memory() {
             return None;
         }
+        let _making = crate::reuse::Making::begin(crate::reuse::CARD_MAPPED);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10490,7 +10545,9 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let _making = crate::reuse::Making::begin(crate::reuse::UNORDERED);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
