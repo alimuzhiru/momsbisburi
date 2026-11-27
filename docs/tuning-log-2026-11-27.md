@@ -41,6 +41,8 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 | r6-B | quality -SeriesS | — | 20.2 / **25.7** / 26.9 | 38.9 | 30.4 | 5.3 | foxhound-20261128-020738.log |
 | r6-C-gap1024 | quality -SeriesS | VICTORY_AHEAD_GAP_KB = '1024' | 19.8 / **26** / 27.2 | 38.5 | 29.8 | 6.1 | foxhound-20261128-021616.log |
 | r6-D-gap256 | quality -SeriesS | VICTORY_AHEAD_GAP_KB = '256' | 19.5 / **25.2** / 26.6 | 39.6 | 30.9 | 6.9 | foxhound-20261128-022458.log |
+| r7-B-mimalloc | quality -SeriesS | — | 20.4 / **27.7** / 28.9 | 36.2 | 27.3 | 8.1 | foxhound-20261128-041935.log |
+| r7-C-noalloc | quality -SeriesS | — | 20.3 / **26.1** / 26.9 | 38.4 | 29.6 | 6.6 | foxhound-20261128-042811.log |
 
 ## Decisions and notes
 
@@ -69,3 +71,4 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 - Profiler build fixed (samples only our threads); profile captured: Series S quality 24.9 fps, submit worked 38.9 ms; sent for analysis (round 6).
 - Round 6 (sharded retire queue, prejoin never waited on, sized step lists) on Series S quality: 25.7 fps, worked 37.6 ms (vs 38.4 / 38.9), the slots 0.9 ms (was 2.0) -> kept. Profile analysis: fps-state/prof-analysis.md (refresh end-of-batch waits 2.8 ms, GetWriteWatch kernel 3.6 ms, D3D12 runtime/driver ~6.7 ms, allocator ~3.7 ms).
 - VICTORY_AHEAD_GAP_KB (default 8192): 1024 -> 26.0 fps, worked 37.3, write-watch asking 4.1 -> 3.5 ms; 256 -> 25.2 fps, worked 38.3 (no better). 1024 set in the launcher (marginal, consistent kernel-time drop).
+- Round 7 (mimalloc global allocator, submit thread waits awake 150 us at batch ends, prelude resets every 8) on Series S quality: 27.7 fps, worked 34.8 ms, frame 36.2 ms (from 26.0 / 37.3). Same code without mimalloc: 26.1 fps / 37.1 ms -> the allocator is ~1.6 fps of it. One 'host memory pressure' warning with mimalloc (available commit ~4 GB), none without; RAM use to watch.
