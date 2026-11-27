@@ -6,6 +6,7 @@ This branch is foxhound plus these fixes:
 - **Water.** The wave64 loop fix (with a per-thread loop limit, so it cannot hang the GPU) removes the dark tiles, slabs and blocks on the water: 0 of 86 water screenshots with patches in testing, against 53 of 85 before.
 - **Green foliage.** The indirect-light stand-in takes only the brightness of the title's leftover light, not its colour, so leaves are no longer pink or purple.
 - **HUD size.** At the 1440p output the interface keeps the console's proportions (`VICTORY_UI_FOLLOWS_OUTPUT=1`, on by default in the launcher); before it was 1.5x too big.
+- **Natural eyes.** Indoors, reflections take the light around them instead of the sky, so eyes and glasses no longer glow lilac.
 - **No white window.** The game never presents to a console window (Windows Terminal), which left whole runs white.
 - **Less RAM.** `VICTORY_TRIM_MAPPED` keeps the driver's shader-cache files out of RAM.
 - **Shader translation.** Translation and warm do the biggest jobs first.
