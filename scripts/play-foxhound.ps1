@@ -49,6 +49,10 @@ $settings = @{
     # without (2026-11-27, RTX 5060 Ti). It does not remove the one-frame black or stretched parts of
     # characters in cutscenes: denser screenshot sampling later found them with it, and with VICTORY_RELAY=1.
     VICTORY_FETCH_CHECK = '1'
+    # Room on the card: 2 GB kept for render targets and textures held to 85 % of the budget. Without it the
+    # card sat at ~95 % of its 14.7 GB budget on a 16 GB RTX 5060 Ti and "no room for new" textures came up;
+    # with it the boat scene's median went 18.8 -> 21.7 / 21.8 fps (two runs) and "preparing" 43 -> 36 ms.
+    VICTORY_CARD_ROOM_FOR_TARGETS_MB = '2048'; VICTORY_TEXTURE_ROOM_PERCENT = '85'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: pool with no blocks made ahead, 16 ms a pass, no catch-up, levels not on demand (sharp)
