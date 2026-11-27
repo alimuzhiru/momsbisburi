@@ -1309,6 +1309,56 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     }
 }
 
+/// For the memory line, once a minute: of the newest 100,000 shapes of
+/// placed views, how many are of buffers and of textures, and for each word
+/// (u: the unordered flag, r0..r13 the resource description, d0..d13 the
+/// view's words without the address) how many distinct values it has; then
+/// the newest three shapes. Says which words make new shapes.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn shape_spread() -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < LAST.load(Relaxed) + 60_000 {
+        return None;
+    }
+    LAST.store(now, Relaxed);
+    let views = views_read();
+    let tail = &views.shapes[views.shapes.len().saturating_sub(100_000)..];
+    let buffers = tail.iter().filter(|s| s.1[0] == 1).count();
+    let mut spread = Vec::new();
+    for kind in [true, false] {
+        let mut sets: Vec<std::collections::HashSet<u32>> = vec![Default::default(); 29];
+        for s in tail.iter().filter(|s| (s.1[0] == 1) == kind) {
+            sets[0].insert(u32::from(s.0));
+            for k in 0..14 {
+                sets[1 + k].insert(s.1[k]);
+                sets[15 + k].insert(s.2[k]);
+            }
+        }
+        let words: Vec<String> = sets
+            .iter()
+            .enumerate()
+            .filter(|(_, set)| set.len() > 1)
+            .map(|(k, set)| {
+                let name = if k == 0 { "u".to_string() } else if k < 15 { format!("r{}", k - 1) } else { format!("d{}", k - 15) };
+                format!("{name}:{}", set.len())
+            })
+            .collect();
+        spread.push(format!("{}: {}", if kind { "buffers" } else { "textures" }, words.join(" ")));
+    }
+    let newest: Vec<String> = tail.iter().rev().take(3).map(|s| format!("{s:08x?}")).collect();
+    Some(format!(
+        "shapes of placed views: {} in all; of the newest {}: {} of buffers, {} of textures; distinct values by word: {}; newest: {}",
+        views.shapes.len(),
+        tail.len(),
+        buffers,
+        tail.len() - buffers,
+        spread.join("; "),
+        newest.join(" | ")
+    ))
+}
+
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
