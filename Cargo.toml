@@ -77,3 +77,9 @@ debug = "line-tables-only"
 # kept in its own folder so it does not evict the plain release build.
 [profile.diag]
 inherits = "release"
+
+# The release build with the sampling profiler and nothing else of the
+# diagnostics (`cargo build --profile prof -p victory --features profile`),
+# in its own folder: timings as the release build's.
+[profile.prof]
+inherits = "release"
