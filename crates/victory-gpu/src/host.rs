@@ -472,6 +472,19 @@ pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
 }
 
+/// What something let go now waits for, as [`retire`] counts it: the
+/// submissions begun and those the title made that the host has not begun.
+pub(crate) fn retire_mark() -> u64 {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued()
+}
+
+/// Whether what was let go at `mark` ([`retire_mark`]) would have been
+/// dropped by now ([`bury`]): every submission that could name it has
+/// finished, [`bury_lag`] more as well.
+pub(crate) fn buried(mark: u64) -> bool {
+    FINISHED.load(Ordering::Acquire).saturating_sub(bury_lag()) >= mark
+}
+
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
