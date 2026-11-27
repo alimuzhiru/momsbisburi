@@ -700,6 +700,79 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     }
 }
 
+/// [`unwind_into`] for the sampling profiler, which walks threads it has
+/// suspended anywhere: it stops at a return address outside `modules`
+/// (image ranges, sorted by start), at a frame whose function keeps its
+/// frame in a register that does not point into the stack, and where the
+/// stack pointer does not move up, instead of letting the unwinder read
+/// what is not there (run 20261128-014404 faulted in it at the profile's
+/// start). Allocates nothing when `frames` has room for `MAX_FRAMES`.
+pub(crate) fn unwind_checked(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, modules: &[(usize, usize)]) {
+    let inside = |pc: u64| {
+        let pc = pc as usize;
+        let i = modules.partition_point(|m| m.0 <= pc);
+        i > 0 && pc < modules[i - 1].1
+    };
+    let on_stack = |at: u64| (at as usize) >= low && (at as usize) < high;
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp;
+        if !inside(context.Rip) || !on_stack(rsp) || rsp as usize + 8 > high {
+            break;
+        }
+        let mut image = 0;
+        // SAFETY: `Rip` lies in a loaded image: its own function table.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            // SAFETY: `rsp` is inside this thread's stack.
+            context.Rip = unsafe { (rsp as *const u64).read() };
+            context.Rsp += 8;
+        } else {
+            // The frame register, if the function has one (UNWIND_INFO's
+            // fourth byte, low nibble): the unwinder reads the stack through
+            // it, so it must point into the stack.
+            // SAFETY: the entry's unwind data lies in its image.
+            let frame_register = unsafe {
+                let unwind = (*entry).Anonymous.UnwindData as usize;
+                *((image as usize + unwind + 3) as *const u8) & 0xf
+            };
+            let through = match frame_register {
+                0 => None,
+                1 => Some(context.Rcx),
+                2 => Some(context.Rdx),
+                3 => Some(context.Rbx),
+                4 => Some(context.Rsp),
+                5 => Some(context.Rbp),
+                6 => Some(context.Rsi),
+                7 => Some(context.Rdi),
+                8 => Some(context.R8),
+                9 => Some(context.R9),
+                10 => Some(context.R10),
+                11 => Some(context.R11),
+                12 => Some(context.R12),
+                13 => Some(context.R13),
+                14 => Some(context.R14),
+                _ => Some(context.R15),
+            };
+            if through.is_some_and(|at| !on_stack(at)) {
+                break;
+            }
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`; the context is our copy,
+            // its stack and frame pointers checked above.
+            unsafe {
+                RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, entry, context, &mut data, &mut frame, null_mut())
+            };
+        }
+        if context.Rip == 0 || context.Rsp <= rsp {
+            break;
+        }
+        frames.push(context.Rip);
+    }
+}
+
 /// `module+rva`, or the bare address.
 pub fn locate(address: usize) -> String {
     module_of(address).unwrap_or_else(|| format!("{address:#x}"))
