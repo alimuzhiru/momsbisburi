@@ -465,6 +465,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+/// Pipelines made since the last call, their ms translating and in the host
+/// (summed over the workers), and how many the driver compiled.
+#[cfg(windows)]
+pub(crate) fn take_make_times() -> (u64, f64, f64, u64) {
+    make::take_times()
+}
+
 /// Draws and dispatches asked of pipelines left out on purpose since the last
 /// call (ray-tracing passes without the structure builder).
 #[cfg(windows)]

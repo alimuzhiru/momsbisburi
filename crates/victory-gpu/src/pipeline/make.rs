@@ -161,8 +161,16 @@ impl Pending {
     fn make(&self) {
         self.made.get_or_init(|| {
             let began = Instant::now();
+            // The translations first (from the cache on disk, or made now),
+            // so that the time of each part is known.
+            for s in &self.shaders {
+                let _ = s.translated();
+            }
+            let translated = began.elapsed();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
-            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            let all = began.elapsed();
+            super::library::note_time(&self.key, all.as_millis() as u64);
+            TIMES.add(translated, all - translated);
             made
         });
         let (lock, done) = &DONE;
@@ -204,6 +212,46 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 pub(crate) fn hashes(p: &Pending) -> String {
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
+}
+
+/// What making pipelines took since the last frame line: how many, the
+/// time translating, the time in the host (the library or the driver), and
+/// how many took the host over 50 ms (a compile, not the driver's cache).
+struct Times {
+    count: AtomicU64,
+    translate_us: AtomicU64,
+    host_us: AtomicU64,
+    compiled: AtomicU64,
+}
+
+impl Times {
+    fn add(&self, translated: Duration, host: Duration) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.translate_us.fetch_add(translated.as_micros() as u64, Ordering::Relaxed);
+        self.host_us.fetch_add(host.as_micros() as u64, Ordering::Relaxed);
+        if host > Duration::from_millis(50) {
+            self.compiled.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+static TIMES: Times = Times {
+    count: AtomicU64::new(0),
+    translate_us: AtomicU64::new(0),
+    host_us: AtomicU64::new(0),
+    compiled: AtomicU64::new(0),
+};
+
+/// For the frame line: pipelines made since the last call, their time
+/// translating and in the host (ms, summed over the workers), and how many
+/// were compiled (over 50 ms in the host).
+pub(crate) fn take_times() -> (u64, f64, f64, u64) {
+    (
+        TIMES.count.swap(0, Ordering::Relaxed),
+        TIMES.translate_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
+        TIMES.host_us.swap(0, Ordering::Relaxed) as f64 / 1e3,
+        TIMES.compiled.swap(0, Ordering::Relaxed),
+    )
 }
 
 /// Signalled whenever a worker has made a pipeline.

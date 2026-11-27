@@ -1,18 +1,20 @@
 //! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
-//! processes of their own: a compiler that crashes or hangs costs one pipeline.
+//! processes of their own, one at a time with threads (the driver keeps on
+//! disk what one process makes at a time): a compiler that crashes or hangs
+//! costs its process's unfinished pipelines a second try, one by one.
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use victory_hle::known_pipelines as known;
 
-/// Pipelines a process makes before another takes its place: the compiler's
+/// Pipelines a process makes per thread before another takes its place: the compiler's
 /// and the translations' memory goes with it.
 const AT_ONCE: usize = 40;
 /// A pipeline that takes longer is taken for one the compiler hangs on.
@@ -26,10 +28,17 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(
+    jobs: Option<usize>,
+    limit: Option<usize>,
+    again: bool,
+    used: bool,
+    these: Option<String>,
+    threads: Option<usize>,
+) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
-        return make(&dir, &these);
+        return make(&dir, &these, threads.unwrap_or(1));
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -68,55 +77,58 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, one process at a time with {jobs} threads",
         keys.len(),
         done.len(),
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
-    let next = AtomicUsize::new(0);
+    // One process at a time, its `jobs` threads making pipelines at once:
+    // the driver keeps on disk what one process makes, not what several
+    // make at once (`known::make`).
+    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE * jobs).collect();
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
     // (Read back by the runs: these are made beside the others, not before.)
     let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
-                    while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
-                            }
-                            let mut state = lock(&state);
-                            state.0.push(ms);
-                            state.1 += usize::from(!there);
-                            let count = state.0.len();
-                            if count % 1000 == 0 {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                            }
-                            drop(state);
-                            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
-                        });
-                        rest = &rest[made.min(rest.len())..];
-                        match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-                                lock(&state).2 += 1;
-                                rest = after;
-                            }
-                            _ => break,
-                        }
-                    }
-                }
-            });
+    let each = |n: usize, ms: f64, there: bool| {
+        if ms >= SLOW_MS {
+            let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
         }
-    });
+        let mut state = lock(&state);
+        state.0.push(ms);
+        state.1 += usize::from(!there);
+        let count = state.0.len();
+        if count % 1000 == 0 {
+            println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+        }
+        drop(state);
+        let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+    };
+    for chunk in chunks {
+        let mut rest: Vec<usize> = chunk.to_vec();
+        // After a process ended badly: one thread, in order, until the one
+        // it ends at is found; then all of them again.
+        let mut threads = jobs;
+        while !rest.is_empty() {
+            let (made, ended) = child(&rest, threads, &each);
+            rest.retain(|n| !made.contains(n));
+            let Some(why) = ended else { break };
+            if threads > 1 {
+                threads = 1;
+                continue;
+            }
+            if let Some((&n, after)) = rest.split_first() {
+                // The one it was at.
+                println!("pipeline {n} {}: {why}", keys[n]);
+                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                lock(&state).2 += 1;
+                rest = after.to_vec();
+            }
+            threads = jobs;
+        }
+    }
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -165,26 +177,28 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Has a process make `these`; how many it made, and how it ended if not well.
-fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
+/// Has a process make `these` with `threads` threads; those it made, and
+/// how it ended if not well.
+fn child(these: &[usize], threads: usize, each: &impl Fn(usize, f64, bool)) -> (HashSet<usize>, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
-            .args(["warm", "--these", &list.join(",")])
+            .args(["warm", "--threads", &threads.to_string(), "--these", &list.join(",")])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
-    let Ok(mut process) = spawned else { return (these.len(), None) };
-    let Some(out) = process.stdout.take() else { return (these.len(), None) };
+    let all = || these.iter().copied().collect();
+    let Ok(mut process) = spawned else { return (all(), None) };
+    let Some(out) = process.stdout.take() else { return (all(), None) };
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
-    let mut made = 0;
+    let mut made = HashSet::new();
     std::thread::scope(|s| {
         s.spawn(|| {
             while !over.load(Ordering::Relaxed) {
@@ -203,7 +217,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
                 && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
                 && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
             {
-                made += 1;
+                made.insert(n);
                 each(n, ms, there == "1");
             }
         }
@@ -212,7 +226,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
-        return (these.len(), None);
+        return (all(), None);
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
@@ -223,12 +237,13 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
 }
 
 /// What such a process does.
-fn make(dir: &Path, these: &str) -> Result<()> {
+fn make(dir: &Path, these: &str, threads: usize) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
-    let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    let out = Mutex::new(std::io::stdout());
+    known::make(dir, &these, threads, |n, came| {
+        let mut out = lock(&out);
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
@@ -239,7 +254,7 @@ fn make(dir: &Path, these: &str) -> Result<()> {
         }
     });
     // Without what a run's end does (nothing to save, the host's threads).
-    let _ = out.flush();
+    let _ = lock(&out).flush();
     std::process::exit(0)
 }
 

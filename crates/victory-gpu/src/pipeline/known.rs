@@ -236,7 +236,7 @@ pub fn note_samplers(dir: &Path) -> usize {
     let mut places = Vec::new();
     walk_shaders(dir, |_, _, at, len| places.push((at, len)));
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
-    let mut seen = HashSet::new();
+    let mut seen = std::collections::BTreeMap::new();
     for (at, len) in places {
         let mut bytes = vec![0; len as usize];
         if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut bytes).is_err() {
@@ -260,22 +260,45 @@ pub fn note_samplers(dir: &Path) -> usize {
                 ..Default::default()
             })
             .collect();
-        for d in &descs {
-            seen.insert((d.Filter.0, d.AddressU.0, d.AddressV.0, d.AddressW.0, d.MipLODBias.to_bits(), d.MaxAnisotropy, d.ComparisonFunc.0, d.BorderColor.0, d.MinLOD.to_bits(), d.MaxLOD.to_bits()));
+        for d in descs {
+            let key = (
+                d.Filter.0,
+                d.AddressU.0,
+                d.AddressV.0,
+                d.AddressW.0,
+                d.MipLODBias.to_bits(),
+                d.MaxAnisotropy,
+                d.ComparisonFunc.0,
+                d.BorderColor.0,
+                d.MinLOD.to_bits(),
+                d.MaxLOD.to_bits(),
+            );
+            seen.entry(key).or_insert(d);
         }
-        super::samplers::ensure(&host.device, &descs);
     }
-    seen.len()
+    // In the order of the states themselves: the same list from the same
+    // states, whichever shaders were met first.
+    let all: Vec<D3D12_STATIC_SAMPLER_DESC> = seen.values().copied().collect();
+    super::samplers::ensure(&host.device, &all);
+    all.len()
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and
-/// lets each go again: the driver's cache on disk keeps them. `each` is told
-/// the number before, and what came of it after: milliseconds and whether
-/// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+/// lets each go again: the driver's cache on disk keeps them. `threads`
+/// make them at once, each taking the next of `which` in turn. `each` is
+/// told the number before, and what came of it after: milliseconds and
+/// whether there is one.
+///
+/// Threads, not processes: the driver writes its cache on disk from one
+/// process of a program at a time. Measured (`victory warm --these`, two
+/// sets of 60 pipelines made in two processes at once, then each again
+/// alone): the set of one came back from the cache (1 of 60 compiled
+/// again), the other's was compiled again as if never made (20 of 60, as
+/// many as the first time). The warm's 16 processes at once kept about one
+/// in 16 of what they made.
+pub fn make(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Option<(f64, bool)>) + Sync) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -283,22 +306,30 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
-    let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
-    for n in which {
-        let Some(entry) = entries.get(n) else { continue };
-        each(*n, None);
-        let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
-    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads.clamp(1, 64).min(which.len().max(1)) {
+            s.spawn(|| {
+                let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+                let mut read = |hash: &[u8; 32]| {
+                    let &(_, at, len) = places.get(hash)?;
+                    let mut bytes = vec![0; len as usize];
+                    file.seek(SeekFrom::Start(at)).ok()?;
+                    file.read_exact(&mut bytes).ok()?;
+                    Some(bytes)
+                };
+                while let Some(n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                    let Some(entry) = entries.get(n) else { continue };
+                    each(*n, None);
+                    let began = std::time::Instant::now();
+                    let made = parse(entry, &mut read)
+                        .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+                        .is_some();
+                    each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+                }
+            });
+        }
+    });
 }
 
 #[allow(clippy::type_complexity)]

@@ -9670,6 +9670,16 @@ impl Meter {
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed)
             );
+            let (made, translate_ms, host_ms, compiled) = crate::pipeline::take_make_times();
+            if made > 0 {
+                tracing::info!(
+                    made,
+                    compiled,
+                    translate_ms = format!("{translate_ms:.0}"),
+                    host_ms = format!("{host_ms:.0}"),
+                    "host pipelines made since the last line (compiled: over 50 ms in the host, not from the driver's cache)"
+                );
+            }
             #[cfg(feature = "diagnostics")]
             {
                 let put = [0, 1, 2, 3].map(|i| crate::shadow::PUT[i].swap(0, Ordering::Relaxed) as f64 / frames);
