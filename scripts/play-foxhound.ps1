@@ -65,7 +65,8 @@ $settings = @{
     VICTORY_TRIM_MAPPED = '2'
 }
 if (-not $SeriesS) {
-    if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
+    # 1440: the interface at the console's proportions too (it is laid out for the 4K output otherwise: 1.5x too big)
+    if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1'; $settings.VICTORY_UI_FOLLOWS_OUTPUT = '1' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
 if ($Dlss -ne 'off') {
