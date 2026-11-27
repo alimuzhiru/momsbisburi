@@ -49,7 +49,13 @@ pub(super) const ASK_WAIT: usize = 20;
 pub(super) const ASK_TIME: usize = 21;
 /// `VICTORY_SEND_WIDE`: pieces of runs copied on the threads.
 pub(super) const SEND_PIECES: usize = 22;
-const N: usize = 23;
+/// `VICTORY_SLOTS_BESIDE`: submissions whose slots were written beside the
+/// preparing, and the wait for them (ns).
+pub(super) const SLOTS_BESIDE: usize = 23;
+pub(super) const SLOTS_WAIT: usize = 24;
+/// `VICTORY_CARD_ONE_SEND`: lists sent with the submission's.
+pub(super) const ONE_SEND: usize = 25;
+const N: usize = 26;
 
 static FINE: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -64,6 +70,9 @@ pub(super) fn since(i: usize, started: std::time::Instant) {
 
 /// The line, per frame.
 pub(super) fn line(frames: f64) {
+    static WIDE_BEFORE: AtomicU64 = AtomicU64::new(0);
+    let wide_now = crate::shadow::CARD_DIRTY_WIDE.load(Relaxed);
+    let dirty_wide = wide_now.saturating_sub(WIDE_BEFORE.swap(wide_now, Relaxed)) as f64;
     let v: [f64; N] = std::array::from_fn(|i| FINE[i].swap(0, Relaxed) as f64 / frames);
     let ms = |i: usize| v[i] / 1e6;
     tracing::info!(
@@ -72,7 +81,9 @@ pub(super) fn line(frames: f64) {
          memory {:.2} ms: what changed {:.2}, taken out {:.2} ({:.0} pieces on the threads, VICTORY_SEND_WIDE), the list {:.2}; \
          copies at their place told {:.2} ms; refreshes in front {:.2} ms as long as they took, on all threads {:.2} ms finding \
          {:.0} copy nothing, {:.2} ms doing {:.0}, {:.2} ms bringing {:.0} textures up to date; the asking beside the planning \
-         (VICTORY_ASK_BESIDE): {:.1} used, {:.1} made again, {:.2} ms waited for, {:.2} ms on its thread",
+         (VICTORY_ASK_BESIDE): {:.1} used, {:.1} made again, {:.2} ms waited for, {:.2} ms on its thread; slots written beside \
+         (VICTORY_SLOTS_BESIDE) {:.1}, {:.2} ms waited for; lists bringing what changed up sent with the submission's \
+         (VICTORY_CARD_ONE_SEND) {:.1}; what changed taken on the threads (VICTORY_CARD_DIRTY_WIDE) {:.1}",
         ms(STEPS_WALK),
         ms(STEPS_TAKE),
         ms(STEPS_SLOTS),
@@ -96,5 +107,9 @@ pub(super) fn line(frames: f64) {
         v[ASK_AGAIN],
         ms(ASK_WAIT),
         ms(ASK_TIME),
+        v[SLOTS_BESIDE],
+        ms(SLOTS_WAIT),
+        v[ONE_SEND],
+        dirty_wide / frames,
     );
 }

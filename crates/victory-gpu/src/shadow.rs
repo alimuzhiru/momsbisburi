@@ -675,36 +675,66 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    for weak in touched {
-        let Some(shadow) = weak.upgrade() else {
-            continue;
-        };
-        let ranges = shadow
-            .card
-            .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
-            .map(|c| {
-                let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
-                    let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
-                    sent.forget(fetched);
-                    sent.note_joined(sent_as, ranges.clone());
-                }
-                ranges
-            })
-            .unwrap_or_default();
-        if !ranges.is_empty() {
-            out.push((shadow, ranges));
+    if dirty_wide() && touched.len() >= DIRTY_WIDE_FEW {
+        // Each copy on its own (its locks, its ranges), several at a time;
+        // the order of the copies kept.
+        let touched = Arc::new(touched);
+        let slots: Arc<Vec<Mutex<Option<(Arc<Shadow>, Vec<(usize, usize)>)>>>> =
+            Arc::new((0..touched.len()).map(|_| Mutex::new(None)).collect());
+        {
+            let (touched, slots) = (touched.clone(), slots.clone());
+            wide_each(touched.len(), move |i| {
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = dirty_of(&touched[i], sent_as, fetched);
+            });
         }
+        CARD_DIRTY_WIDE.fetch_add(1, Ordering::Relaxed);
+        return slots.iter().filter_map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take()).collect();
     }
-    out
+    touched.iter().filter_map(|weak| dirty_of(weak, sent_as, fetched)).collect()
 }
+
+/// [`card_dirty`] of one copy: what changed on its CPU side since the last
+/// send, taken, joined and noted as sent with `sent_as` (with the relay).
+fn dirty_of(weak: &std::sync::Weak<Shadow>, sent_as: u64, fetched: u64) -> Option<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let shadow = weak.upgrade()?;
+    let ranges = shadow
+        .card
+        .as_ref()
+        .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+        .map(|c| {
+            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let ranges = joined(std::mem::take(&mut *dirty));
+            if relay() {
+                let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
+                sent.forget(fetched);
+                sent.note_joined(sent_as, ranges.clone());
+            }
+            ranges
+        })
+        .unwrap_or_default();
+    (!ranges.is_empty()).then_some((shadow, ranges))
+}
+
+/// Whether [`card_dirty`] takes each copy's ranges on the kept threads
+/// (`VICTORY_CARD_DIRTY_WIDE=0`: one after the other on the submitting
+/// thread, as before): 4.2 ms a frame of the submitting thread
+/// (foxhound-20261127-213229, "what changed"), the joining (a sort) and
+/// noting of some 190,000 ranges, each copy's under its own locks and
+/// apart from every other's.
+fn dirty_wide() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_DIRTY_WIDE").is_none_or(|v| v != "0"))
+}
+
+/// Below this many copies touched, [`card_dirty`] stays on one thread.
+const DIRTY_WIDE_FEW: usize = 8;
+
+/// Submissions whose [`card_dirty`] went wide, since the start.
+pub(crate) static CARD_DIRTY_WIDE: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostics (`crate::host::upcheck`, nothing in the air): copies whose
 /// pages the write watch and the guards hold for unchanged since they were
@@ -1548,9 +1578,17 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: `VICTORY_WIDE_THREADS` (1 to 16),
+/// else a quarter of the logical processors, 2 to 6. The submission's
+/// refreshes in front of its steps took 9.6 ms a frame for 37.8 ms of work
+/// on all threads (foxhound-20261127-213229): with 6 kept and this one, the
+/// number to try against.
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let default = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
+        std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(default, |n| n.clamp(1, 16))
+    })
 }
 
 fn workers() -> &'static Workers {

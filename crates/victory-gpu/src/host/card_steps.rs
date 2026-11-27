@@ -620,9 +620,85 @@ pub(super) struct Taken {
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
+    /// With [`slots_beside`]: the slots being written meanwhile.
+    slots: SlotsBeside,
+}
+
+/// Whether the descriptor slots that the steps done on the card make show
+/// the buffer between (some 5,000 a frame, 2.4 ms of the submitting thread
+/// in foxhound-20261127-213229) are written on a thread of ours while the
+/// submission goes on preparing, and waited for before the heaps' records
+/// are waited for and the lists are sent (`VICTORY_SLOTS_BESIDE=1`; off by
+/// default).
+///
+/// Nothing of ours writes those slots in between: the CPU leaves the fills
+/// whose slots these are to the card, and a submission plans its steps
+/// only after the one before it was sent. What can come in between is
+/// what could before: the round of the heaps' records begun as the
+/// submission took the lock, and the title's own descriptor writes, which
+/// run beside the planning already; now beside the refreshes too.
+fn slots_beside() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SLOTS_BESIDE"))
+}
+
+/// A job for the thread that writes slots beside the preparing.
+type SlotJob = Box<dyn FnOnce() + Send>;
+
+fn slot_writer() -> &'static Mutex<std::sync::mpsc::Sender<SlotJob>> {
+    static WRITER: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<SlotJob>>> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SlotJob>();
+        let _ = std::thread::Builder::new().name("victory-slots-beside".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        Mutex::new(tx)
+    })
+}
+
+/// Slots being written by [`slot_writer`]'s thread: waited for in
+/// [`Taken::slots_written`], or when dropped.
+#[derive(Default)]
+struct SlotsBeside(Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+
+impl SlotsBeside {
+    fn wait(&self) {
+        let rx = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(rx) = rx {
+            let started = std::time::Instant::now();
+            let _ = rx.recv();
+            super::fine::since(super::fine::SLOTS_WAIT, started);
+        }
+    }
+}
+
+impl Drop for SlotsBeside {
+    fn drop(&mut self) {
+        self.wait();
+    }
+}
+
+/// Writes `slots` (heap, index, address, bytes) to show `between`, on
+/// `parts` threads, a slot always on the same one, in the steps' order.
+fn write_slots(slots: &[(usize, u32, u64, u32)], between: &ID3D12Resource, parts: usize) {
+    crate::land::each_under(parts, &|part| {
+        for &(heap, index, gpu, len) in slots {
+            if index as usize / 4 % parts == part {
+                // (A heap that is gone: nothing can read the slot.)
+                crate::descriptor::constant_slot(heap, index, between, gpu, len);
+            }
+        }
+    });
 }
 
 impl Taken {
+    /// The slots it makes show its buffer are written ([`slots_beside`]).
+    pub(super) fn slots_written(&self) {
+        self.slots.wait();
+    }
+
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
     }
@@ -849,16 +925,30 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
         let slots = std::time::Instant::now();
-        crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                }
+        let to_write: Vec<(usize, u32, u64, u32)> = ops
+            .iter()
+            .filter_map(|op| match op.to {
+                To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                _ => None,
+            })
+            .collect();
+        let beside = SlotsBeside::default();
+        if slots_beside() && !to_write.is_empty() {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let between = own.between.clone();
+            let job: SlotJob = Box::new(move || {
+                write_slots(&to_write, &between, parts);
+                let _ = tx.send(());
+            });
+            // (Done here if the thread is gone.)
+            if let Err(back) = slot_writer().lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+                (back.0)();
             }
-        });
+            *beside.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+            super::fine::add(super::fine::SLOTS_BESIDE, 1);
+        } else {
+            write_slots(&to_write, &own.between, parts);
+        }
         super::fine::since(super::fine::STEPS_SLOTS, slots);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
@@ -871,6 +961,7 @@ impl Host {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
+            slots: beside,
         }))
     }
 
