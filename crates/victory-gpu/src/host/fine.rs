@@ -82,6 +82,11 @@ pub(super) fn line(frames: f64) {
     static WIDE_BEFORE: AtomicU64 = AtomicU64::new(0);
     let wide_now = crate::shadow::CARD_DIRTY_WIDE.load(Relaxed);
     let dirty_wide = wide_now.saturating_sub(WIDE_BEFORE.swap(wide_now, Relaxed)) as f64;
+    static AWAKE_BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    let awake: [f64; 2] = std::array::from_fn(|i| {
+        let now = crate::shadow::WAITED_AWAKE[i].load(Relaxed);
+        now.saturating_sub(AWAKE_BEFORE[i].swap(now, Relaxed)) as f64
+    });
     static BUSY_BEFORE: AtomicU64 = AtomicU64::new(0);
     let busy_now = crate::shadow::CARD_DIRTY_BUSY.load(Relaxed);
     let busy = busy_now.saturating_sub(BUSY_BEFORE.swap(busy_now, Relaxed)) as f64;
@@ -103,7 +108,8 @@ pub(super) fn line(frames: f64) {
          (VICTORY_CARD_ONE_SEND) {:.1}; what changed taken on the threads (VICTORY_CARD_DIRTY_WIDE) {:.1}; choosing in parts: \
          what the steps do and the plan {:.2} ms, what holds their bytes {:.2}, the list {:.2}; refreshes in front {:.1} times, {:.1} \
          of them on this thread alone (VICTORY_REFRESH_INLINE); what changed joined beside (VICTORY_CARD_PREJOIN) in {:.1} copies, \
-         {:.0} ranges, {:.2} ms on its thread; copies whose ranges another thread held, taken last {:.1}",
+         {:.0} ranges, {:.2} ms on its thread; copies whose ranges another thread held, taken last {:.1}; waits for the kept \
+         threads' last pieces made awake (VICTORY_WIDE_WAIT_US) {:.1}, {:.1} of them ending awake",
         ms(STEPS_WALK),
         ms(STEPS_TAKE),
         ms(STEPS_SLOTS),
@@ -140,5 +146,7 @@ pub(super) fn line(frames: f64) {
         prejoined[1] / frames,
         prejoined[2] / 1000.0 / frames,
         busy / frames,
+        awake[0] / frames,
+        awake[1] / frames,
     );
 }
