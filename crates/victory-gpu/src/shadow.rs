@@ -134,6 +134,9 @@ struct Card {
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// The 64 KiB pieces (as [`pieces_of`] counts them) shaders were ever
+    /// declared to write, a bit each ([`written_words`]).
+    shaded: RwLock<Vec<u64>>,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -2268,6 +2271,31 @@ fn send_changed() -> bool {
     })
 }
 
+/// Whether a page of a copy in the card's memory that shaders were ever
+/// declared to write ([`Card::shaded`]) goes up by the dwords title memory
+/// changed when a refresh takes it again, as [`send_changed`] has every
+/// page (`VICTORY_WRITTEN_WORDS`, on by default; `0`: whole, as before).
+///
+/// Sent whole, such a page put the CPU side's bytes over all the card held
+/// there, and the CPU side holds what shaders wrote only as of the last
+/// fetch that was merged: a flight's write that came later (a piece fetched
+/// on the copy queue while the next flight was at it, a write the fetch
+/// skipped, one through a view nobody declared, one left on the card by
+/// `VICTORY_WC_NO_BACK`) went back to an older value for as long as no
+/// shader wrote it again: skinned vertices black or stretched for a frame.
+/// By the words the title changed, the card keeps the rest. Pieces no shader
+/// was declared to write go up as before (the card holds the CPU side's
+/// bytes there), and so does a page never taken.
+pub(crate) fn written_words() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITTEN_WORDS").is_none_or(|v| v != "0"))
+}
+
+/// Since the last frame-rate line: bytes of pages shaders were declared to
+/// write that a refresh took by their words ([`written_words`]), and the
+/// bytes of them that went up.
+pub(crate) static WRITTEN_WORDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Since the last frame-rate line, of pages taken into copies in the
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
@@ -3233,6 +3261,9 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            // (What they write stays on the card: the CPU side never holds it.)
+            let (from, to) = self.inside(address as usize, len as usize);
+            self.shaded(from, to);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -3290,6 +3321,8 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            let (from, to) = self.inside(address, len);
+            self.shaded(from, to);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3893,8 +3926,14 @@ impl Shadow {
                 for &(r, m) in &runs {
                     held[r..r + m].copy_from_slice(&title[r..r + m]);
                 }
+                // Only the runs go up: the rest of the page is what a
+                // flight in the air may be writing, newer on the card than
+                // here, and is left as the card has it. (Noted whole, it
+                // was counted as older values sent up.)
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at, &was, held);
+                    for &(r, m) in &runs {
+                        crate::host::upcheck::note(self.id, at + r, &was[r..r + m], &held[r..r + m]);
+                    }
                 }
                 return Ok(Some(runs));
             }
@@ -4256,20 +4295,51 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
+            // Taken before, where shaders were declared to write: by the
+            // words that changed ([`written_words`]); the rest as before.
+            if known {
+                let start = self.start as usize;
+                for (a, b, shaded) in self.shaded_parts(from - start, to - start) {
+                    if shaded {
+                        let sent = self.take_changed(start + a, start + b, false);
+                        WRITTEN_WORDS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                        WRITTEN_WORDS[1].fetch_add(sent as u64, Ordering::Relaxed);
+                    } else {
+                        self.take_whole(start + a, start + b, known);
+                    }
+                }
+                return to - from;
+            }
+            return self.take_whole(from, to, known);
+        };
+        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        self.take_changed(from, to, whole);
+        to - from
+    }
+
+    /// [`Shadow::take`] of `[from, to)` whole, as it is without
+    /// [`send_changed`].
+    fn take_whole(&self, from: usize, to: usize, known: bool) -> usize {
+        if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
+            return self.take_landed(from, to);
+        }
+        self.copy(from, to)
+    }
+
+    /// [`Shadow::take`] of `[from, to)` (title addresses, in the buffer)
+    /// into a copy in the card's memory by the dwords title memory holds
+    /// another value of than the CPU's side (`whole`: all of it). Returns
+    /// the bytes to go up.
+    fn take_changed(&self, from: usize, to: usize, whole: bool) -> usize {
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
-        let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
-            }
-            return self.copy(from, to);
-        };
-        let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
+            let mut sent = 0;
             let mut at = from;
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
@@ -4282,25 +4352,76 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] } else { word_runs(at, title, held) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                // What goes up is the runs, and only those are looked at.
                 if let Some(was) = was {
-                    crate::host::upcheck::note(self.id, at - start, &was, held);
+                    for &(a, len) in &runs {
+                        crate::host::upcheck::note(self.id, at - start + a, &was[a..a + len], &held[a..a + len]);
+                    }
                 }
+                let bytes: usize = runs.iter().map(|r| r.1).sum();
+                sent += bytes;
                 SEND[0].fetch_add(n as u64, Ordering::Relaxed);
                 if runs.is_empty() {
                     SEND[1].fetch_add(n as u64, Ordering::Relaxed);
                 }
-                SEND[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
+                SEND[2].fetch_add(bytes as u64, Ordering::Relaxed);
                 SEND[3].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 at += n;
             }
-        });
-        to - from
+            sent
+        })
+    }
+
+    /// Offsets `[from, to)` of the copy cut where [`Card::shaded`] changes:
+    /// each part, and whether shaders were declared to write its pieces.
+    /// One part, not shaded, if none was.
+    fn shaded_parts(&self, from: usize, to: usize) -> Vec<(usize, usize, bool)> {
+        let bits = self.card.as_ref().map(|c| c.shaded.read().unwrap_or_else(|e| e.into_inner()));
+        let Some(bits) = bits.filter(|b| !b.is_empty() && from < to) else {
+            return vec![(from, to, false)];
+        };
+        let start = self.start as usize;
+        let mut parts: Vec<(usize, usize, bool)> = Vec::new();
+        for piece in self.pieces(from, to) {
+            let (lo, hi) = piece_at(start, self.len as usize, piece);
+            let (lo, hi) = (lo.max(from), hi.min(to));
+            let shaded = bits.get(piece / 64).is_some_and(|w| w >> (piece % 64) & 1 != 0);
+            match parts.last_mut() {
+                Some(last) if last.2 == shaded && last.1 == lo => last.1 = hi,
+                _ => parts.push((lo, hi, shaded)),
+            }
+        }
+        parts
+    }
+
+    /// Shaders may write offsets `[from, to)` of a copy in the card's memory:
+    /// its pieces are noted in [`Card::shaded`] ([`written_words`]).
+    fn shaded(&self, from: usize, to: usize) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if from >= to || !written_words() {
+            return;
+        }
+        let pieces = self.pieces(from, to);
+        let has = |bits: &[u64]| pieces.clone().all(|p| bits.get(p / 64).is_some_and(|w| w >> (p % 64) & 1 != 0));
+        // (Dispatches declare the same ranges over and over.)
+        if has(&card.shaded.read().unwrap_or_else(|e| e.into_inner())) {
+            return;
+        }
+        let mut bits = card.shaded.write().unwrap_or_else(|e| e.into_inner());
+        if bits.len() < pieces.end.div_ceil(64) {
+            bits.resize(pieces.end.div_ceil(64), 0);
+        }
+        for p in pieces {
+            bits[p / 64] |= 1 << (p % 64);
+        }
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
@@ -4667,6 +4788,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                shaded: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
@@ -4824,6 +4946,7 @@ mod land_tests {
             sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                shaded: Default::default(),
             size: len as u64,
         });
         Some(shadow)
@@ -5269,6 +5392,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                shaded: Default::default(),
                     size,
                 };
                 (on_card, Some(card))
@@ -5498,6 +5622,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         touched: Default::default(),
         me: std::sync::OnceLock::new(),
+        shaded: Default::default(),
         size: len,
     });
     let shadow = Arc::new(shadow);
@@ -5588,6 +5713,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 touched: Default::default(),
                 me: std::sync::OnceLock::new(),
+                shaded: Default::default(),
                 size: len,
             };
             (on_card, Some(card))

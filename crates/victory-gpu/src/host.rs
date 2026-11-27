@@ -3847,6 +3847,17 @@ fn late_line(frames: f64) {
             bytes / (1 << 20) as f64
         );
     }
+    if crate::shadow::written_words() {
+        let [taken, sent] = [0, 1].map(|i| crate::shadow::WRITTEN_WORDS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+        if taken > 0.0 {
+            tracing::info!(
+                "pages shaders wrote, taken again by the words title memory changed per frame (VICTORY_WRITTEN_WORDS): {:.2} MB, \
+                 {:.3} MB of them went up",
+                taken / (1 << 20) as f64,
+                sent / (1 << 20) as f64
+            );
+        }
+    }
 }
 
 pub(crate) mod aside;
@@ -11319,6 +11330,55 @@ mod refresh_tests {
         }
         // SAFETY: as above.
         assert_eq!(unsafe { data.add(2 * PAGE + 129).read() }, 9);
+    }
+
+    /// Of a copy in the card's memory, a page taken before in a piece that
+    /// shaders were declared to write goes up by the dwords title memory
+    /// changed (`VICTORY_WRITTEN_WORDS`): what the card holds of the rest,
+    /// which shaders may have written since the CPU's side last learned it,
+    /// stays. Pieces no shader was declared to write, and pages never taken,
+    /// go up whole as before.
+    #[test]
+    fn pages_shaders_wrote_go_up_by_their_changed_words() {
+        let region = title(4 * PAGE, true);
+        let data = memory(4 * PAGE);
+        let copy = Shadow::unbacked(region as u64, data, (4 * PAGE) as u64, true);
+        // Never taken: whole, though declared.
+        copy.writing(region + 3 * PAGE + 64, 128);
+        copy.copy_back_done(&[(region + 3 * PAGE + 64, region + 3 * PAGE + 192)]);
+        copy.update(region, 4 * PAGE);
+        assert_eq!(copy.take_dirty(), [(0, 4 * PAGE)], "never taken: all of it");
+        // Shaders write a range that ends inside the second page; it landed.
+        copy.writing(region + PAGE - 256, 1024);
+        copy.copy_back_done(&[(region + PAGE - 256, region + PAGE + 768)]);
+        // SAFETY: the test's own memory.
+        unsafe {
+            ((region + PAGE + 8000) as *mut u32).write_volatile(5);
+            ((region + 2 * PAGE + 8000) as *mut u32).write_volatile(5);
+            ((region + 3 * PAGE + 4) as *mut u32).write_volatile(6);
+            // A byte of a dword: the dword goes.
+            ((region + 3 * PAGE + 4097) as *mut u8).write_volatile(7);
+        }
+        copy.update(region, 4 * PAGE);
+        let sent = copy.take_dirty();
+        let changed = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
+        if crate::shadow::written_words() || changed {
+            // (With `VICTORY_SEND_CHANGED` every page so.)
+            let other = if changed { (2 * PAGE + 8000, 2 * PAGE + 8004) } else { (2 * PAGE, 3 * PAGE) };
+            assert_eq!(sent, [(PAGE + 8000, PAGE + 8004), other, (3 * PAGE + 4, 3 * PAGE + 8), (3 * PAGE + 4096, 3 * PAGE + 4100)]);
+        } else {
+            assert_eq!(sent, [(PAGE, 4 * PAGE)]);
+        }
+        // The CPU's side took what title memory holds either way.
+        // SAFETY: as above.
+        unsafe {
+            assert_eq!(data.add(PAGE + 8000).cast::<u32>().read_unaligned(), 5);
+            assert_eq!(data.add(2 * PAGE + 8000).cast::<u32>().read_unaligned(), 5);
+            assert_eq!(data.add(3 * PAGE + 4097).read(), 7);
+        }
+        // Nothing written: nothing goes.
+        copy.update(region, 4 * PAGE);
+        assert_eq!(copy.take_dirty(), []);
     }
 
     /// The refreshes of a frame as run record-1 had them: 30 submissions, the
