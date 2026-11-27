@@ -592,7 +592,7 @@ fn run(game: HWND, adapter: Option<IDXGIAdapter3>) {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), SRV(t0, visibility=SHADER_VISIBILITY_PIXEL)"
+#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0), visibility=SHADER_VISIBILITY_PIXEL)"
 cbuffer Place : register(b0) { uint left; uint top; uint width; uint linear_out; };
 ByteAddressBuffer pixels : register(t0);
 [RootSignature(RS)]
@@ -612,9 +612,17 @@ float4 ps(float4 at : SV_Position) : SV_Target {
 }
 "#;
 
-/// The panel's draw pass for one back-buffer format.
+/// Views of the panel's pixels: a ring, one per set of [`Buffers`] made.
+const VIEWS: u32 = 8;
+
+/// The panel's draw pass for one back-buffer format. The pixels are read through a raw view in a
+/// descriptor table, which bounds-checks every read (a root view does not: reads past a buffer
+/// through one hung the card).
 struct Pass {
     root: ID3D12RootSignature,
+    views: ID3D12DescriptorHeap,
+    step: u32,
+    next: u32,
     pipelines: Vec<(DXGI_FORMAT, ID3D12PipelineState)>,
     vs: Vec<u8>,
     ps: Vec<u8>,
@@ -627,7 +635,38 @@ impl Pass {
         let ps = crate::host::compile(SOURCE, s!("ps"), s!("ps_5_1"))?;
         // SAFETY: the root signature inside the vertex shader's code.
         let root = unsafe { host.device.CreateRootSignature(0, &vs[..])? };
-        Ok(Pass { root, pipelines: Vec::new(), vs, ps })
+        // SAFETY: plain creation.
+        let (views, step) = unsafe {
+            let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            (views, host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV))
+        };
+        Ok(Pass { root, views, step, next: 0, pipelines: Vec::new(), vs, ps })
+    }
+
+    /// Writes a raw view of `card` (`bytes` long) into the next slot of the ring; its slot.
+    fn view(&mut self, host: &crate::host::Host, card: &ID3D12Resource, bytes: u64) -> u32 {
+        let slot = self.next % VIEWS;
+        self.next += 1;
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: (bytes / 4) as u32, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+            },
+        };
+        // SAFETY: a live buffer and a slot of our heap no frame in the air reads (a view is
+        // written once per set of buffers, and those are made a few times in a run at most).
+        unsafe {
+            let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.views.GetCPUDescriptorHandleForHeapStart().ptr + (slot * self.step) as usize };
+            host.device.CreateShaderResourceView(card, Some(&desc), at);
+        }
+        slot
     }
 
     fn pipeline(&mut self, host: &crate::host::Host, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
@@ -688,6 +727,8 @@ const UPLOADS: usize = 4;
 /// The panel's pixels: upload buffers and the copy in the card's memory the draw reads.
 struct Buffers {
     bytes: u64,
+    /// Its view's slot in [`Pass::views`] (none yet).
+    view: Option<u32>,
     uploads: Vec<(ID3D12Resource, *mut u8)>,
     card: ID3D12Resource,
     turn: usize,
@@ -712,7 +753,7 @@ impl Buffers {
         unsafe {
             host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut card).ok()?;
         }
-        Some(Buffers { bytes, uploads, card: card?, turn: 0 })
+        Some(Buffers { bytes, view: None, uploads, card: card?, turn: 0 })
     }
 }
 
@@ -781,7 +822,9 @@ impl Painter {
             return;
         }
         self.update(host);
-        let (Some((w, h, m)), Some(b)) = (self.shown, &self.buffers) else { return };
+        if self.shown.is_none() || self.buffers.is_none() {
+            return;
+        }
         if self.pass.is_none() {
             match Pass::new(host) {
                 Ok(pass) => self.pass = Some(pass),
@@ -792,11 +835,12 @@ impl Painter {
                 }
             }
         }
-        let Some(pass) = &mut self.pass else { return };
+        let (Some((w, h, m)), Some(b), Some(pass)) = (self.shown, &mut self.buffers, &mut self.pass) else { return };
         let Some(pipeline) = pass.pipeline(host, format) else {
             self.failed = true;
             return;
         };
+        let slot = *b.view.get_or_insert_with(|| pass.view(host, &b.card, b.bytes));
         // Not the title's: the frame recorder leaves it out.
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
@@ -830,8 +874,9 @@ impl Painter {
             l.OMSetRenderTargets(1, Some(&rtv), false, None);
             l.SetGraphicsRootSignature(&pass.root);
             l.SetPipelineState(&pipeline);
+            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
             l.SetGraphicsRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.SetGraphicsRootShaderResourceView(1, b.card.GetGPUVirtualAddress());
+            l.SetGraphicsRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.views.GetGPUDescriptorHandleForHeapStart().ptr + u64::from(slot * pass.step) });
             l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             l.RSSetViewports(&[D3D12_VIEWPORT { Width: width as f32, Height: height as f32, MaxDepth: 1.0, ..Default::default() }]);
             l.RSSetScissorRects(&[windows::Win32::Foundation::RECT { left: m as i32, top: m as i32, right: right as i32, bottom: bottom as i32 }]);
