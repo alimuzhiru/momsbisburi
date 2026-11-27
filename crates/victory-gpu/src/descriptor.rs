@@ -1097,7 +1097,7 @@ type Fast = std::hash::BuildHasherDefault<crate::host::AddressHash>;
 /// twenty (run memB0), never let go. A new pair now costs some 24 bytes.
 struct Shapes {
     halves: Vec<[u32; 14]>,
-    half_index: std::collections::HashMap<[u32; 14], u32, Fast>,
+    half_index: std::collections::HashMap<Half, u32, Fast>,
     /// Each shape: unordered flag (bit 63), resource half (bits 32..63),
     /// view half (bits 0..31).
     pairs: Vec<u64>,
@@ -1120,8 +1120,8 @@ impl Shapes {
 
     /// The number of a known shape.
     fn known(&self, shape: &Shape) -> Option<u32> {
-        let resource = *self.half_index.get(&shape.1)?;
-        let view = *self.half_index.get(&shape.2)?;
+        let resource = *self.half_index.get(&Half(shape.1))?;
+        let view = *self.half_index.get(&Half(shape.2))?;
         self.pair_index.get(&pair(shape.0, resource, view)).copied()
     }
 
@@ -1133,12 +1133,12 @@ impl Shapes {
     }
 
     fn half(&mut self, words: [u32; 14]) -> u32 {
-        if let Some(&i) = self.half_index.get(&words) {
+        if let Some(&i) = self.half_index.get(&Half(words)) {
             return i;
         }
         let i = self.halves.len() as u32;
         self.halves.push(words);
-        self.half_index.insert(words, i);
+        self.half_index.insert(Half(words), i);
         i
     }
 
@@ -1164,6 +1164,20 @@ impl Shapes {
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn bytes(&self) -> u64 {
         (self.halves.capacity() * 56 + self.half_index.capacity() * 61 + self.pairs.capacity() * 8 + self.pair_index.capacity() * 13) as u64
+    }
+}
+
+/// A half of a shape as a key: hashed seven 64-bit words at a time (the
+/// array's own hash goes byte by byte through [`Fast`]'s hasher, 56 rounds;
+/// every placed view the title writes looks its two halves up).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Half([u32; 14]);
+
+impl std::hash::Hash for Half {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for pair in self.0.chunks_exact(2) {
+            state.write_u64(u64::from(pair[0]) | u64::from(pair[1]) << 32);
+        }
     }
 }
 
