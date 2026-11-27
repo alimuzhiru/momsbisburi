@@ -41,8 +41,14 @@ $settings = @{
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-    # Shader writes into big write-combined copies stay on the card (-5 ms a frame)
-    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
+    # Not VICTORY_WC_NO_BACK (shader writes into big write-combined copies kept on the card): a page the
+    # title writes is then sent up whole over what shaders wrote there, and parts of characters went black
+    # for a frame (a white shirt, a cap). Off: boat scene median 21.9 fps against 22.4 with it.
+    # Fetched pieces checked against what their flight ended with, and fetched again when a later flight
+    # was still at them: with the relay those torn pieces (4-5 a frame in the boat scene) were sent up
+    # again over the card's bytes, and parts of characters went black for a frame. 23.0 fps median with
+    # it against 21.9 without (2026-11-27, RTX 5060 Ti; VICTORY_RELAY=1 fixed it too but cost 15.3 fps).
+    VICTORY_FETCH_CHECK = '1'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
     # Textures: pool with no blocks made ahead, 16 ms a pass, no catch-up, levels not on demand (sharp)
