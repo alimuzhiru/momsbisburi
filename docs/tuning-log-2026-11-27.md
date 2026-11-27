@@ -34,6 +34,13 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 | r4-A-old | quality -SeriesS | VICTORY_CARD_PREJOIN = '0' VICTORY_REFRESH_INLINE = '0' VICTORY_SERVE_POLL_US = '0' | 18.8 / **24.7** / 25.4 | 40.6 | 30.9 | 4.9 | foxhound-20261128-004245.log |
 | r4-B-def | quality -SeriesS | — | 19.3 / **25.2** / 26.1 | 39.7 | 30.4 | 6 | foxhound-20261128-005120.log |
 | r4-C-slots | quality -SeriesS | VICTORY_SLOTS_BESIDE = '1' | 20.7 / **24.9** / 25.7 | 40.1 | 31.9 | 12.8 | foxhound-20261128-005956.log |
+| ss-q-join16 | quality -SeriesS | VICTORY_JOIN_PARTS = '16' | 19.8 / **24.1** / 25.3 | 41.7 | 31.9 | 8 | foxhound-20261128-010855.log |
+| ss-q-prio | quality -SeriesS | VICTORY_HELPER_PRIORITY = '1' | 20.1 / **24.9** / 25.9 | 40.2 | 31 | 8.7 | foxhound-20261128-011738.log |
+| x-perf-now | performance | — | 14.8 / **21.9** / 23.1 | 45.6 | 35 | 6.6 | foxhound-20261128-012642.log |
+| x-perf-r4off | performance | VICTORY_CARD_PREJOIN = '0' VICTORY_REFRESH_INLINE = '0' VICTORY_SERVE_POLL_US = '0' | 14.9 / **22.3** / 23.7 | 45.1 | 34.6 | 8.1 | foxhound-20261128-013527.log |
+| r6-B | quality -SeriesS | — | 20.2 / **25.7** / 26.9 | 38.9 | 30.4 | 5.3 | foxhound-20261128-020738.log |
+| r6-C-gap1024 | quality -SeriesS | VICTORY_AHEAD_GAP_KB = '1024' | 19.8 / **26** / 27.2 | 38.5 | 29.8 | 6.1 | foxhound-20261128-021616.log |
+| r6-D-gap256 | quality -SeriesS | VICTORY_AHEAD_GAP_KB = '256' | 19.5 / **25.2** / 26.6 | 39.6 | 30.9 | 6.9 | foxhound-20261128-022458.log |
 
 ## Decisions and notes
 
@@ -55,3 +62,10 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 - Series S quality + VICTORY_WIDE_SPIN=200: 23.7 fps (vs 25.7) -> worse, spinning workers take cores.
 - fps-resident round 4 (REFRESH_INLINE, CARD_PREJOIN, SERVE_POLL_US) on Series S quality: A 24.7 fps / worked 39.1 ms vs B 25.2 fps / worked 38.4 ms -> small gain, kept on.
 - + VICTORY_SLOTS_BESIDE=1 (Series S quality): 24.9 fps (vs 25.2), dark cells 12.8 a burst (vs 6.0) -> off.
+- VICTORY_JOIN_PARTS=16 (Series S quality): 24.1 fps, worked 40.3 ms -> worse; stays 8.
+- VICTORY_HELPER_PRIORITY=1 (Series S quality): 24.9 fps -> no gain. Tunable switches exhausted around 25 fps on Series S; next: profile the submitting thread.
+- x-perf-now (21.9) and x-perf-r4off (22.3): both overlapped the fps agent's profiler build (CPU contention) -> not comparable with earlier Series X runs; round 4 on/off equal.
+- Profiler build (VICTORY_PROFILE, wt-fps target\prof) crashed after the profile began (0xc0000005 in ntdll); the title's crash reporter tried to upload a minidump to submit.backtrace.io and the runtime blocked it. Sent back to the agent to sample only our threads.
+- Profiler build fixed (samples only our threads); profile captured: Series S quality 24.9 fps, submit worked 38.9 ms; sent for analysis (round 6).
+- Round 6 (sharded retire queue, prejoin never waited on, sized step lists) on Series S quality: 25.7 fps, worked 37.6 ms (vs 38.4 / 38.9), the slots 0.9 ms (was 2.0) -> kept. Profile analysis: fps-state/prof-analysis.md (refresh end-of-batch waits 2.8 ms, GetWriteWatch kernel 3.6 ms, D3D12 runtime/driver ~6.7 ms, allocator ~3.7 ms).
+- VICTORY_AHEAD_GAP_KB (default 8192): 1024 -> 26.0 fps, worked 37.3, write-watch asking 4.1 -> 3.5 ms; 256 -> 25.2 fps, worked 38.3 (no better). 1024 set in the launcher (marginal, consistent kernel-time drop).

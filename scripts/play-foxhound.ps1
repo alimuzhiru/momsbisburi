@@ -53,6 +53,9 @@ $settings = @{
     # without (2026-11-27, RTX 5060 Ti). It does not remove the one-frame black or stretched parts of
     # characters in cutscenes: denser screenshot sampling later found them with it, and with VICTORY_RELAY=1.
     VICTORY_FETCH_CHECK = '1'
+    # Ranges of title memory up to 1 MB apart asked of the write watch in one kernel call (not 8 MB): GetWriteWatch
+    # 4.1 -> 3.5 ms a frame, Series S + DLSS quality 25.7 -> 26.0 fps (256 KB: 25.2).
+    VICTORY_AHEAD_GAP_KB = '1024'
     # Room on the card: 2 GB kept for render targets and textures held to 85 % of the budget. Without it the
     # card sat at ~95 % of its 14.7 GB budget on a 16 GB RTX 5060 Ti and "no room for new" textures came up;
     # with it the boat scene's median went 18.8 -> 21.7 / 21.8 fps (two runs) and "preparing" 43 -> 36 ms.
