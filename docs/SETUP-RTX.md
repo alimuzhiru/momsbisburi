@@ -3,7 +3,7 @@
 This branch is foxhound plus these fixes:
 
 - **Pipelines stay compiled between runs.** Static samplers come in one fixed order, before DLSS loads, and `warm` runs one process at a time. Before this, about 1,200 pipelines were compiled live in every run, and the prison flashback ran at 3–4 fps. It now runs at about 27 fps.
-- **Water.** The wave64 loop fix removes the dark tiles and blotches.
+- **Water:** the wave64 loop fix is NOT in this version yet (it hung the GPU in testing). The dark tiles on the water are a known issue.
 - **Less RAM.** `VICTORY_TRIM_MAPPED` keeps the driver's shader-cache files out of RAM.
 - **Shader translation.** Translation and warm do the biggest jobs first.
 
