@@ -629,7 +629,9 @@ pub fn emit(
         // an LDS read and write in one lane-branch region, so no other form translates
         // them on 32-lane hosts and their dispatches were dropped (no volumetric light
         // or fog on NVIDIA). Widened, they translate (4 and 7 branches taken wave-wide).
-        // The underwater one (`CS_TransmissionVolumetricsSubmerged`) likewise (29 branches).
+        // The underwater one (`CS_TransmissionVolumetricsSubmerged`) likewise (29 branches),
+        // and the portals-only one (`CS_TransmissionVolumetrics_VolumePortalsOnly`, 17
+        // branches, none a loop's; its dispatches were dropped).
         // The triangle clip's heap defragmentation (`vfx_triangleClip:CS_DefragHeap_
         // ComputeRelocations`, groups of 128) holds two console waves, which walk the heap
         // each its own way: their host waves meet per console wave ([`widen`]). (Its
@@ -643,6 +645,7 @@ pub fn emit(
                     | [0x24, 0x12, 0x6c, 0x14, 0xdc, 0x76, 0x19, 0xb0, 0x82, 0xef, 0x57, 0x12, 0x96, 0x03, 0x88, 0x90]
                     | [0x70, 0x99, 0xa5, 0x7f, 0xde, 0xd1, 0x42, 0x61, 0x3b, 0x44, 0xf4, 0x10, 0x46, 0x3d, 0x6b, 0xe6]
                     | [0xf1, 0xf1, 0x61, 0xe4, 0x7e, 0xef, 0xa3, 0x64, 0x69, 0x18, 0x39, 0xfd, 0x72, 0x06, 0xcc, 0xf6]
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             )
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
@@ -951,8 +954,15 @@ fn emit_program(
         emit_program_plain(c, native, p, &st, io, &res)
     });
     let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    // Taken only if it needs no wider waves than the host has, or fewer than the first:
+    // a 64-lane form traded for another on a host of 32-lane waves still does not run, and
+    // taking it would forget the blocks the first lowering wanted every lane at
+    // ([`take_needs`]), which [`widen`] goes by (with them gone it widened no branch and
+    // `CS_TransmissionVolumetricsSubmerged` stayed a 64-lane program: no underwater light).
     match again {
-        Ok((shader, Some(w))) if w <= *wave => {
+        Ok((shader, Some(w)))
+            if w <= *wave && (w < *wave || w <= lower::host_max_wave()) =>
+        {
             if why {
                 eprintln!("WAVE-LOOPS {} loop branches taken by each host wave together", loops.len());
             }
