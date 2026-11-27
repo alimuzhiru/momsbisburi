@@ -45,6 +45,15 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! Indoors the title runs a variant of the miss program whose tables hold
+//! no depth of the picture (a 1x1 texture where the others have it: the
+//! prison flashback, runs foxeyes-rec, foxdlss2, foxtint-*), so the estimate
+//! cannot be placed and every reflection there was the sky's: clouds in
+//! the social worker's glasses, lilac skies in the eyes and on the teeth.
+//! There the reflections take the light around instead, without a
+//! direction ([`flat`]); the alpha layer too (eyes, glasses), since nothing
+//! is read of a depth behind it.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -159,6 +168,16 @@ fn parse_specular(set: &str) -> Option<Specular> {
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
+}
+
+/// `VICTORY_AMBIENT_SPECULAR_FLAT=0`: a miss program without a depth of
+/// the picture (the indoor variant) keeps the title's sky in its
+/// reflections, as before. On by default, with `VICTORY_AMBIENT_SPECULAR`:
+/// the light around (the cells near the point and the room's slow mean)
+/// instead. With `VICTORY_AB` (diagnostics builds) on and off while the
+/// title runs.
+pub(crate) fn flat() -> bool {
+    specular().is_some() && crate::toggled!("VICTORY_AMBIENT_SPECULAR_FLAT")
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
@@ -403,6 +422,29 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
 }
+// No depth (the indoor variant of the miss program): the light the
+// surfaces around the point send out (the 5x5 cells about it) and the
+// room's slow mean, half each; `constant` as above.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void flat_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    int2 q = int2((float2(at.xy) + 0.5) / float2(w, h) * float2(CX, CY));
+    float3 near_by = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        int2 c = clamp(q + int2(x, y), int2(0, 0), int2(CX, CY) - 1);
+        near_by += cells[c.y * CX + c.x].rgb;
+    }
+    float3 found = lerp(near_by / 25.0, cells[CELLS].rgb, 0.5) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
+}
 #endif
 
 #ifdef RAISE
@@ -521,6 +563,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    flat: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -553,6 +596,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let flat = pipeline("REFLECT", s!("flat_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -563,6 +607,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        flat,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -600,6 +645,8 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// [`Role::Miss`] without a depth ([`flat`]): `depth` is not read.
+    pub(crate) flat: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -611,6 +658,8 @@ struct Said {
     frames: AtomicU64,
     water: AtomicU64,
     not_ready: AtomicU64,
+    /// Of those followed, dispatches without a depth ([`flat`]).
+    flat: AtomicU64,
     last_frame: AtomicU64,
     /// Bit 0 opaque surfaces, 1 alpha, 2 water, 3 others.
     layers: AtomicU64,
@@ -621,6 +670,7 @@ static SAID_MISS: Said = Said {
     frames: AtomicU64::new(0),
     water: AtomicU64::new(0),
     not_ready: AtomicU64::new(0),
+    flat: AtomicU64::new(0),
     last_frame: AtomicU64::new(u64::MAX),
     layers: AtomicU64::new(0),
 };
@@ -629,6 +679,8 @@ static SAID_MISS: Said = Said {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum MissNote {
     Ran(u32),
+    /// Ran without a depth ([`flat`]), of that layer.
+    RanFlat(u32),
     Water,
     NotReady,
 }
@@ -642,7 +694,10 @@ pub(crate) fn note_miss(note: MissNote) {
     }
     let s = &SAID_MISS;
     match note {
-        MissNote::Ran(layer) => {
+        MissNote::Ran(layer) | MissNote::RanFlat(layer) => {
+            if matches!(note, MissNote::RanFlat(_)) {
+                s.flat.fetch_add(1, Relaxed);
+            }
             s.ran.fetch_add(1, Relaxed);
             s.layers.fetch_or(1 << layer.min(3), Relaxed);
             let frame = crate::frame::current();
@@ -678,12 +733,13 @@ pub(crate) fn note_miss(note: MissNote) {
     tracing::info!(
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
+         the reflected direction put in right after it (before CS_ResolveScreenSpace), {} of them without a depth by the light around; {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
         if named.is_empty() { "none".to_owned() } else { named.join(", ") },
+        s.flat.swap(0, Relaxed),
         s.water.swap(0, Relaxed),
         s.not_ready.swap(0, Relaxed),
     );
@@ -771,6 +827,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            Role::Miss if views.flat => run(&pass.flat, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
