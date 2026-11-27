@@ -461,6 +461,15 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         }
         return None;
     }
+    // The limit follows the budget as it is now (it falls when other
+    // programs take the card's memory, or under `VICTORY_VRAM_BUDGET_MB`),
+    // unless `VICTORY_CARD_BUFFERS_MB` says it.
+    let most = if std::env::var_os("VICTORY_CARD_BUFFERS_MB").is_some() {
+        most
+    } else {
+        let live = host.video_memory().map(|[budget, ..]| budget);
+        most.min(default_card_limits_mb(live).1 << 20)
+    };
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -597,6 +606,12 @@ fn windows_own() -> bool {
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     let _census = crate::vram::tag(crate::vram::Kind::WindowCard);
     let most = window_card_most();
+    // As the budget is now, unless `VICTORY_CARD_WINDOWS_MB` says it.
+    let most = if most == 0 || std::env::var_os("VICTORY_CARD_WINDOWS_MB").is_some() {
+        most
+    } else {
+        most.min(default_window_card_mb(host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget)) << 20)
+    };
     if most == 0 || !cards() {
         return None;
     }

@@ -10324,6 +10324,10 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        // `VICTORY_VRAM_BUDGET_MB`: our accounting as on a card with that
+        // budget (a test of small cards on a big one).
+        own.Budget = crate::vram::capped_budget(own.Budget);
+        crate::vram::saw_budget(own.Budget);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
