@@ -7,6 +7,8 @@ This branch is foxhound plus these fixes:
 - **Green foliage.** The indirect-light stand-in takes only the brightness of the title's leftover light, not its colour, so leaves are no longer pink or purple.
 - **HUD size.** At the 1440p output the interface keeps the console's proportions (`VICTORY_UI_FOLLOWS_OUTPUT=1`, on by default in the launcher); before it was 1.5x too big.
 - **Natural eyes.** Indoors, reflections take the light around them instead of the sky, so eyes and glasses no longer glow lilac.
+- **Stats overlay.** fps, 30 s high/low/avg, frame CPU/GPU ms, real GPU busy %, CPU, RAM, VRAM and build in the corner. F10 shows/hides it, F12 saves a screenshot to Pictures/Neptune, `VICTORY_OVERLAY=0` turns it off.
+- **Fast pre-compile.** `-Warm` runs one long-lived process that keeps every core busy, about 2x faster than before.
 - **No white window.** The game never presents to a console window (Windows Terminal), which left whole runs white.
 - **Less RAM.** `VICTORY_TRIM_MAPPED` keeps the driver's shader-cache files out of RAM.
 - **Shader translation.** Translation and warm do the biggest jobs first.
@@ -75,7 +77,7 @@ while these run.
 From now on, play normally. A new area compiles its pipelines once, the first time you reach it. Run `-Warm` again
 after a long session to compile what you newly reached.
 
-Optional: `-Warm -All` compiles every pipeline the title ever created. That's 80,000+, and takes hours today because a
+Optional: `-Warm -All` compiles every pipeline the title ever created (85,000+). From a cold cache expect roughly 35-60 min on a fast CPU (longer on slower ones); after that a full run takes about 13 min. It needs free RAM: close other programs while it runs.
 few take 10–80 s each; a faster version is being worked on. Leave it running overnight if you want it.
 
 Redo step a) and c) after you pull a new version of this branch or after an NVIDIA driver update.
