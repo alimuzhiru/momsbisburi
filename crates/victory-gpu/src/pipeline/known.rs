@@ -297,18 +297,40 @@ pub fn note_samplers(dir: &Path) -> usize {
 /// many as the first time). The warm's 16 processes at once kept about one
 /// in 16 of what they made.
 pub fn make(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Option<(f64, bool)>) + Sync) {
+    let wanted: HashSet<usize> = which.iter().copied().collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = threads.min(which.len().max(1));
+    make_from(dir, Some(&wanted), threads, || which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).copied(), each);
+}
+
+/// As [`make`], for as long as `next` gives numbers (any of the file's):
+/// one process fed for a whole warm, so that no thread waits for another's
+/// last one. The host (and so its static sampler prelude, `samplers`) is
+/// made before anything else.
+pub fn serve(dir: &Path, threads: usize, next: impl Fn() -> Option<usize> + Sync, each: impl Fn(usize, Option<(f64, bool)>) + Sync) {
+    if crate::host::host().is_none() {
+        return;
+    }
+    make_from(dir, None, threads, next, each);
+}
+
+fn make_from(
+    dir: &Path,
+    wanted: Option<&HashSet<usize>>,
+    threads: usize,
+    next: impl Fn() -> Option<usize> + Sync,
+    each: impl Fn(usize, Option<(f64, bool)>) + Sync,
+) {
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| drop(places.insert(hash, (stage, at, len))));
-    let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
+        if wanted.is_none_or(|w| w.contains(&n)) {
             entries.insert(n, bytes.to_vec());
         }
     });
-    let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|s| {
-        for _ in 0..threads.clamp(1, 64).min(which.len().max(1)) {
+        for _ in 0..threads.clamp(1, 64) {
             s.spawn(|| {
                 let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
                 let mut read = |hash: &[u8; 32]| {
@@ -318,14 +340,15 @@ pub fn make(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Op
                     file.read_exact(&mut bytes).ok()?;
                     Some(bytes)
                 };
-                while let Some(n) = which.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
-                    let Some(entry) = entries.get(n) else { continue };
-                    each(*n, None);
+                while let Some(n) = next() {
+                    each(n, None);
                     let began = std::time::Instant::now();
-                    let made = parse(entry, &mut read)
+                    let made = entries
+                        .get(&n)
+                        .and_then(|entry| parse(entry, &mut read))
                         .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
                         .is_some();
-                    each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+                    each(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
                 }
             });
         }
