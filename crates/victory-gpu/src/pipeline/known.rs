@@ -181,6 +181,56 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
     at as u64
 }
 
+/// (Neptune) Calls `f` with each container of the book (`crate::pipeline::deserialize`
+/// finds programs among them): its stage number, place in the file and bytes. Reads the
+/// file whether or not this run adds to it.
+pub(super) fn each_container(mut f: impl FnMut(u8, u64, &[u8])) {
+    let Some(dir) = super::library::folder() else { return };
+    let Ok(bytes) = std::fs::read(dir.join(SHADERS)) else { return };
+    let mut at = 0usize;
+    while let Some(head) = bytes.get(at..at + 37) {
+        let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]) as usize;
+        let Some(container) = bytes.get(at + 37..at + 37 + size) else { break };
+        f(head[0], (at + 37) as u64, container);
+        at += 37 + size;
+    }
+}
+
+/// The book's container at `at`, `len` bytes long ([`each_container`]).
+pub(super) fn container_at(at: u64, len: u32) -> Option<Vec<u8>> {
+    let dir = super::library::folder()?;
+    let mut file = std::fs::File::open(dir.join(SHADERS)).ok()?;
+    let mut bytes = vec![0; len as usize];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// The name of stage number `n` of the book.
+pub(super) fn stage_name(n: u8) -> Option<&'static str> {
+    STAGES.get(usize::from(n)).copied()
+}
+
+/// The book in `dir`: each container (stage number, BLAKE3, bytes) and each pipeline (its
+/// containers' BLAKE3s and its graphics state), for checking deserialized pipelines
+/// against the ones the title created.
+#[cfg(test)]
+pub(super) fn book_in(dir: &Path) -> (Vec<(u8, [u8; 32], Vec<u8>)>, Vec<(Vec<[u8; 32]>, Option<GraphicsState>)>) {
+    let bytes = std::fs::read(dir.join(SHADERS)).unwrap_or_default();
+    let mut shaders = Vec::new();
+    walk_shaders(dir, |stage, hash, at, len| shaders.push((stage, hash, bytes[at as usize..at as usize + len as usize].to_vec())));
+    let mut pipelines = Vec::new();
+    walk_pipelines(dir, |_, e| {
+        let Some(&count) = e.get(16) else { return };
+        let at = 17 + 33 * usize::from(count);
+        let Some(stages) = e.get(17..at) else { return };
+        let hashes = stages.chunks_exact(33).map(|s| s[1..].try_into().unwrap()).collect();
+        let graphics = (e.get(at) == Some(&1)).then(|| GraphicsState::get(&e[at + 1..])).flatten();
+        pipelines.push((hashes, graphics));
+    });
+    (shaders, pipelines)
+}
+
 /// How many pipelines are known in `dir`.
 pub fn count(dir: &Path) -> usize {
     let mut n = 0;
