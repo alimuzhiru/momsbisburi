@@ -346,16 +346,17 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
     }
 }
 
-/// Device methods 0x1c8 and 0x218 (`SLOT`). The title calls both
-/// (title+0x2477578 and title+0x24800d5) as `(this, description, interface
-/// id, out)`, asks for `ID3D12PipelineState`, and on success keeps the
-/// object `out` names and draws with it; on failure it goes without that
-/// pipeline, silently. What the descriptions hold is not known: the calls
-/// fail as they always did, with `out` null, and the first ones log the
-/// description's words and what its first word points at, so that the two
-/// methods can be written.
-/// shortcut: not implemented. Answering `S_OK` here without making the
-/// pipeline would hand the title whatever its stack held as an object.
+/// Device methods 0x1c8 and 0x218 (`SLOT`), `DeserializeGraphicsPipelineStateX` and
+/// `DeserializeComputePipelineStateX`. The title calls both (title+0x2477578 and
+/// title+0x24800d5) as `(this, description, interface id, out)`, asks for
+/// `ID3D12PipelineState`, and on success keeps the object `out` names and draws
+/// with it. On failure it creates the same pipeline from its shader containers
+/// (`crate::pipeline::deserialize`), so failing loses nothing: the calls fail, with
+/// `out` null, unless `VICTORY_DESERIALIZE_GFX=1` / `VICTORY_DESERIALIZE_COMPUTE=1`
+/// made the pipeline ([`deserialize_graphics`], [`deserialize_compute`]). The first
+/// ones log the description's words and what its first word points at.
+/// Answering `S_OK` here without making the pipeline would hand the title whatever
+/// its stack held as an object.
 extern "system" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
@@ -365,6 +366,11 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    {
+        crate::pipeline::deserialize::dump(SLOT, calls, desc);
+        crate::pipeline::deserialize::refused(SLOT, desc);
+    }
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -393,10 +399,32 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
             calls,
             description = format_args!("{description:x?}"),
             first_points_at = format_args!("{first:x?}"),
-            "a pipeline creation method that is not implemented: the title goes without this pipeline"
+            "a pipeline creation method that is not implemented: the title creates this pipeline from its containers instead"
         );
     }
     E_NOTIMPL
+}
+
+/// (Neptune) Device method 0x1c8: with `VICTORY_DESERIALIZE_GFX=1` the pipeline the
+/// title would create from its containers, made from them at once
+/// (`crate::pipeline::deserialize`); otherwise, or for a description not understood,
+/// as [`unknown_pipeline`].
+extern "system" fn deserialize_graphics(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(made) = crate::pipeline::deserialize::graphics(desc, iid, out) {
+        return made;
+    }
+    unknown_pipeline::<0x1c8>(this, desc, iid, out)
+}
+
+/// (Neptune) Device method 0x218: as [`deserialize_graphics`], with
+/// `VICTORY_DESERIALIZE_COMPUTE=1`.
+extern "system" fn deserialize_compute(this: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    #[cfg(windows)]
+    if let Some(made) = crate::pipeline::deserialize::compute(desc, iid, out) {
+        return made;
+    }
+    unknown_pipeline::<0x218>(this, desc, iid, out)
 }
 
 /// The host device's state: the console's device is removed when the host's is
@@ -449,10 +477,10 @@ static FUNCTIONS: Table<160> = {
     f[39] = query::create as *const (); // 0x138
     f[41] = signature::create as *const (); // 0x148
     f[48] = queue::create_x as *const (); // 0x180
-    f[57] = unknown_pipeline::<0x1c8> as *const (); // 0x1c8
+    f[57] = deserialize_graphics as *const (); // 0x1c8
     f[61] = descriptor::create_sampler_x as *const (); // 0x1e8
     f[62] = pipeline::create_compute_x as *const (); // 0x1f0
-    f[67] = unknown_pipeline::<0x218> as *const (); // 0x218
+    f[67] = deserialize_compute as *const (); // 0x218
     f[69] = object::ignore as *const (); // 0x228 debug error filter
     f[70] = descriptor::create_placed_srv as *const (); // 0x230
     f[71] = descriptor::create_placed_uav as *const (); // 0x238
