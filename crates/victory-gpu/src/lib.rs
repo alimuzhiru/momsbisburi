@@ -62,6 +62,8 @@ mod pixels;
 mod picked;
 #[cfg(windows)]
 mod pool;
+#[cfg(windows)]
+mod reuse;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
 #[cfg(windows)]
