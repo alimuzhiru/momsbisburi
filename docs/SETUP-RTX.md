@@ -14,8 +14,9 @@ This branch is foxhound plus these fixes:
 - **Shader translation.** Translation and warm do the biggest jobs first.
 - **No low-poly stand-ins in cutscenes.** The title's scatter mapping calls run on 8 threads (`VICTORY_SCATTER_WIDE=8`, on by default in the launcher), so models load in time: the opening montage's people and cars are at full detail (2 of 2 runs, 0 of 5 without it).
 - **No 30 fps cap (optional).** `-Fps 60` lets frames start every 16.7 ms instead of the title's 33.3; cutscene timing stays right. Loading screens reach 60, scenes gain 1–2.5 fps.
-- **Buffer recycling (opt-in, being fixed).** `-More @{VICTORY_RECYCLE='1'}` reuses upload/read-back buffers: +5–12% fps alone, but together with `VICTORY_SCATTER_WIDE` it drew some people and roads black in the opening montage, so it stays off for now.
-- **Out of memory after ~12 min?** The process can commit over 30 GB; with 32 GB RAM set the Windows page file to 32–64 GB (a fix for the growth is in progress).
+- **No memory leak.** The title's placed-view descriptions carry leftover stack bytes in their padding; each new value made a new "shape" that was never freed (~85 MB a minute, out of memory after 12–19 min). Padding is now ignored and shapes are stored compactly: memory stays flat (20-minute runs: ~26 GB flat vs climbing to 28 GB and crashing).
+- **Buffer recycling (on by default).** Upload and read-back buffers are reused instead of made and released (shared buffers are not: reusing those drew people black in the montage).
+- **VRAM under budget (on by default).** Texture, card-copy and window fill lines stay 1 GB under the live budget, and our render targets and copies get high residency priority, so Windows doesn't evict them: card use ~10.0 → ~8.7 GB, ~1.7 GB less RAM, gameplay about +9–10% fps (RTX 5070, same picture). `VICTORY_MEMORY_CENSUS=1` prints where card memory goes.
 
 You need your **own** dump of the title (the folder with `game_scarlett_master.exe`). Nothing of the game is in this
 repository.
