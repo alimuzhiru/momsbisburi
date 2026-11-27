@@ -406,6 +406,9 @@ struct Lower<'a> {
     /// Back edges whose count a branch before them took ([`Lower::latch_of`]): the IR block
     /// that jumps back, and the count it hands the header.
     counted: HashMap<usize, V>,
+    /// Each counted loop's blocks by header ([`Lower::latch_of`]): those that reach one of
+    /// its back edges without passing the header.
+    loops: HashMap<usize, Vec<bool>>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1997,6 +2000,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             counted: HashMap::new(),
+            loops: HashMap::new(),
         }
     }
 
@@ -2639,6 +2643,25 @@ impl<'a> Lower<'a> {
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
             }
+        }
+        // (their blocks, for the loops whose latch a branch counts)
+        let headers: Vec<usize> = self.counters.keys().copied().collect();
+        for h in headers {
+            let mut inside = vec![false; p.blocks.len()];
+            inside[h] = true;
+            let mut work: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q])
+                .collect();
+            while let Some(q) = work.pop() {
+                if !inside[q] && self.block[q].is_some() {
+                    inside[q] = true;
+                    work.extend(p.blocks[q].preds.iter().copied());
+                }
+            }
+            self.loops.insert(h, inside);
         }
         self.cur = self.s.entry;
         self.find_sections();
@@ -13033,11 +13056,11 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
-                } else if let Some(h) = self.latch_of(b, taken) {
+                } else if let Some(h) = self.latch_of(b, taken, not_taken) {
                     let (ok, next) = self.count_next(h, pred::IULT);
                     self.counted.insert(taken, next);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
-                } else if let Some(h) = self.latch_of(b, not_taken) {
+                } else if let Some(h) = self.latch_of(b, not_taken, taken) {
                     let (stop, next) = self.count_next(h, pred::IUGE);
                     self.counted.insert(not_taken, next);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
@@ -13118,15 +13141,29 @@ impl<'a> Lower<'a> {
     /// allocations with `s_ff1`, `s_bcnt1`, `v_mbcnt` and `v_readfirstlane`) gave slots twice
     /// and left tiles out where a group's upper half had no tile left.
     /// Other stages keep the back edge's count (a pixel at the limit is still discarded).
-    fn latch_of(&self, b: usize, to: usize) -> Option<usize> {
+    ///
+    /// Only where a lane at the limit then has no loop left to go round: `b`'s other side
+    /// (`other`) is outside the loop, and the loop is inside no other. A lane at the limit of
+    /// a loop inside another one that went on with the outer loop entered the inner one again
+    /// with its count back at 0, as many times as the outer loop's own limit allows: up to
+    /// 4,096 x 4,096 passes a lane where the back edge's count stopped it after 4,096. Walks
+    /// that run to the limit (a ray through a tree the title's builder never built) then hung
+    /// the card (run foxnext, 0x887A0006 at the boat scene, the trace programs
+    /// `CS_RaytracingResolve` among the last bound). Such loops keep the back edge's count.
+    fn latch_of(&self, b: usize, to: usize, other: usize) -> Option<usize> {
         if self.x.native.stage != HwStage::Cs {
             return None;
         }
         let LaneExit::Jump(h) = self.x.st.exits[to] else { return None };
         let preds = &self.x.p.blocks[to].preds;
         let only_b = preds.iter().filter(|&&q| self.block[q].is_some()).all(|&q| q == b);
+        let body = self.loops.get(&h)?;
+        let exits = !body[other];
+        let outermost = self.loops.iter().all(|(&g, inside)| g == h || !inside[h]);
         (to != b
             && only_b
+            && exits
+            && outermost
             && self.counters.contains_key(&h)
             && self.rpo[h] <= self.rpo[to]
             && self.rpo[b] < self.rpo[to])
