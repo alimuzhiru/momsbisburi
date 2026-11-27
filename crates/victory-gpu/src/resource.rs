@@ -510,6 +510,7 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
+    crate::vram::made(&texture, false);
     let _ = crate::host::resident(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
@@ -2779,6 +2780,11 @@ fn host_texture_as(
     if let Err(e) = &made {
         crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+    }
+    if made.is_ok()
+        && let Some(t) = &texture
+    {
+        crate::vram::made(t, false);
     }
     if !reserved
         && made.is_ok()
