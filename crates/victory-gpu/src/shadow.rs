@@ -384,6 +384,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
+    let _census = crate::vram::tag(crate::vram::Kind::CardCopy);
     let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -414,6 +415,7 @@ fn card_all() -> bool {
 
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+    let _census = crate::vram::tag(crate::vram::Kind::CardCopy);
     if !cards() {
         return None;
     }
@@ -435,7 +437,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     // free, and the copy may go up to the queue's own line.)
     let hundredths = if card_room_kept_on() { 97 } else { 80 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 100 * hundredths
+        && used + size > (budget / 100 * hundredths).saturating_sub(crate::vram::headroom())
     {
         // Said, with the numbers it was decided by: run 193 made 31 copies
         // of 95 and no line named the others. The first 64, then every
@@ -520,6 +522,7 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
 fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+    let _census = crate::vram::tag(crate::vram::Kind::WindowCard);
     let there = window_room_for(size);
     if there.is_some() || !windows_own() || !cards() {
         return there;
@@ -558,13 +561,14 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let _census = crate::vram::tag(crate::vram::Kind::WindowMapped);
     let most = window_mapped_most();
     if most == 0 {
         return None;
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > (budget / 10 * 8).saturating_sub(crate::vram::headroom())
     {
         return None;
     }
@@ -591,6 +595,7 @@ fn windows_own() -> bool {
 
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+    let _census = crate::vram::tag(crate::vram::Kind::WindowCard);
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -600,7 +605,7 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > (budget / 10 * 8).saturating_sub(crate::vram::headroom())
     {
         return None;
     }
@@ -2207,13 +2212,14 @@ fn wc_bar() -> bool {
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let _census = crate::vram::tag(crate::vram::Kind::WindowMapped);
     let (_, most) = card_limits();
     if size >= 1 << 30 {
         return None;
     }
     let host = host()?;
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > (budget / 10 * 8).saturating_sub(crate::vram::headroom())
     {
         return None;
     }
@@ -5172,6 +5178,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let _census = crate::vram::tag_outer(crate::vram::Kind::TitleCopy);
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5458,6 +5465,7 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    let _census = crate::vram::tag_outer(crate::vram::Kind::TitleCopy);
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -5509,6 +5517,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let _census = crate::vram::tag_outer(crate::vram::Kind::TitleCopy);
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -5638,6 +5647,7 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let _census = crate::vram::tag_outer(crate::vram::Kind::TitleCopy);
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;
@@ -5912,4 +5922,33 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// For the census line (`VICTORY_MEMORY_CENSUS`): the card sides of copies
+/// of title memory (and their "before" twins) by how long nothing asked for
+/// the copy, in MB; a copy whose asking is not noted counts as "never".
+pub(crate) fn card_idle_census_line() {
+    let mut mb = [0u64; 6];
+    let mut before = 0u64;
+    let carded: Vec<Arc<Shadow>> =
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect();
+    for shadow in &carded {
+        let Some(card) = &shadow.card else { continue };
+        mb[crate::resource::age_bucket(shadow.used.load(Ordering::Relaxed))] += card.size;
+        if card.before.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            before += card.size;
+        }
+    }
+    tracing::info!(
+        "card memory census, card sides of title memory's copies ({} copies) by time since last asked for, MB: <2 s {} / 2-10 s {} / 10-60 s {} / \
+         1-5 min {} / >5 min {} / never noted {}; with a \"before\" twin {} MB",
+        carded.len(),
+        mb[0] >> 20,
+        mb[1] >> 20,
+        mb[2] >> 20,
+        mb[3] >> 20,
+        mb[4] >> 20,
+        mb[5] >> 20,
+        before >> 20
+    );
 }

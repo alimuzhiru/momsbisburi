@@ -449,6 +449,7 @@ fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
+    let _census = crate::vram::tag(crate::vram::Kind::DepthTwin);
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
     const DEPTH_AND_UNORDERED: u32 = 6;
@@ -1714,7 +1715,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let texture = match texture {
             Some(texture) => Some(texture),
-            None => host_texture(&r.desc.from_level(base), r.host.state, clear),
+            None => {
+                let _census = (crate::vram::census_on() && alias_of(this).is_some())
+                    .then(|| crate::vram::tag_outer(crate::vram::Kind::AliasCopy));
+                host_texture(&r.desc.from_level(base), r.host.state, clear)
+            }
         };
         let Some(texture) = texture else {
             r.host.refused.store(true, Relaxed);
@@ -1984,11 +1989,13 @@ pub(crate) fn room_percent() -> u64 {
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Less the room `VICTORY_VRAM_HEADROOM_MB` leaves free (0 by default).
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
     } else {
         line_for(budget)
     }
+    .saturating_sub(crate::vram::headroom())
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -2661,6 +2668,7 @@ fn host_texture_as(
     if desc.dimension == BUFFER {
         return None;
     }
+    let _census = crate::vram::tag_outer(if fills(desc) { crate::vram::Kind::TitleTexture } else { crate::vram::Kind::Target });
     let host = crate::host::host()?;
     let mut d = *desc;
     d.layout = 0;
@@ -4881,4 +4889,66 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
     }
+}
+
+/// The bounds of [`idle_census_line`]'s ages, in seconds.
+#[cfg(windows)]
+const AGES: [u64; 4] = [2, 10, 60, 300];
+
+/// The age bucket of `moment` (`crate::host::moment`): 0 under 2 s, ..., 4
+/// from 300 s on; 5 never used.
+#[cfg(windows)]
+pub(crate) fn age_bucket(moment: u64) -> usize {
+    if moment == 0 {
+        return 5;
+    }
+    let now = crate::host::moment();
+    let s = (now & 0xffff_ffff).saturating_sub(moment & 0xffff_ffff) / 10;
+    AGES.iter().position(|&a| s < a).unwrap_or(AGES.len())
+}
+
+/// For the census line (`VICTORY_MEMORY_CENSUS`): the host copies of title
+/// textures by how long nothing asked for them, for copies of textures the
+/// title fills and for those the host writes, each held by a list or a slot
+/// or by their title texture alone (the sweep can take only those, and only
+/// of the first kind), in MB.
+#[cfg(windows)]
+pub(crate) fn idle_census_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    // [filled, written][held, alone][age]
+    let mut mb = [[[0u64; 6]; 2]; 2];
+    {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((host, twin)) = made.as_ref() else {
+                continue;
+            };
+            let kind = usize::from(!host.filled);
+            let held = std::sync::Arc::strong_count(host) > 1 || crate::host::references(&host.texture) > 1;
+            let bytes = host.bytes + twin.as_ref().map_or(0, |t| t.colour.bytes);
+            mb[kind][usize::from(!held)][age_bucket(r.host.used.load(Relaxed))] += bytes;
+        }
+    }
+    let row = |v: &[u64; 6]| {
+        format!(
+            "<2 s {} / 2-10 s {} / 10-60 s {} / 1-5 min {} / >5 min {} / never {}",
+            v[0] >> 20,
+            v[1] >> 20,
+            v[2] >> 20,
+            v[3] >> 20,
+            v[4] >> 20,
+            v[5] >> 20
+        )
+    };
+    tracing::info!(
+        "card memory census, host copies of title textures by time since last asked for, MB: filled by the title, held by a list or slot: {}; \
+         filled by the title, held by nothing else: {}; written by the host, held: {}; written by the host, alone: {}",
+        row(&mb[0][0]),
+        row(&mb[0][1]),
+        row(&mb[1][0]),
+        row(&mb[1][1]),
+    );
 }
