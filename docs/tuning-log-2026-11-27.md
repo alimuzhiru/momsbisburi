@@ -27,6 +27,13 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 | off-new | off | — | 12.5 / **18.1** / 19 | 55.5 | 30.4 | 6.9 | foxhound-20261127-233956.log |
 | r3-A-old | performance | VICTORY_CARD_DIRTY_WIDE = '0' VICTORY_CARD_ONE_SEND = '0' | 16.9 / **23.6** / 25 | 42.4 | 31.7 | 7 | foxhound-20261127-234918.log |
 | r3-B-def | performance | — | 16.5 / **23.6** / 24.8 | 42.5 | 31.7 | 7.1 | foxhound-20261127-235749.log |
+| seriesS | performance -SeriesS | — | 20.8 / **25.9** / 26.6 | 38.7 | 30 | 4.2 | foxhound-20261128-000731.log |
+| seriesS-q | quality -SeriesS | — | 19.3 / **25.7** / 27.1 | 38.9 | 29.8 | 6.2 | foxhound-20261128-001626.log |
+| ss-q-wt10 | quality -SeriesS | VICTORY_WIDE_THREADS = '10' | 19.4 / **25.5** / 26.6 | 39.4 | 30.1 | 5.9 | foxhound-20261128-002505.log |
+| ss-q-spin | quality -SeriesS | VICTORY_WIDE_SPIN = '200' | 19.3 / **23.7** / 25.1 | 42.3 | 32.7 | 5 | foxhound-20261128-003333.log |
+| r4-A-old | quality -SeriesS | VICTORY_CARD_PREJOIN = '0' VICTORY_REFRESH_INLINE = '0' VICTORY_SERVE_POLL_US = '0' | 18.8 / **24.7** / 25.4 | 40.6 | 30.9 | 4.9 | foxhound-20261128-004245.log |
+| r4-B-def | quality -SeriesS | — | 19.3 / **25.2** / 26.1 | 39.7 | 30.4 | 6 | foxhound-20261128-005120.log |
+| r4-C-slots | quality -SeriesS | VICTORY_SLOTS_BESIDE = '1' | 20.7 / **24.9** / 25.7 | 40.1 | 31.9 | 12.8 | foxhound-20261128-005956.log |
 
 ## Decisions and notes
 
@@ -41,3 +48,10 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 - DLSS frame generation (-FrameGen): game fps 21.1 (vs 24.2), ~42 shown; the title's world runs slower below 30 game fps, so not a default. Present call ~6 ms on the presenting thread.
 - DLSS off with the new defaults: 18.1 fps median (was 12.2 before room/WC_NO_BACK), GPU-limited (55 ms frame, 30 ms preparing); cleanest image, too slow.
 - fps-resident round 3 (CARD_DIRTY_WIDE, CARD_ONE_SEND on; SLOTS_BESIDE off): A 23.6 vs B 23.6 fps, preparing 31.7 both -> no gain. Card clock: our copy lists ~1.33 ms + compares ~1.06 ms of GPU a frame, so GPU time is almost all the title's own passes. Torn fetched pieces median A 7.61 / B 7.35 a frame.
+- Series S profile (-SeriesS, DLSS performance): 25.9 fps median, p10 20.8 (best lows so far), 4.2 dark cells a burst; the title's lighter settings and 1080p output, softer image; draws ~the same, so GPU-side relief.
+- Series S + DLSS quality: 25.7 fps median, p10 19.3, frame 38.9 ms, preparing 29.8 ms; same speed as performance with a sharper image -> on Series S the frame is CPU-limited.
+- Series S quality + VICTORY_WIDE_THREADS=10: 25.5 fps (vs 25.7), refresh wall time unchanged (9.2 ms) -> no gain.
+- Critical path (read-only analysis of the Series S quality log): victory-submit busy ~38 of 38.9 ms; the fps line's 'preparing' omits planning ~4.5, sending ~2.1, after-send ~0.5, present ~1. Title waits ~15 ms at presents; card ~74 % busy. Need ~5.5 ms off victory-submit.
+- Series S quality + VICTORY_WIDE_SPIN=200: 23.7 fps (vs 25.7) -> worse, spinning workers take cores.
+- fps-resident round 4 (REFRESH_INLINE, CARD_PREJOIN, SERVE_POLL_US) on Series S quality: A 24.7 fps / worked 39.1 ms vs B 25.2 fps / worked 38.4 ms -> small gain, kept on.
+- + VICTORY_SLOTS_BESIDE=1 (Series S quality): 24.9 fps (vs 25.2), dark cells 12.8 a burst (vs 6.0) -> off.
