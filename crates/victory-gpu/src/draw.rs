@@ -3792,12 +3792,17 @@ impl State {
         // the bottom, the reflected direction is wrong and the estimate dark
         // (play session 2026-11-27: dark patches on the water around a boat).
         let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        // Without a depth (the indoor variant: `crate::ambient::flat`) the
+        // alpha layer is taken too: nothing behind it is read there.
+        let flat = role == Role::Miss && crate::ambient::flat();
         if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || ((alpha_too || flat) && layer == crate::ambient::MISS_ALPHA))
         {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
+        let alpha_if_flat = role == Role::Miss && layer == crate::ambient::MISS_ALPHA && !alpha_too;
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
             return false;
@@ -3941,6 +3946,33 @@ impl State {
             }),
             Role::Radiance | Role::Air => image,
         };
+        // The miss program's indoor variant holds no depth of the picture
+        // (a 1x1 texture at its usual place): its reflections take the
+        // light around instead of the sky (`crate::ambient::flat`).
+        if flat
+            && depth.is_none()
+            && let Some((of, image)) = image.as_ref()
+            && of.Format.0 == 26
+            && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        {
+            let ran = crate::ambient::after(list, role, &Views {
+                image: *image,
+                depth: *image,
+                size: [of.Width as u32, of.Height],
+                slices: 1,
+                depth_size: [of.Width as u32 * 2, of.Height * 2],
+                flat: true,
+            });
+            if ran {
+                crate::ambient::note_miss(MissNote::RanFlat(layer));
+            }
+            return ran;
+        }
+        if alpha_if_flat {
+            // The alpha layer with a depth: as the title has it.
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
@@ -4014,6 +4046,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            flat: false,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));
