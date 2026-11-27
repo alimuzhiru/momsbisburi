@@ -412,6 +412,9 @@ struct Lower<'a> {
     /// The program tests rays against tree nodes (`image_bvh*`): its loops stop at
     /// [`TRACE_LOOP_LIMIT`].
     traces: bool,
+    /// Whether this lane has reached the iteration limit of a loop inside another one whose
+    /// latch a branch counts ([`Lower::count_nested`]): a thread's own variable.
+    stopped: Option<V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -1425,6 +1428,12 @@ thread_local! {
     /// The back edges lowered on this thread that leave the program at the iteration limit
     /// ([`Lower::abort_block`]).
     pub(super) static TEST_ABORTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The latches of loops inside others counted on this thread against the thread's limit
+    /// ([`Lower::count_nested`]).
+    pub(super) static TEST_NESTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The latches of loops inside no other counted on this thread at the branch before them
+    /// ([`Lower::latch_of`]).
+    pub(super) static TEST_LATCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -2018,6 +2027,7 @@ impl<'a> Lower<'a> {
             counted: HashMap::new(),
             loops: HashMap::new(),
             traces: p.blocks.iter().any(|b| b.insts.iter().any(|i| i.name().starts_with("image_bvh"))),
+            stopped: None,
         }
     }
 
@@ -13073,12 +13083,24 @@ impl<'a> Lower<'a> {
                 } else if back(self, not_taken) {
                     let stop = self.count_iteration(not_taken, pred::IUGE);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
-                } else if let Some(h) = self.latch_of(b, taken, not_taken) {
-                    let (ok, next) = self.count_next(h, pred::IULT);
+                } else if let Some((h, nested)) = self.latch_of(b, taken, not_taken) {
+                    let (ok, next) = if nested {
+                        self.count_nested(h, false)
+                    } else {
+                        #[cfg(test)]
+                        TEST_LATCHES.set(TEST_LATCHES.get() + 1);
+                        self.count_next(h, pred::IULT)
+                    };
                     self.counted.insert(taken, next);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
-                } else if let Some(h) = self.latch_of(b, not_taken, taken) {
-                    let (stop, next) = self.count_next(h, pred::IUGE);
+                } else if let Some((h, nested)) = self.latch_of(b, not_taken, taken) {
+                    let (stop, next) = if nested {
+                        self.count_nested(h, true)
+                    } else {
+                        #[cfg(test)]
+                        TEST_LATCHES.set(TEST_LATCHES.get() + 1);
+                        self.count_next(h, pred::IUGE)
+                    };
                     self.counted.insert(not_taken, next);
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
@@ -13159,15 +13181,15 @@ impl<'a> Lower<'a> {
     /// and left tiles out where a group's upper half had no tile left.
     /// Other stages keep the back edge's count (a pixel at the limit is still discarded).
     ///
-    /// Only where a lane at the limit then has no loop left to go round: `b`'s other side
-    /// (`other`) is outside the loop, and the loop is inside no other. A lane at the limit of
-    /// a loop inside another one that went on with the outer loop entered the inner one again
-    /// with its count back at 0, as many times as the outer loop's own limit allows: up to
-    /// 4,096 x 4,096 passes a lane where the back edge's count stopped it after 4,096. Walks
-    /// that run to the limit (a ray through a tree the title's builder never built) then hung
-    /// the card (run foxnext, 0x887A0006 at the boat scene, the trace programs
-    /// `CS_RaytracingResolve` among the last bound). Such loops keep the back edge's count.
-    fn latch_of(&self, b: usize, to: usize, other: usize) -> Option<usize> {
+    /// Only where `b`'s other side (`other`) is outside the loop. For a loop inside another
+    /// one (the second of the result), a lane at the limit that went on with the outer loop
+    /// entered the inner one again with its count back at 0, as many times as the outer
+    /// loop's own limit allows: up to 4,096 x 4,096 passes a lane where the back edge's count
+    /// stopped it after 4,096. Walks that run to the limit (a ray through a tree the title's
+    /// builder never built) then hung the card (run foxnext, 0x887A0006 at the boat scene).
+    /// Such loops count by [`Self::count_nested`]: once a lane has reached the limit of one,
+    /// it goes round none of them again.
+    fn latch_of(&self, b: usize, to: usize, other: usize) -> Option<(usize, bool)> {
         if self.x.native.stage != HwStage::Cs {
             return None;
         }
@@ -13176,15 +13198,48 @@ impl<'a> Lower<'a> {
         let only_b = preds.iter().filter(|&&q| self.block[q].is_some()).all(|&q| q == b);
         let body = self.loops.get(&h)?;
         let exits = !body[other];
-        let outermost = self.loops.iter().all(|(&g, inside)| g == h || !inside[h]);
+        let nested = self.loops.iter().any(|(&g, inside)| g != h && inside[h]);
         (to != b
             && only_b
             && exits
-            && outermost
             && self.counters.contains_key(&h)
             && self.rpo[h] <= self.rpo[to]
             && self.rpo[b] < self.rpo[to])
-            .then_some(h)
+            .then_some((h, nested))
+    }
+
+    /// [`Self::count_next`] for a loop inside another one whose latch the branch closing the
+    /// current block counts ([`Self::latch_of`]), with a limit for the whole thread: a lane
+    /// that reaches the iteration limit of one such loop (`stopped`, a variable of the
+    /// thread's own that is not set back when a loop is entered again) leaves it and every
+    /// such loop it comes to after, at their first test. Its outer loops still run to their
+    /// own limits, but go round each inner loop once at most, so a lane's passes stay
+    /// bounded by the limits added, not multiplied, while every lane still leaves each loop
+    /// to the code after it (where the halves of a console wave meet). The result: whether
+    /// the lane stops (`stop`) or goes on, and the count.
+    fn count_nested(&mut self, to: usize, stop: bool) -> (V, V) {
+        #[cfg(test)]
+        TEST_NESTED.set(TEST_NESTED.get() + 1);
+        let (over, next) = self.count_next(to, pred::IUGE);
+        let flag = match self.stopped {
+            Some(g) => g,
+            None => {
+                let z = self.s.m.i32(0);
+                let g = self.s.m.private_global("loop_stopped", z);
+                self.stopped = Some(g);
+                g
+            }
+        };
+        let c = self.cur;
+        let was = self.s.m.load(c, flag);
+        let one = self.s.m.i32(1);
+        let now = self.s.m.select(c, over, one, was);
+        self.s.m.store(c, flag, now);
+        let zero = self.s.m.i32(0);
+        let r = self.s.m.cmp(c, if stop { pred::NE } else { pred::EQ }, now, zero);
+        self.s.m.tag(now, Tag::Counter);
+        self.s.m.tag(r, Tag::Counter);
+        (r, next)
     }
 
     /// [`Self::count_iteration`] without handing the header the count: (the comparison,

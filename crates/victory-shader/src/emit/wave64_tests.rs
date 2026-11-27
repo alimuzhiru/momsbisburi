@@ -1232,7 +1232,7 @@ fn a_tile_list_with_lanes_gone_from_the_upper_half_is_the_consoles() {
 /// group row's upper half empty) gave 32 slots more than tiles and 31-32 tiles twice.
 #[test]
 fn the_waters_tile_list_holds_every_tile_once() {
-    let Some(exchanged) = the_waters_tile_list(false) else { return };
+    let Some(exchanged) = the_waters_tile_list(false, false) else { return };
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
@@ -1250,7 +1250,7 @@ fn the_waters_tile_list_holds_every_tile_once() {
                 for s2 in [u32::MAX, 0xFF00_FF0F, 0x0F0F_F0F0, 0x8000_0001, 0x00FF_FFFF] {
                     let s0 = gx;
                     let s1 = s1 + 2 * (gy - 1);
-                    let got = in_time(&host, &root, &pso, shader, [s0, s1, s2], [gx, gy]);
+                    let got = in_time(&host, &root, &pso, shader, [s0, s1, s2, 0], [gx, gy]);
                     ran += 1;
                     let mut want: Vec<u32> = Vec::new();
                     for y in 0..8 * gy {
@@ -1288,7 +1288,28 @@ fn the_waters_tile_list_holds_every_tile_once() {
 /// does not come back at all. (Run foxnext hung the card, 0x887A0006.)
 #[test]
 fn the_waters_tile_list_walked_to_the_limit_ends_in_time() {
-    let Some(shader) = the_waters_tile_list(true) else { return };
+    walked_to_the_limit(false);
+}
+
+/// [`the_waters_tile_list_walked_to_the_limit_ends_in_time`] with the water's walk inside a
+/// loop of s3 rounds (`the_waters_tile_list`, `rounds`): every round's walk runs to the
+/// limit, so a lane that went round the outer loop with the inner loop's count back at 0 each
+/// time would take s3 times as long, and with an outer limit of 4,096 a hung card. The inner
+/// loop's latch is counted against the thread's limit ([`lower::TEST_NESTED`]), no back edge
+/// leaves the program, and 64 rounds come back in time.
+#[test]
+fn the_waters_tile_list_in_an_outer_loop_walked_to_the_limit_ends_in_time() {
+    walked_to_the_limit(true);
+}
+
+fn walked_to_the_limit(rounds: bool) {
+    lower::TEST_ABORTS.set(0);
+    lower::TEST_NESTED.set(0);
+    let Some(shader) = the_waters_tile_list(true, rounds) else { return };
+    if rounds {
+        assert!(lower::TEST_NESTED.get() > 0, "the walk's latch counted against the thread's limit");
+        assert_eq!(lower::TEST_ABORTS.get(), 0, "a back edge leaves the program");
+    }
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(host) = Host::new(false) else {
         eprintln!("no SM 6.6 hardware device; not run");
@@ -1300,7 +1321,7 @@ fn the_waters_tile_list_walked_to_the_limit_ends_in_time() {
     };
     for (gx, gy) in [(1u32, 1u32), (16, 6)] {
         let (s0, s1) = (gx, 2 * gy);
-        let got = in_time(&host, &root, &pso, &shader, [s0, s1, u32::MAX], [gx, gy]);
+        let got = in_time(&host, &root, &pso, &shader, [s0, s1, u32::MAX, 64], [gx, gy]);
         let (up, down) = (got[0] as usize, got[8] as usize);
         assert!(up + down <= (64 * gx * gy) as usize, "{gx}x{gy}: {up} up, {down} down");
         let mut list: Vec<u32> = got[64..64 + up.min(8192)].to_vec();
@@ -1312,19 +1333,19 @@ fn the_waters_tile_list_walked_to_the_limit_ends_in_time() {
     }
 }
 
-/// One dispatch of the water's tile list (root constants s0..s2, `groups`), its UAV back;
+/// One dispatch of the water's tile list (root constants s0..s3, `groups`), its UAV back;
 /// panics if it takes 1.5 s or more, and ends the process if it has not come back in 30 s.
 fn in_time(
     host: &Host,
     root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
     pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
     shader: &HostShader,
-    s: [u32; 3],
+    s: [u32; 4],
     groups: [u32; 2],
 ) -> Vec<u32> {
     let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
     for u in &shader.user_data {
-        if let (RootType::Constants, 0, d @ 0..=2) = (u.root, u.slot, u.dword) {
+        if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
             ud[u.index as usize] = s[d as usize];
         }
     }
@@ -1360,8 +1381,10 @@ fn in_time(
 /// [`the_waters_tile_list_holds_every_tile_once`] runs it, lowered for 32-lane host waves.
 /// `to_the_limit`: no cell ends a tile's walk and its length has no bound
 /// (`v_min_u32 v7, s0, v8` at 0x27c taken as all ones), so every lane goes round to the
-/// iteration limit.
-fn the_waters_tile_list(to_the_limit: bool) -> Option<HostShader> {
+/// iteration limit. `rounds`: the walk (0x234-0x698, from where EXEC is saved for it to where
+/// it is given back) inside a loop of as many rounds as root constant s3 says (s59 a copy of
+/// it, s58 the round).
+fn the_waters_tile_list(to_the_limit: bool, rounds: bool) -> Option<HostShader> {
     let Ok(src) = std::env::var("VICTORY_TEST_GT") else { return None };
     let bytes = std::fs::read(src).expect("container");
     let c = super::Container::parse(&bytes).expect("container");
@@ -1414,8 +1437,28 @@ fn the_waters_tile_list(to_the_limit: bool) -> Option<HostShader> {
             nop,
         ],
     );
+    if rounds {
+        let (head, tail) = (0x234 / 4, 0x698 / 4 + 1);
+        let mut c = code[..head].to_vec();
+        c.push(sop1(0x03, 58, k(0))); // s_mov_b32 s58, 0
+        c.extend(&code[head..tail]);
+        c.extend([
+            sop2(0x02, 58, 58, k(1)), // s_add_i32 s58, s58, 1
+            0xBF0A_3B3A,              // s_cmp_lt_u32 s58, s59
+        ]);
+        let back = (head + 1) as i32 - (c.len() as i32 + 1);
+        c.push(sopp(0x05, back as i16)); // s_cbranch_scc1 to the round's start
+        c.extend(&code[tail..]);
+        // the branches past the walk to the end (0x6c, 0xb0) skip the 4 words put in
+        for at in [0x6c / 4, 0xb0 / 4] {
+            assert_eq!(c[at] >> 16, 0xBF88, "s_cbranch_execz");
+            c[at] += 4;
+        }
+        code = c;
+    }
     let mut words = vec![
         sop1(0x03, 5, k(0)), // s_mov_b32 s5, 0
+        sop1(0x03, 59, 3),   // s_mov_b32 s59, s3: the rounds
         0x3D << 26 | 0x02 << 18 | 96 << 6 | 2,
         125 << 25, // s_load_dwordx4 s[96:99], s[4:5], 0
     ];
@@ -1468,14 +1511,14 @@ fn a_loop_latch_after_a_branch_leaves_no_way_out_of_the_program() {
     }
 }
 
-/// The water's loop ([`tile_list_words`]) inside a loop of s3 rounds: its latch keeps the
-/// back edge's count, a lane at the limit leaving the program. Counted at the branch instead,
-/// a lane at the inner loop's limit went on with the outer loop and into the inner one again
-/// from 0, up to 4,096 times 4,096 passes: walks that run to the limit then hung the card
-/// (run foxnext, 0x887A0006). The water's own loop, inside no other, is counted at the branch
-/// ([`a_loop_latch_after_a_branch_leaves_no_way_out_of_the_program`]).
+/// The water's loop ([`tile_list_words`]) inside a loop of s3 rounds: its latch is counted at
+/// the branch too, against the thread's limit ([`lower::TEST_NESTED`]), so no back edge leaves
+/// the program. With the loop's own count alone, a lane at the inner loop's limit went on with
+/// the outer loop and into the inner one again from 0, up to 4,096 times 4,096 passes: walks
+/// that run to the limit then hung the card (run foxnext, 0x887A0006). Validated by
+/// `dxil.dll` when present (the limit is a variable of the thread's own).
 #[test]
-fn a_loop_latch_inside_another_loop_keeps_its_count() {
+fn a_loop_latch_inside_another_loop_counts_against_the_threads_limit() {
     let mut w = vec![sop1(0x03, 57, k(0))]; // s_mov_b32 s57, 0
     let outer = w.len();
     w.extend(tile_list_words(true, false));
@@ -1493,13 +1536,21 @@ fn a_loop_latch_inside_another_loop_keeps_its_count() {
     let io = io::raise(&p, &native).expect("io::raise");
     let bytes = crate::dxbc::build(&[]);
     let c = super::Container::parse(&bytes).expect("container");
-    let was = lower::TEST_HOST_WAVE.replace(Some(64));
-    lower::TEST_ABORTS.set(0);
-    let shader = super::emit(&c, &native, &p, &st, &io, &res);
-    let aborts = lower::TEST_ABORTS.get();
-    lower::TEST_HOST_WAVE.set(was);
-    shader.expect("emit");
-    assert!(aborts > 0, "the inner loop's latch counted at the branch");
+    for host_wave in [32, 64] {
+        let was = lower::TEST_HOST_WAVE.replace(Some(host_wave));
+        lower::TEST_ABORTS.set(0);
+        lower::TEST_NESTED.set(0);
+        let shader = super::emit(&c, &native, &p, &st, &io, &res);
+        let (aborts, nested) = (lower::TEST_ABORTS.get(), lower::TEST_NESTED.get());
+        lower::TEST_HOST_WAVE.set(was);
+        let shader = shader.expect("emit");
+        assert!(nested > 0, "the inner loop's latch counted against the thread's limit (host waves of {host_wave})");
+        assert_eq!(aborts, 0, "a back edge leaves the program (host waves of {host_wave})");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+    }
 }
 
 /// [`tile_list_words`] in many groups at once, each thread numbered group * 64 + lane: every
@@ -1587,4 +1638,32 @@ fn a_tile_list_of_many_groups_gives_every_tile_one_slot() {
     }
     assert!(bad.is_empty(), "{} cases differ:\n{}", bad.len(), bad.join("\n"));
     eprintln!("ran on the hardware device: every thread of {groups} groups in the list once");
+}
+
+/// Each container (`.cdxil`) in `VICTORY_TEST_LATCH_DIR`, translated as for a host of 32-lane
+/// waves: how many loop latches the branch before them counts, inside no other loop and
+/// inside another ([`lower::TEST_LATCHES`], [`lower::TEST_NESTED`]), and how many back edges
+/// still leave the program at the limit ([`lower::TEST_ABORTS`]). A census to run by hand
+/// (`--ignored --nocapture`) over programs dumped with `VICTORY_DUMP_MATCH`.
+#[test]
+#[ignore]
+fn latch_census() {
+    let Ok(dir) = std::env::var("VICTORY_TEST_LATCH_DIR") else { return };
+    let mut paths: Vec<_> = std::fs::read_dir(dir).expect("dir").filter_map(Result::ok).map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(bytes) = std::fs::read(&path) else { continue };
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        lower::TEST_ABORTS.set(0);
+        lower::TEST_NESTED.set(0);
+        lower::TEST_LATCHES.set(0);
+        let r = super::translate(&bytes);
+        let counts = (lower::TEST_LATCHES.get(), lower::TEST_NESTED.get(), lower::TEST_ABORTS.get());
+        lower::TEST_HOST_WAVE.set(was);
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        match r {
+            Ok(_) => eprintln!("LATCH {name}: {} outer, {} nested, {} aborts", counts.0, counts.1, counts.2),
+            Err(e) => eprintln!("LATCH {name}: {e}"),
+        }
+    }
 }
