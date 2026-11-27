@@ -10143,6 +10143,7 @@ fn title_window() -> Option<HWND> {
             GetWindowThreadProcessId(hwnd, Some(&mut process));
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
+                && !console_window(hwnd)
             {
                 *(found.0 as *mut Option<HWND>) = Some(hwnd);
                 return false.into();
@@ -10154,6 +10155,25 @@ fn title_window() -> Option<HWND> {
     // SAFETY: the callback only writes `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
     found
+}
+
+/// A window of this process that is not the title's: the pseudo console
+/// Windows Terminal makes for a console it hosts (0x0, visible, reported as
+/// ours), or a classic console window. Presenting to one of those left the
+/// title's own window white for a whole run when it came first in z-order.
+fn console_window(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut class = [0u16; 64];
+    // SAFETY: a window handle from the enumeration and a buffer of ours.
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    let class = String::from_utf16_lossy(&class[..n.min(class.len())]);
+    if class == "PseudoConsoleWindow" || class == "ConsoleWindowClass" {
+        return true;
+    }
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: as above.
+    let sized = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) }.is_ok();
+    sized && (rect.right - rect.left <= 0 || rect.bottom - rect.top <= 0)
 }
 
 /// `state` without the bits the host texture's flags forbid: the console
