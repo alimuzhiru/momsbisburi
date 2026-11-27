@@ -153,11 +153,45 @@ pub(crate) fn priority_on() -> bool {
 /// line, the card copies' and windows' lines), for what the driver makes
 /// without asking (frame generation's buffers) and so that new memory needs
 /// no eviction first.
+///
+/// At most a tenth of the budget the lines are weighed against (so 680 MB of
+/// a 6,800 MB budget): on a small card the textures keep their room first.
 pub(crate) fn headroom() -> u64 {
     static MB: OnceLock<u64> = OnceLock::new();
-    *MB.get_or_init(|| {
+    let asked = *MB.get_or_init(|| {
         std::env::var("VICTORY_VRAM_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(8192)
-    }) << 20
+    }) << 20;
+    if asked == 0 {
+        return 0;
+    }
+    match BUDGET.load(Relaxed) {
+        0 => asked,
+        budget => asked.min(budget / 10),
+    }
+}
+
+/// The last budget [`headroom`] was weighed against (`Host::video_memory`).
+static BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// `Host::video_memory` saw `budget` (capped).
+pub(crate) fn saw_budget(budget: u64) {
+    BUDGET.store(budget, Relaxed);
+}
+
+/// The budget the system gives us, `budget` bytes, as our accounting takes
+/// it: at most `VICTORY_VRAM_BUDGET_MB` (unset, the default: as it is), so
+/// that an 8 GB card (budget some 6,500-7,000 MB) can be tried on a bigger
+/// one. Every fill line of ours follows `Host::video_memory`'s budget.
+pub(crate) fn capped_budget(budget: u64) -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb >= 1024);
+        if let Some(mb) = mb {
+            tracing::info!(budget_mb = mb, "the card's budget is taken as at most this (VICTORY_VRAM_BUDGET_MB)");
+        }
+        mb.map_or(u64::MAX, |mb| mb << 20)
+    });
+    budget.min(cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -667,12 +701,14 @@ pub(crate) fn log(memory: Option<[[u64; 4]; 2]>) {
         .collect();
     let [own, shared] = memory.unwrap_or_default();
     tracing::info!(
-        "card memory census (VICTORY_MEMORY_CENSUS): the system counts {:.0} MB of the card's in use (budget {:.0}) and {:.0} MB of the PC's shared with it; \
+        "card memory census (VICTORY_MEMORY_CENSUS): the system counts {:.0} MB of the card's in use (budget {:.0}, taken as {:.0}; headroom {:.0}) and {:.0} MB of the PC's shared with it; \
          we hold {:.0} MB in the card's memory: {}; and {:.0} MB in the PC's: {}; placed in our heaps: {}; \
          so not ours in the card's (driver, pipelines, DLSS, swap chain) less what was moved out: {:.0} MB; \
          moved out of the card's for want of room (shared use less ours in the PC's, estimate): {:.0} MB; priorities set: {}",
         mb(own[1]),
         mb(own[0]),
+        mb(capped_budget(own[0])),
+        mb(headroom()),
         mb(shared[1]),
         mb(total[CARD]),
         parts[CARD].join(", "),
