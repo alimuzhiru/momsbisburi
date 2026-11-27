@@ -66,7 +66,11 @@ $settings = @{
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
     # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    VICTORY_AMBIENT = '0.8'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Indirect light as a flat stand-in (constant:0.3), not the estimate from the frame (0.8): with the estimate the
+    # title's left-over probe light turned foliage purple/magenta on the DLSS path. Boat scene, DLSS performance:
+    # 23.8 -> 24.2 fps median, purple pixels 0.22 % -> 0.06 %, dark one-frame cells 6.3 -> 5.1 a burst; the user
+    # played it and found it good (2026-11-27).
+    VICTORY_AMBIENT = 'constant:0.3'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
