@@ -424,7 +424,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     unsafe {
         let methods = *raw.cast::<*const [Method; 3]>();
         ((*methods)[1])(raw);
-        ((*methods)[2])(raw)
+        let n = ((*methods)[2])(raw);
+        // The pool of buffers used again holds one more (VICTORY_RECYCLE).
+        if recycle::held(raw as usize) { n.saturating_sub(1) } else { n }
     }
 }
 
