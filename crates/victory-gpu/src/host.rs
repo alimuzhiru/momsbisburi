@@ -846,12 +846,7 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => {
-            // The card's table of static samplers in the fixed order, before
-            // any root signature (`pipeline::samplers`).
-            crate::pipeline::samplers::prelude(&host.device);
-            Some(host)
-        }
+        Ok(host) => Some(host),
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
@@ -923,6 +918,13 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // The card's table of static samplers in the fixed order, before
+        // any root signature (`pipeline::samplers`): before Streamline is
+        // given the device too, as NGX makes static samplers of its own when
+        // DLSS loads (with them first, every place of ours moved, and no
+        // pipeline the warm made, without DLSS, came from the driver's cache
+        // in a run: run foxpipe3).
+        crate::pipeline::samplers::prelude(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
