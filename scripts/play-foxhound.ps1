@@ -45,9 +45,9 @@ $settings = @{
     # title writes is then sent up whole over what shaders wrote there, and parts of characters went black
     # for a frame (a white shirt, a cap). Off: boat scene median 21.9 fps against 22.4 with it.
     # Fetched pieces checked against what their flight ended with, and fetched again when a later flight
-    # was still at them: with the relay those torn pieces (4-5 a frame in the boat scene) were sent up
-    # again over the card's bytes, and parts of characters went black for a frame. 23.0 fps median with
-    # it against 21.9 without (2026-11-27, RTX 5060 Ti; VICTORY_RELAY=1 fixed it too but cost 15.3 fps).
+    # was still at them (4-5 torn pieces a frame in the boat scene). 23.0 fps median with it against 21.9
+    # without (2026-11-27, RTX 5060 Ti). It does not remove the one-frame black or stretched parts of
+    # characters in cutscenes: denser screenshot sampling later found them with it, and with VICTORY_RELAY=1.
     VICTORY_FETCH_CHECK = '1'
     # The title's page-mapping copies kept without Windows views (no cutscene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
