@@ -1,0 +1,105 @@
+# Quick start on an RTX card (tested: RTX 5070; written for an RTX 3060 too)
+
+This branch is foxhound plus these fixes:
+
+- **Pipelines stay compiled between runs.** Static samplers come in one fixed order, before DLSS loads, and `warm` runs one process at a time. Before this, about 1,200 pipelines were compiled live in every run, and the prison flashback ran at 3–4 fps. It now runs at about 27 fps.
+- **Water.** The wave64 loop fix removes the dark tiles and blotches.
+- **Less RAM.** `VICTORY_TRIM_MAPPED` keeps the driver's shader-cache files out of RAM.
+- **Shader translation.** Translation and warm do the biggest jobs first.
+
+You need your **own** dump of the title (the folder with `game_scarlett_master.exe`). Nothing of the game is in this
+repository.
+
+## 1. What you need
+
+- Windows 10/11 x64, **32 GB RAM** (the title uses ~20 GB), an SSD with ~60 GB free for caches.
+- An NVIDIA RTX card with a current driver.
+  - **RTX 3060:** DLSS Super Resolution works. DLSS **Frame Generation does not**; it needs an RTX 40 or later card, so don't use `-FrameGen`.
+  - **8 GB cards:** the 1440p settings may run out of video memory. Try `-Dlss performance` or `-Res 1080to1440` (see step 6).
+- [Rust](https://rustup.rs) and the Visual Studio Build Tools with "Desktop development with C++".
+- Git.
+
+## 2. Get and build it
+
+```powershell
+git clone -b foxhound https://github.com/alimuzhiru/victory-fork.git foxhound
+cd foxhound
+cargo build --release --locked -p victory
+```
+
+Copy `victory.example.toml` to `victory.toml` and set `game_dir` to your dump's folder. Keep the dump **outside** this
+folder.
+
+## 3. DLSS (recommended)
+
+1. Download NVIDIA's Streamline SDK `streamline-sdk-v2.14.16.zip` from
+   <https://github.com/NVIDIA-RTX/Streamline/releases>. It comes under NVIDIA's licence, which you accept yourself.
+2. Unzip it outside the repository, for example to `C:\dev\sdk\streamline-sdk-v2.14.16`.
+3. If you unzipped it somewhere else, set the variable once:
+
+   ```powershell
+   [Environment]::SetEnvironmentVariable('VICTORY_STREAMLINE_DIR', 'D:\sdk\streamline-sdk-v2.14.16\bin\x64', 'User')
+   ```
+
+   Open a new PowerShell window afterwards.
+
+## 4. NVIDIA shader cache: set it to Unlimited
+
+**NVIDIA App → Graphics → Global Settings → Shader Cache Size → Unlimited.** If the app doesn't show it, use the NVIDIA
+Control Panel from the Microsoft Store: Manage 3D settings → Shader Cache Size.
+
+Without this, the driver throws compiled pipelines away and you compile them again every run. Do not clear the DirectX
+shader cache in Disk Cleanup.
+
+## 5. Pre-compile (do this in order)
+
+Use the **same** `-Dlss` / `-Res` options here as when you play; the driver's cache depends on them. Close the game
+while these run.
+
+```powershell
+# a) Translate every shader ahead. Once per build of this branch; a few minutes (all CPU cores).
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -Shaders
+
+# b) Play once (or let it run 10 minutes into the first mission). This first run stutters and may show black
+#    screens while pipelines compile. It writes down every pipeline the title makes (the "pipeline book").
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+
+# c) Compile the pipelines that run drew with. A few minutes.
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe' -Warm
+```
+
+From now on, play normally. A new area compiles its pipelines once, the first time you reach it. Run `-Warm` again
+after a long session to compile what you newly reached.
+
+Optional: `-Warm -All` compiles every pipeline the title ever created. That's 80,000+, and takes hours today because a
+few take 10–80 s each; a faster version is being worked on. Leave it running overnight if you want it.
+
+Redo step a) and c) after you pull a new version of this branch or after an NVIDIA driver update.
+
+## 6. Play
+
+```powershell
+.\scripts\play-foxhound.ps1 -Exe 'D:\MyDump\game_scarlett_master.exe'
+```
+
+The default is Series X profile, 2560x1440 output and DLSS Quality. It is sharpest on a 1080p or 1440p monitor.
+
+| If it's too slow / out of video memory | Option |
+|---|---|
+| Smaller scene, DLSS does more | `-Dlss balanced` or `-Dlss performance` |
+| Scene 1920x1080, the title upscales | `-Res 1080to1440 -Dlss off` |
+
+Measured on an i9-12900KF + RTX 5070 12 GB: about 20 fps in boat gameplay and about 27 fps in the prison
+flashback (once warmed up). The frame rate is limited by the CPU work of the layer, not the GPU, so a 3060 should land
+in a similar range if your CPU is comparable.
+
+Each run writes a log to `%LOCALAPPDATA%\victory\logs`. Send that log and a screenshot when something looks wrong.
+
+## Known issues
+
+- The intro and first scene load take about a minute.
+- Single-frame hitches at some cutscene cuts.
+- Short low-detail stand-ins right after some cuts.
+- Black water under the mangroves in one cutscene.
+- Ray tracing is off: an estimate stands in for indirect light and reflections.
+- The title sometimes ends itself through its own thread watchdog (a crash at title+0x2215c35). Start it again.

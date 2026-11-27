@@ -7,6 +7,10 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\play-foxhound.ps1 -Exe ... -Shaders             translate every shader ahead (once per build, minutes)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Warm                compile the pipelines earlier runs drew with (minutes)
+#   .\scripts\play-foxhound.ps1 -Exe ... -Warm -All           compile every pipeline earlier runs created (hours)
+# -Shaders and -Warm use the same switches as play (same -Dlss / -Res / -SeriesS), which the driver's cache needs.
 #
 # Build first (README). Run from a normal window, not as administrator. Each run writes a log to
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
@@ -23,7 +27,12 @@ param(
     [switch]$FrameGen,
     # Frames begin every 1/Fps s whatever the title asks (it asks 1/30); the frame time is the layer's limit.
     [ValidateRange(1, 1000)][int]$Fps = 0,
-    [hashtable]$More = @{}
+    [hashtable]$More = @{},
+    # Instead of playing: translate every shader of the dump into the shader cache.
+    [switch]$Shaders,
+    # Instead of playing: compile pipelines ahead (`victory warm --used`; with -All every one in the book).
+    [switch]$Warm,
+    [switch]$All
 )
 $repo = Split-Path $PSScriptRoot -Parent
 $settings = @{
@@ -52,6 +61,8 @@ $settings = @{
     VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
     # Pipelines the title makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
+    # The driver's shader cache file views kept out of the working set every 2 s (several GB less RAM)
+    VICTORY_TRIM_MAPPED = '2'
 }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
@@ -77,6 +88,20 @@ if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
 $paths = 'VICTORY_CONFIG', 'VICTORY_GAME_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_DATA_DIR', 'VICTORY_STREAMLINE_DIR'
 Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+
+if ($Shaders -or $Warm) {
+    Push-Location $repo
+    try {
+        if ($Shaders) {
+            $dir = Split-Path (Resolve-Path -LiteralPath $Exe).Path -Parent
+            $files = 'shaders.rpf', 'game_scarlett_master.exe', 'XboxBvhBuilder.dll', 'amd_fidelityfx_upscaler_xbox.dll' |
+                ForEach-Object { Join-Path $dir $_ } | Where-Object { Test-Path -LiteralPath $_ }
+            & $victory shaders @files
+        }
+        if ($Warm) { if ($All) { & $victory warm } else { & $victory warm --used } }
+    } finally { Pop-Location }
+    return
+}
 
 $logs = Join-Path $env:LOCALAPPDATA 'victory\logs'; New-Item -ItemType Directory -Force $logs | Out-Null
 $log = Join-Path $logs ('foxhound-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
