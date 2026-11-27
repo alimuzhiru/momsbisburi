@@ -189,6 +189,51 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// Whether the runs a submission sends are copied out of the CPU sides on
+/// the threads that write its pairs, in pieces of about [`PIECE`] bytes
+/// (`VICTORY_SEND_WIDE=0`: on this thread, as before, unless they are more
+/// than 4 MiB). Some 15 MB a frame in about 0.9 MB a submission, into
+/// upload memory, by the submitting thread alone (`shadow::copy_all` spreads
+/// only above 4 MiB); the threads are awake for the pairs already. Each run
+/// has its own place in the memory, and the CPU sides are written by
+/// nothing else while the submission lock is held.
+fn wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WIDE").is_none_or(|v| v != "0"))
+}
+
+/// About this many bytes to a piece of [`wide`]'s.
+const PIECE: usize = 128 << 10;
+
+/// `moves` (from, to, bytes) as pieces of about `piece` bytes: long ones
+/// cut, short ones together, in order. None (the caller copies them itself)
+/// below two pieces' worth.
+fn pieces(moves: &[(usize, usize, usize)], piece: usize) -> Vec<Vec<(usize, usize, usize)>> {
+    let all: usize = moves.iter().map(|m| m.2).sum();
+    if all < 2 * piece {
+        return Vec::new();
+    }
+    let mut out: Vec<Vec<(usize, usize, usize)>> = Vec::new();
+    let (mut group, mut bytes) = (Vec::new(), 0);
+    for &(src, dst, len) in moves {
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(piece - bytes);
+            group.push((src + done, dst + done, n));
+            (done, bytes) = (done + n, bytes + n);
+            if bytes == piece {
+                out.push(std::mem::take(&mut group));
+                bytes = 0;
+            }
+        }
+    }
+    if !group.is_empty() {
+        out.push(group);
+    }
+    out
+}
+
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -244,11 +289,28 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
-    crate::land::each_under(work.len(), &one);
+    // The runs as well, in pieces, on the same threads ([`wide`]).
+    let pieces = if wide() { pieces(&moves, PIECE) } else { Vec::new() };
+    let each = |i: usize| match i.checked_sub(work.len()) {
+        None => one(i),
+        Some(p) => {
+            for &(src, dst, len) in &pieces[p] {
+                // SAFETY: a run of a copy's CPU side (which the thread that
+                // asked, and waits, alone writes in these ranges) to its own
+                // place in the memory, apart from every other run's.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        }
+    };
+    crate::land::each_under(work.len() + pieces.len(), &each);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if pieces.is_empty() {
+        crate::shadow::copy_all(moves);
+    } else {
+        super::fine::add(super::fine::SEND_PIECES, pieces.len() as u64);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -325,5 +387,38 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pieces;
+
+    #[test]
+    fn pieces_cover_every_byte_once_in_order() {
+        let moves = vec![(1000, 50_000, 300), (9000, 60_000, 1000), (20_000, 70_000, 50), (40_000, 80_000, 2500)];
+        let out = pieces(&moves, 512);
+        assert!(out.len() >= 7);
+        let flat: Vec<(usize, usize, usize)> = out.iter().flatten().copied().collect();
+        // Every piece but the last holds exactly 512 bytes.
+        for p in &out[..out.len() - 1] {
+            assert_eq!(p.iter().map(|m| m.2).sum::<usize>(), 512);
+        }
+        // Joined again, the pieces are the moves.
+        let mut joined: Vec<(usize, usize, usize)> = Vec::new();
+        for (src, dst, len) in flat {
+            match joined.last_mut() {
+                Some(last) if last.0 + last.2 == src && last.1 + last.2 == dst => last.2 += len,
+                _ => joined.push((src, dst, len)),
+            }
+        }
+        assert_eq!(joined, moves);
+    }
+
+    #[test]
+    fn few_bytes_stay_on_one_thread() {
+        assert!(pieces(&[(0, 4096, 100), (500, 8192, 200)], 512).is_empty());
+        assert!(pieces(&[], 512).is_empty());
+        assert_eq!(pieces(&[(0, 1 << 20, 1024)], 512).len(), 2);
     }
 }
