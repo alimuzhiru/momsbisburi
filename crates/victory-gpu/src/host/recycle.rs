@@ -15,7 +15,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use windows::core::Interface;
@@ -71,6 +72,26 @@ struct Pool {
     free_bytes: u64,
 }
 
+/// The buffers lent out, by address: [`crate::host::references`] leaves
+/// out the pool's reference to them, as the owner-alone tests of the copies
+/// of windows and the like expect.
+static LENT: RwLock<Option<HashSet<usize>>> = RwLock::new(None);
+
+/// Whether the pool holds a reference to `raw` that a caller does not see.
+pub(crate) fn held(raw: usize) -> bool {
+    on() && LENT.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&raw))
+}
+
+fn mark(raw: usize, lent: bool) {
+    let mut set = LENT.write().unwrap_or_else(|e| e.into_inner());
+    let set = set.get_or_insert_with(HashSet::new);
+    if lent {
+        set.insert(raw);
+    } else {
+        set.remove(&raw);
+    }
+}
+
 static POOLS: [Mutex<Option<Pool>>; 3] = [const { Mutex::new(None) }; 3];
 
 /// Per kind: made, used again, bytes used again, released past the cap.
@@ -100,6 +121,7 @@ impl Pool {
             looked += 1;
             if references(&self.lent[self.cursor].buffer) == 1 {
                 let e = self.lent.swap_remove(self.cursor);
+                mark(e.buffer.as_raw() as usize, false);
                 // The longest waiting go first, past the cap.
                 while self.free_bytes + e.width > keep()
                     && let Some(w) = self.order.pop_front()
@@ -136,6 +158,7 @@ pub(crate) fn take(kind: Kind, width: u64) -> Option<(ID3D12Resource, *mut u8)> 
         let e = pool.free.get_mut(&width).and_then(VecDeque::pop_back)?;
         pool.free_bytes -= e.width;
         let out = (e.buffer.clone(), e.data);
+        mark(e.buffer.as_raw() as usize, true);
         pool.lent.push(e);
         out
     };
@@ -173,6 +196,7 @@ pub(crate) fn lend(kind: Kind, buffer: &ID3D12Resource, data: *mut u8, width: u6
     }
     STATS[kind as usize][0].fetch_add(1, Ordering::Relaxed);
     let mut pool = POOLS[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
+    mark(buffer.as_raw() as usize, true);
     pool.get_or_insert_with(Pool::default).lent.push(Entry {
         buffer: buffer.clone(),
         data: data as usize,
