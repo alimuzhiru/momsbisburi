@@ -1232,7 +1232,137 @@ fn a_tile_list_with_lanes_gone_from_the_upper_half_is_the_consoles() {
 /// group row's upper half empty) gave 32 slots more than tiles and 31-32 tiles twice.
 #[test]
 fn the_waters_tile_list_holds_every_tile_once() {
-    let Ok(src) = std::env::var("VICTORY_TEST_GT") else { return };
+    let Some(exchanged) = the_waters_tile_list(false) else { return };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let mut bad = Vec::new();
+    let mut ran = 0;
+    for (name, shader) in [("two host waves", &exchanged)] {
+        let Ok((root, pso)) = host.compute_pipeline(shader) else {
+            eprintln!("the hardware device does not take {name}; not run");
+            return;
+        };
+        for (gx, gy) in [(1u32, 1u32), (16, 6)] {
+            for s1 in [1u32, 2] {
+                for s2 in [u32::MAX, 0xFF00_FF0F, 0x0F0F_F0F0, 0x8000_0001, 0x00FF_FFFF] {
+                    let s0 = gx;
+                    let s1 = s1 + 2 * (gy - 1);
+                    let got = in_time(&host, &root, &pso, shader, [s0, s1, s2], [gx, gy]);
+                    ran += 1;
+                    let mut want: Vec<u32> = Vec::new();
+                    for y in 0..8 * gy {
+                        for x in 0..8 * gx {
+                            if y < 4 * s1 && x < 8 * s0 && s2 >> ((y & 3) * 8 + (x & 7)) & 1 != 0 {
+                                want.push(y << 19 | x << 3);
+                            }
+                        }
+                    }
+                    want.sort();
+                    let (up, down) = (got[0] as usize, got[8] as usize);
+                    let mut list: Vec<u32> = got[64..64 + up.min(8192)].to_vec();
+                    list.extend(&got[64 + 8192 - down.min(8192)..64 + 8192]);
+                    list.sort();
+                    if list != want {
+                        let twice = list.windows(2).filter(|w| w[0] == w[1]).count();
+                        let missing = want.iter().filter(|t| list.binary_search(t).is_err()).count();
+                        bad.push(format!(
+                            "{name}: {gx}x{gy} groups, s1 {s1} s2 {s2:#x}: {up} up, {down} down for {} tiles; {twice} twice, {missing} missing",
+                            want.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("ran {ran} dispatches");
+    assert!(bad.is_empty(), "{} cases differ:\n{}", bad.len(), bad.join("\n"));
+}
+
+/// The water's tile list with no cell ever ending a tile's walk and no bound on its length
+/// (`the_waters_tile_list`, `to_the_limit`): every lane goes round the loop to the iteration
+/// limit, then leaves it for the allocation. On the card within a time a hang would not keep
+/// (well under Windows' 2 s), no tile listed twice. A watchdog ends the tests if a dispatch
+/// does not come back at all. (Run foxnext hung the card, 0x887A0006.)
+#[test]
+fn the_waters_tile_list_walked_to_the_limit_ends_in_time() {
+    let Some(shader) = the_waters_tile_list(true) else { return };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(host) = Host::new(false) else {
+        eprintln!("no SM 6.6 hardware device; not run");
+        return;
+    };
+    let Ok((root, pso)) = host.compute_pipeline(&shader) else {
+        eprintln!("the hardware device does not take this program; not run");
+        return;
+    };
+    for (gx, gy) in [(1u32, 1u32), (16, 6)] {
+        let (s0, s1) = (gx, 2 * gy);
+        let got = in_time(&host, &root, &pso, &shader, [s0, s1, u32::MAX], [gx, gy]);
+        let (up, down) = (got[0] as usize, got[8] as usize);
+        assert!(up + down <= (64 * gx * gy) as usize, "{gx}x{gy}: {up} up, {down} down");
+        let mut list: Vec<u32> = got[64..64 + up.min(8192)].to_vec();
+        list.extend(&got[64 + 8192 - down.min(8192)..64 + 8192]);
+        list.sort();
+        let twice = list.windows(2).filter(|w| w[0] == w[1]).count();
+        assert_eq!(twice, 0, "{gx}x{gy}: tiles listed twice");
+        eprintln!("{gx}x{gy} groups walked to the limit: {up} up, {down} down");
+    }
+}
+
+/// One dispatch of the water's tile list (root constants s0..s2, `groups`), its UAV back;
+/// panics if it takes 1.5 s or more, and ends the process if it has not come back in 30 s.
+fn in_time(
+    host: &Host,
+    root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature,
+    pso: &windows::Win32::Graphics::Direct3D12::ID3D12PipelineState,
+    shader: &HostShader,
+    s: [u32; 3],
+    groups: [u32; 2],
+) -> Vec<u32> {
+    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    for u in &shader.user_data {
+        if let (RootType::Constants, 0, d @ 0..=2) = (u.root, u.slot, u.dword) {
+            ud[u.index as usize] = s[d as usize];
+        }
+    }
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let dog = std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(std::time::Duration::from_secs(30)) {
+            eprintln!("the water's tile list did not come back from the card in 30 s: hung");
+            std::process::exit(101);
+        }
+    });
+    let started = std::time::Instant::now();
+    let got = host
+        .dispatch(
+            root,
+            pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(64 + 8192)],
+                samplers: &[],
+                groups: [groups[0], groups[1], 1],
+            },
+        )
+        .unwrap_or_else(|e| panic!("dispatch failed (the card hung?): {e}"))
+        .swap_remove(0);
+    let took = started.elapsed();
+    drop(done);
+    let _ = dog.join();
+    assert!(took.as_secs_f64() < 1.5, "the dispatch took {took:?}");
+    got
+}
+
+/// The water's tile list program itself (`VICTORY_TEST_GT=<its container>`; None without), as
+/// [`the_waters_tile_list_holds_every_tile_once`] runs it, lowered for 32-lane host waves.
+/// `to_the_limit`: no cell ends a tile's walk and its length has no bound
+/// (`v_min_u32 v7, s0, v8` at 0x27c taken as all ones), so every lane goes round to the
+/// iteration limit.
+fn the_waters_tile_list(to_the_limit: bool) -> Option<HostShader> {
+    let Ok(src) = std::env::var("VICTORY_TEST_GT") else { return None };
     let bytes = std::fs::read(src).expect("container");
     let c = super::Container::parse(&bytes).expect("container");
     let dxil = c.part(crate::dxbc::FourCC::DXIL).expect("DXIL").data;
@@ -1264,6 +1394,13 @@ fn the_waters_tile_list_holds_every_tile_once() {
         put(at, &[vop2(0x1B, 11, LIT, 10), 0x10]); // v11 = v10 & 16: a cell that stops the walk
     }
     put(0x64c, &[vop2(0x1B, 9, LIT, 8), 0x10]);
+    if to_the_limit {
+        put(0x27c, &[vop1(0x01, 7, 193)]); // v_mov_b32 v7, -1: no bound on the walk
+        for at in [0x2ec, 0x334, 0x37c, 0x3c4, 0x40c, 0x454, 0x49c, 0x4e4, 0x52c, 0x574, 0x5bc, 0x604] {
+            put(at, &[vop1(0x01, 11, k(0)), nop]); // v11 = 0: no cell stops it
+        }
+        put(0x64c, &[vop1(0x01, 9, k(0)), nop]);
+    }
     put(0x74c, &[sop1(0x03, 2, LIT), 8192]); // the list's size
     put(
         0x788,
@@ -1296,70 +1433,11 @@ fn the_waters_tile_list_holds_every_tile_once() {
     let was = lower::TEST_HOST_WAVE.replace(Some(32));
     let exchanged = super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
     lower::TEST_HOST_WAVE.set(was);
-    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let Ok(host) = Host::new(false) else {
-        eprintln!("no SM 6.6 hardware device; not run");
-        return;
-    };
-    let mut bad = Vec::new();
-    let mut ran = 0;
-    for (name, shader) in [("two host waves", &exchanged)] {
-        let Ok((root, pso)) = host.compute_pipeline(shader) else {
-            eprintln!("the hardware device does not take {name}; not run");
-            return;
-        };
-        for (gx, gy) in [(1u32, 1u32), (16, 6)] {
-            for s1 in [1u32, 2] {
-                for s2 in [u32::MAX, 0xFF00_FF0F, 0x0F0F_F0F0, 0x8000_0001, 0x00FF_FFFF] {
-                    let s0 = gx;
-                    let s1 = s1 + 2 * (gy - 1);
-                    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
-                    for u in &shader.user_data {
-                        if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
-                            ud[u.index as usize] = [s0, s1, s2, 0][d as usize];
-                        }
-                    }
-                    let got = host
-                        .dispatch(
-                            &root,
-                            &pso,
-                            &Dispatch {
-                                roots: vec![(0, Root::Constants(ud))],
-                                views: &[View::RawUav(64 + 8192)],
-                                samplers: &[],
-                                groups: [gx, gy, 1],
-                            },
-                        )
-                        .unwrap_or_else(|e| panic!("dispatch failed: {e}"))
-                        .swap_remove(0);
-                    ran += 1;
-                    let mut want: Vec<u32> = Vec::new();
-                    for y in 0..8 * gy {
-                        for x in 0..8 * gx {
-                            if y < 4 * s1 && x < 8 * s0 && s2 >> ((y & 3) * 8 + (x & 7)) & 1 != 0 {
-                                want.push(y << 19 | x << 3);
-                            }
-                        }
-                    }
-                    want.sort();
-                    let (up, down) = (got[0] as usize, got[8] as usize);
-                    let mut list: Vec<u32> = got[64..64 + up.min(8192)].to_vec();
-                    list.extend(&got[64 + 8192 - down.min(8192)..64 + 8192]);
-                    list.sort();
-                    if list != want {
-                        let twice = list.windows(2).filter(|w| w[0] == w[1]).count();
-                        let missing = want.iter().filter(|t| list.binary_search(t).is_err()).count();
-                        bad.push(format!(
-                            "{name}: {gx}x{gy} groups, s1 {s1} s2 {s2:#x}: {up} up, {down} down for {} tiles; {twice} twice, {missing} missing",
-                            want.len()
-                        ));
-                    }
-                }
-            }
-        }
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = exchanged.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
     }
-    eprintln!("ran {ran} dispatches");
-    assert!(bad.is_empty(), "{} cases differ:\n{}", bad.len(), bad.join("\n"));
+    Some(exchanged)
 }
 
 /// The water's loop (0x288-0x694): its exit test is `s_cbranch_scc1` to a block that sets
@@ -1388,6 +1466,40 @@ fn a_loop_latch_after_a_branch_leaves_no_way_out_of_the_program() {
         shader.expect("emit");
         assert_eq!(aborts, 0, "a back edge leaves the program (host waves of {host_wave})");
     }
+}
+
+/// The water's loop ([`tile_list_words`]) inside a loop of s3 rounds: its latch keeps the
+/// back edge's count, a lane at the limit leaving the program. Counted at the branch instead,
+/// a lane at the inner loop's limit went on with the outer loop and into the inner one again
+/// from 0, up to 4,096 times 4,096 passes: walks that run to the limit then hung the card
+/// (run foxnext, 0x887A0006). The water's own loop, inside no other, is counted at the branch
+/// ([`a_loop_latch_after_a_branch_leaves_no_way_out_of_the_program`]).
+#[test]
+fn a_loop_latch_inside_another_loop_keeps_its_count() {
+    let mut w = vec![sop1(0x03, 57, k(0))]; // s_mov_b32 s57, 0
+    let outer = w.len();
+    w.extend(tile_list_words(true, false));
+    w.extend([
+        sop1(0x04, EXEC, 12),     // s_mov_b64 exec, s[12:13]
+        sop2(0x02, 57, 57, k(1)), // s_add_i32 s57, s57, 1
+        0xBF0A_0339,              // s_cmp_lt_u32 s57, s3
+    ]);
+    let back = outer as i32 - (w.len() as i32 + 1);
+    w.push(sopp(0x05, back as i16)); // s_cbranch_scc1 to the outer loop's head
+    let native = native_with(&w, true, 64, 0);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let st = structure::structure(&p).expect("structure");
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+    let io = io::raise(&p, &native).expect("io::raise");
+    let bytes = crate::dxbc::build(&[]);
+    let c = super::Container::parse(&bytes).expect("container");
+    let was = lower::TEST_HOST_WAVE.replace(Some(64));
+    lower::TEST_ABORTS.set(0);
+    let shader = super::emit(&c, &native, &p, &st, &io, &res);
+    let aborts = lower::TEST_ABORTS.get();
+    lower::TEST_HOST_WAVE.set(was);
+    shader.expect("emit");
+    assert!(aborts > 0, "the inner loop's latch counted at the branch");
 }
 
 /// [`tile_list_words`] in many groups at once, each thread numbered group * 64 + lane: every
