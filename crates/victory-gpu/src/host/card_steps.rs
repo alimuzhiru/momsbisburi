@@ -411,13 +411,17 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
     Ok(shadow)
 }
 
-/// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// What the steps of `runs` do, which step each is (its list by address,
+/// its place in it), and where a fill's bytes go (read here, under the
+/// list's lock, where each fill looked for its list and took the lock again:
+/// some 5,000 a frame). `written`: what flights may write.
+#[allow(clippy::type_complexity)]
+fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>, Vec<Option<FillTo>>) {
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
     let mut steps = Vec::new();
+    let mut fills = Vec::new();
     for list in runs {
         for (i, step) in list.deferred().copies.iter().enumerate() {
             does.push(match step {
@@ -457,9 +461,13 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            fills.push(match step {
+                Step::Fill(_, _, _, to) => to.clone(),
+                _ => None,
+            });
         }
     }
-    (does, steps)
+    (does, steps, fills)
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -477,7 +485,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps, _) = does_of(&written, runs);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -507,16 +515,6 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
-
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
-    }
-}
 
 /// A step done on the card.
 struct Op {
@@ -657,24 +655,35 @@ impl Host {
     /// now is reads of title memory that can all be done on the card
     /// ([`stage`]), the list that does them. `None` if nothing is in the
     /// way or the old wait is due. Under the submission lock.
-    pub(super) fn card_steps(&self, runs: &[&HostList]) -> Option<Taken> {
+    ///
+    /// With it, whether the walk found that nothing flights write is in the
+    /// way of a step (`late_blocked` then needs only the copies done on the
+    /// card: [`late_copied_read`]).
+    pub(super) fn card_steps(&self, runs: &[&HostList]) -> (Option<Taken>, bool) {
         if stage() == 0 || !relay_exact() {
-            return None;
+            return (None, false);
         }
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
-                return None;
+                return (None, true);
             }
             (line.written.clone(), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
+        let walk = std::time::Instant::now();
+        let blocked = blocked_by(&written, runs, false);
+        super::fine::since(super::fine::STEPS_WALK, walk);
+        if blocked.is_none() {
+            return (None, true);
+        }
+        let taking = std::time::Instant::now();
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
             self.take_steps(&written, runs)
         };
-        match taken {
+        super::fine::since(super::fine::STEPS_TAKE, taking);
+        let taken = match taken {
             Ok(taken) => taken,
             Err(why) => {
                 DONE[3].fetch_add(1, Ordering::Relaxed);
@@ -683,12 +692,13 @@ impl Host {
                 let _ = why;
                 None
             }
-        }
+        };
+        (taken, false)
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, steps) = does_of(written, runs);
+        let (does, steps, fills) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
@@ -766,7 +776,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match fills[i].clone() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
@@ -838,6 +848,7 @@ impl Host {
         // several threads, a slot always on the same one, in the steps'
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
+        let slots = std::time::Instant::now();
         crate::land::each_under(parts, &|part| {
             for op in &ops {
                 if let To::Slot(heap, index) = &op.to
@@ -848,6 +859,7 @@ impl Host {
                 }
             }
         });
+        super::fine::since(super::fine::STEPS_SLOTS, slots);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);

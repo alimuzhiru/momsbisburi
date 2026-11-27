@@ -1,0 +1,100 @@
+//! Finer timers of the submitting thread's preparing, beside the split of
+//! [`super::submit_split_line`]: what the planning of steps done on the card,
+//! the copies in the card's memory and the refreshes are made of, and what the
+//! switches of 2026-11-27 did (`VICTORY_ASK_BESIDE`, `VICTORY_STEPS_ONE_WALK`,
+//! `VICTORY_SEND_WIDE`). A few clock reads a submission, and two around each
+//! refresh on the threads that do them; one line with the frame-rate line.
+
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// `card_steps`: the walk that finds whether flights are in the way (ns).
+pub(super) const STEPS_WALK: usize = 0;
+/// `card_steps`: choosing and recording the steps, the slots among them (ns).
+pub(super) const STEPS_TAKE: usize = 1;
+/// `card_steps`: the slots that show the buffer between (ns).
+pub(super) const STEPS_SLOTS: usize = 2;
+/// The walk of `late_blocked` after `card_steps` (ns).
+pub(super) const LATE_BLOCKED: usize = 3;
+/// Those walks left out (`VICTORY_STEPS_ONE_WALK`): how many.
+pub(super) const ONE_WALK: usize = 4;
+/// The writes shaders may make, declared (ns).
+pub(super) const DECLARE: usize = 5;
+/// `card_before` in all (ns).
+pub(super) const CARD_BEFORE: usize = 6;
+/// `card_before`: what changed on the CPU sides (`shadow::card_dirty`, ns).
+pub(super) const CARD_DIRTY: usize = 7;
+/// `card_before`: taking the bytes out of the CPU sides (`send::take`, ns).
+pub(super) const CARD_TAKE: usize = 8;
+/// `card_before`: recording and sending the list that brings them up (ns).
+pub(super) const CARD_LIST: usize = 9;
+/// The copies at their place told to their host copies (ns).
+pub(super) const PLACED: usize = 10;
+/// Refreshes found to copy nothing, on all threads: ns, how many.
+pub(super) const NOTHING_NEW: usize = 11;
+pub(super) const NOTHING_NEW_N: usize = 12;
+/// Refreshes done, on all threads: ns, how many.
+pub(super) const UPDATE: usize = 13;
+pub(super) const UPDATE_N: usize = 14;
+/// Textures brought up to date with the refreshes, on all threads: ns, how many.
+pub(super) const TEXTURES: usize = 15;
+pub(super) const TEXTURES_N: usize = 16;
+/// The refreshes in front of the steps, as long as they took (ns).
+pub(super) const REFRESH_WALL: usize = 17;
+/// `VICTORY_ASK_BESIDE`: askings made beside the planning and used, those
+/// made again (a wait for flights came between), the submitting thread's
+/// wait for them (ns), the asking's own time on its thread (ns).
+pub(super) const ASK_USED: usize = 18;
+pub(super) const ASK_AGAIN: usize = 19;
+pub(super) const ASK_WAIT: usize = 20;
+pub(super) const ASK_TIME: usize = 21;
+/// `VICTORY_SEND_WIDE`: pieces of runs copied on the threads.
+pub(super) const SEND_PIECES: usize = 22;
+const N: usize = 23;
+
+static FINE: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
+
+pub(super) fn add(i: usize, v: u64) {
+    FINE[i].fetch_add(v, Relaxed);
+}
+
+/// Nanoseconds since `started` into `i`.
+pub(super) fn since(i: usize, started: std::time::Instant) {
+    FINE[i].fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
+}
+
+/// The line, per frame.
+pub(super) fn line(frames: f64) {
+    let v: [f64; N] = std::array::from_fn(|i| FINE[i].swap(0, Relaxed) as f64 / frames);
+    let ms = |i: usize| v[i] / 1e6;
+    tracing::info!(
+        "preparing in detail per frame: planning steps on the card: the walk {:.2} ms, choosing and recording {:.2} (the slots {:.2}); \
+         the walk after it {:.2} ms, {:.1} of them left out (VICTORY_STEPS_ONE_WALK); writes declared {:.2} ms; copies in the card's \
+         memory {:.2} ms: what changed {:.2}, taken out {:.2} ({:.0} pieces on the threads, VICTORY_SEND_WIDE), the list {:.2}; \
+         copies at their place told {:.2} ms; refreshes in front {:.2} ms as long as they took, on all threads {:.2} ms finding \
+         {:.0} copy nothing, {:.2} ms doing {:.0}, {:.2} ms bringing {:.0} textures up to date; the asking beside the planning \
+         (VICTORY_ASK_BESIDE): {:.1} used, {:.1} made again, {:.2} ms waited for, {:.2} ms on its thread",
+        ms(STEPS_WALK),
+        ms(STEPS_TAKE),
+        ms(STEPS_SLOTS),
+        ms(LATE_BLOCKED),
+        v[ONE_WALK],
+        ms(DECLARE),
+        ms(CARD_BEFORE),
+        ms(CARD_DIRTY),
+        ms(CARD_TAKE),
+        v[SEND_PIECES],
+        ms(CARD_LIST),
+        ms(PLACED),
+        ms(REFRESH_WALL),
+        ms(NOTHING_NEW),
+        v[NOTHING_NEW_N],
+        ms(UPDATE),
+        v[UPDATE_N],
+        ms(TEXTURES),
+        v[TEXTURES_N],
+        v[ASK_USED],
+        v[ASK_AGAIN],
+        ms(ASK_WAIT),
+        ms(ASK_TIME),
+    );
+}

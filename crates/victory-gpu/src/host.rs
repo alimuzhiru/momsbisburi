@@ -2955,6 +2955,138 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
 
+/// [`late_blocked`] after `card_steps`, whose walk found (`clear`) that
+/// nothing flights write is in the way of a step: then only the copies done
+/// on the card are looked at ([`late_copied_read`]); the walk over every step
+/// is not made twice ([`one_walk`]).
+fn late_blocked_after(runs: &[&HostList], clear: bool) -> Option<usize> {
+    let started = std::time::Instant::now();
+    let why = if clear && one_walk() {
+        fine::add(fine::ONE_WALK, 1);
+        late_copied_read(runs)
+    } else {
+        late_blocked(runs)
+    };
+    fine::since(fine::LATE_BLOCKED, started);
+    why
+}
+
+/// [`late_blocked`] without its walk over the steps: whether a copy done on
+/// the card in the air is read through another host copy.
+fn late_copied_read(runs: &[&HostList]) -> Option<usize> {
+    let copies = {
+        let line = line();
+        if line.written.is_empty() {
+            return None;
+        }
+        card_steps::copies(&line)
+    };
+    card_steps::copied_read(&copies, runs).then_some(WHY_READ)
+}
+
+/// Whether `late_blocked` leaves out its walk over a submission's steps when
+/// `card_steps` has just made the same walk and found nothing in the way
+/// (`VICTORY_STEPS_ONE_WALK=0`: walked again, as before). The walks are the
+/// same but for counting (`blocked_by`'s `count`, which counts only what is
+/// in the way); between them the submission lock is held, so no flight is
+/// added, and the relay only takes landed ones away, which can only leave
+/// less in the way.
+fn one_walk() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STEPS_ONE_WALK").is_none_or(|v| v != "0"))
+}
+
+/// Whether a submission sent ahead makes its write-watch asking
+/// (`crate::watch::ask_once`, 4-5 ms a frame) on a thread of its own, begun
+/// when it takes the submission lock, beside the planning of the steps done
+/// on the card (5-6 ms a frame), and takes the answer where it asked before
+/// (`VICTORY_ASK_BESIDE=1`; off by default).
+///
+/// What changes: the asking comes before the planning and the sweep, not
+/// after them. Both come after the title submitted the lists, which is what
+/// the asking must follow (`crate::watch::once`). Neither writes title
+/// memory, but a settle of flights does: when the submission waited for
+/// flights, or the sweep settled them, the asking is made again, as before.
+/// The steps done on the card add refreshes of their own: their spans are
+/// added after, and `writes` asks about what the asking does not hold, as it
+/// does for every range left alone. The one asking stands a little longer
+/// (other threads' `writes` answer from it meanwhile), as it does for the
+/// refreshes.
+fn ask_beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ASK_BESIDE"))
+}
+
+/// A job for the thread that asks beside the planning.
+type AskJob = Box<dyn FnOnce() + Send>;
+
+/// That thread, made at the first asking.
+fn asker() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<AskJob>> {
+    static ASKER: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<AskJob>>> = OnceLock::new();
+    ASKER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<AskJob>();
+        let _ = std::thread::Builder::new().name("victory-ask-beside".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        std::sync::Mutex::new(tx)
+    })
+}
+
+/// [`ask_beside`]'s asking: the submission's spans and ranges, asked.
+/// Waited for in [`AskBeside::wait`], or when dropped: on every way out of
+/// `submit`, unwinding too, so the lists it reads outlive it.
+struct AskBeside(Option<std::sync::mpsc::Receiver<Lent>>);
+
+/// The lists of an [`AskBeside`], by address, and its batch, for the
+/// asking's thread and back.
+struct Lent(Vec<usize>, Batch);
+// SAFETY: the lists are read under their own locks (their steps, as
+// `card_steps` reads them meanwhile), and their D3D12 objects are
+// free-threaded; the batch is the asking's alone until it is sent back.
+unsafe impl Send for Lent {}
+
+impl AskBeside {
+    fn begin(runs: &[&HostList]) -> AskBeside {
+        let lent = Lent(runs.iter().map(|&list| std::ptr::from_ref::<HostList>(list) as usize).collect(), Batch::reused());
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Lent>(1);
+        let job: AskJob = Box::new(move || {
+            let Lent(lists, mut batch) = lent;
+            // SAFETY: `submit` holds the lists until it returns, and the
+            // asking is waited for before then (`wait`, or the drop below).
+            let runs: Vec<&HostList> = lists.iter().map(|&at| unsafe { &*(at as *const HostList) }).collect();
+            let started = std::time::Instant::now();
+            batch.copy_spans(&runs);
+            batch.ask_ranges();
+            crate::watch::ask_once(&batch.ranges);
+            fine::since(fine::ASK_TIME, started);
+            let _ = tx.send(Lent(lists, batch));
+        });
+        // (Done here if the thread is gone.)
+        if let Err(back) = asker().lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+            (back.0)();
+        }
+        AskBeside(Some(rx))
+    }
+
+    /// The asking, done; `None` if it failed.
+    fn wait(mut self) -> Option<Batch> {
+        let started = std::time::Instant::now();
+        let asked = self.0.take()?.recv().ok();
+        fine::since(fine::ASK_WAIT, started);
+        asked.map(|lent| lent.1)
+    }
+}
+
+impl Drop for AskBeside {
+    fn drop(&mut self) {
+        if let Some(rx) = self.0.take() {
+            let _ = rx.recv();
+        }
+    }
+}
+
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
 /// flights when the title itself wrote the memory since they were given it
 /// (`VICTORY_FILL_TITLE=1`; off by default).
@@ -3904,6 +4036,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod fine;
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
@@ -4497,7 +4630,9 @@ impl Host {
             None => 0,
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        let dirtying = std::time::Instant::now();
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        fine::since(fine::CARD_DIRTY, dirtying);
         gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
@@ -4523,8 +4658,11 @@ impl Host {
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
+        let took = std::time::Instant::now();
         let own = if send::own() { send::take(self, &dirty) } else { None };
+        fine::since(fine::CARD_TAKE, took);
         taking.end();
+        let listing = std::time::Instant::now();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4626,6 +4764,7 @@ impl Host {
             }
             used.push((false, sync));
         }
+        fine::since(fine::CARD_LIST, listing);
         drop(order);
         let mut plan = CardPlan {
             ranges: Vec::new(),
@@ -5732,6 +5871,9 @@ impl Host {
         // Else with [`heap_sync_first`]: the heaps' records begun now, beside
         // the planning of steps done on the card and the look at flights.
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        // With [`ask_beside`]: the submission's write-watch asking, begun
+        // now on a thread of its own, beside the planning below.
+        let mut asked_beside = (late && crate::watch::once() && ask_beside()).then(|| AskBeside::begin(runs));
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
@@ -5739,14 +5881,14 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let (own, clear) = if late { self.card_steps(runs) } else { (None, false) };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
         } else if own.is_none()
-            && let Some(why) = late_blocked(runs)
+            && let Some(why) = late_blocked_after(runs, clear)
         {
             waited_for_flights = true;
             if relay_exact() && why == WHY_READ {
@@ -5803,6 +5945,8 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        // A settle for the sweep landed flights: title memory written.
+        let mut swept_settled = false;
         if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
@@ -5813,6 +5957,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            swept_settled = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -5842,14 +5987,34 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
-            let Batch { spans, ranges, .. } = &mut batch;
-            ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
-            SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
-            stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&batch.ranges);
-            split.part(0);
+            // The asking made beside the planning stands, unless flights
+            // landed since (a wait for them, or the sweep's): their
+            // landings wrote title memory, and it is made again here.
+            match asked_beside.take().and_then(AskBeside::wait) {
+                Some(asked) if !waited_for_flights && !swept_settled => {
+                    fine::add(fine::ASK_USED, 1);
+                    batch = asked;
+                    // The steps done on the card refresh copies too: their
+                    // spans are added, and `writes` asks about what the
+                    // asking does not hold, as for any range left alone.
+                    if let Some(own) = &own {
+                        batch.more_spans(&[own.list()]);
+                    }
+                    batch.ask_ranges();
+                    split.part(0);
+                }
+                beside => {
+                    if beside.is_some() {
+                        fine::add(fine::ASK_AGAIN, 1);
+                    }
+                    batch.copy_spans(runs);
+                    batch.ask_ranges();
+                    SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+                    stage.next("submit: asking the write watch");
+                    crate::watch::ask_once(&batch.ranges);
+                    split.part(0);
+                }
+            }
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
@@ -5921,21 +6086,27 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        let declaring = std::time::Instant::now();
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        fine::since(fine::DECLARE, declaring);
+        let carding = std::time::Instant::now();
         let card = self.card_before(&declared, &picked, flown);
+        fine::since(fine::CARD_BEFORE, carding);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
         }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
+        let placing = std::time::Instant::now();
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        fine::since(fine::PLACED, placing);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -8081,6 +8252,7 @@ fn submit_split_line(frames: f64) {
         ms[14],
         ms[15],
     );
+    fine::line(frames);
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
         tracing::info!(
@@ -8485,6 +8657,18 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        self.more_spans(runs);
+    }
+
+    /// The submission's one asking's ranges, from [`Batch::spans`].
+    fn ask_ranges(&mut self) {
+        let Batch { spans, ranges, .. } = self;
+        ranges.clear();
+        ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+    }
+
+    /// [`Batch::copy_spans`] of more lists, into the spans there are.
+    fn more_spans(&mut self, runs: &[&HostList]) {
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
@@ -8569,7 +8753,10 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
-        let us = started.elapsed().as_micros() as u64;
+        let took = started.elapsed();
+        fine::add(fine::UPDATE, took.as_nanos() as u64);
+        fine::add(fine::UPDATE_N, 1);
+        let us = took.as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
@@ -8640,7 +8827,10 @@ impl Batch {
         let many = spans.len() > FEW;
         if !many {
             let all = spans.len();
+            let looking = std::time::Instant::now();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            fine::since(fine::NOTHING_NEW, looking);
+            fine::add(fine::NOTHING_NEW_N, (all - spans.len()) as u64);
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
         let ahead = spans.len() > 1;
@@ -8652,13 +8842,22 @@ impl Batch {
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
+                let refreshing = std::time::Instant::now();
                 due[i].refresh();
+                fine::since(fine::TEXTURES, refreshing);
+                fine::add(fine::TEXTURES_N, 1);
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            if many {
+                let looking = std::time::Instant::now();
+                let same = shadow.nothing_new(*from, *to - *from);
+                fine::since(fine::NOTHING_NEW, looking);
+                if same {
+                    fine::add(fine::NOTHING_NEW_N, 1);
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
             }
             Self::update(shadow, *from, *to);
         });
@@ -8672,6 +8871,7 @@ impl Batch {
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        fine::since(fine::REFRESH_WALL, started);
     }
 
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
@@ -8784,6 +8984,8 @@ impl Batch {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
             self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            fine::since(fine::NOTHING_NEW, started);
+            fine::add(fine::NOTHING_NEW_N, (all - self.refreshes.len()) as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
@@ -8813,9 +9015,15 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
+                    if refreshes.len() > FEW {
+                        let looking = std::time::Instant::now();
+                        let same = shadow.nothing_new(*from, *to - *from);
+                        fine::since(fine::NOTHING_NEW, looking);
+                        if same {
+                            fine::add(fine::NOTHING_NEW_N, 1);
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                     }
                     Self::update(shadow, *from, *to);
                 });
