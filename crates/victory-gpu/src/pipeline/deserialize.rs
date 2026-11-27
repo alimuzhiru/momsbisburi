@@ -26,7 +26,8 @@
 //!           a 0x10-byte header (0x18 for compute), 32-byte records 0x41/0x42/0x43
 //! ```
 //!
-//! Register state, from the values (offsets into pair 0): +0x7c CB_COLOR_CONTROL,
+//! Register state, from the values (offsets into pair 0; +0x04 is 4, and for a pipeline with
+//! a mesh program 6 and every offset below 0x54 more): +0x7c CB_COLOR_CONTROL,
 //! +0x84 SPI_VS_OUT_CONFIG, +0x9c PA_CL_CLIP_CNTL, +0xa0 PA_SU_SC_MODE_CNTL,
 //! +0xac..0xb4 PA_SU_POLY_OFFSET_CLAMP, _FRONT_SCALE (16 x slope), _FRONT_OFFSET,
 //! +0xb8 DB_DEPTH_CONTROL, +0xbc DB_STENCIL_CONTROL, +0xc0/0xc4 DB_STENCILREFMASK(_BF),
@@ -270,7 +271,9 @@ impl Meta {
     }
 }
 
-/// Register offsets in pair 0.
+/// Register offsets in pair 0, for a pipeline with a hardware vertex stage; a pipeline with
+/// a mesh program (word 1 is 6, not 4) has 0x54 bytes more of its own before them all
+/// (`layout`).
 mod reg {
     pub(super) const CLIP_CNTL: usize = 0x9c;
     pub(super) const SC_MODE_CNTL: usize = 0xa0;
@@ -285,6 +288,18 @@ mod reg {
     pub(super) const CONSERVATIVE_CNTL: usize = 0x120;
     /// The shortest state part seen.
     pub(super) const END: usize = 0x17c;
+    /// Word 1: which layout.
+    pub(super) const LAYOUT: usize = 0x04;
+}
+
+/// Where pair 0's registers start: by its word 1 (4 for a hardware vertex stage, 6 for a
+/// mesh program, whose own registers come first).
+fn layout(s: &[u8]) -> Result<usize, &'static str> {
+    match s.get(reg::LAYOUT..reg::LAYOUT + 4).map(|_| u32_at(s, reg::LAYOUT)) {
+        Some(4) => Ok(0),
+        Some(6) => Ok(0x54),
+        _ => Err("a register state of an unknown layout"),
+    }
 }
 
 /// The state pair 0 holds, as D3D12 describes it.
@@ -360,10 +375,11 @@ fn compare(f: u32) -> D3D12_COMPARISON_FUNC {
 
 /// Pair 0 read for a pipeline of `targets` render targets.
 pub(crate) fn state(s: &[u8], targets: usize) -> Result<State, &'static str> {
-    if s.len() < reg::END {
+    let base = layout(s)?;
+    if s.len() < reg::END + base {
         return Err("the register state part is short");
     }
-    let r = |at: usize| u32_at(s, at);
+    let r = |at: usize| u32_at(s, base + at);
     let target_mask = r(reg::TARGET_MASK);
     let mut blend = D3D12_BLEND_DESC::default();
     for (i, t) in blend.RenderTarget.iter_mut().enumerate() {
