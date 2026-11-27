@@ -9394,7 +9394,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
-        crate::streamline::line(frames);
+        crate::streamline::line(frames, elapsed.as_secs_f64());
         let idle = card_clock_line(frames, ms);
         {
             // The stats overlay: the card's busy share of the frame (the
@@ -9738,7 +9738,11 @@ impl Meter {
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}{fg}",
+                fg = crate::streamline::framegen_window().map_or(String::new(), |w| format!(
+                    "; frame generation: {:.2} shown per present, {:.1} fps shown ({:.1} rendered, {:.1} with it on), status {:#x}, its memory estimate {} MB{}",
+                    w.per_present, w.shown_fps, w.rendered_fps, w.on_fps, w.status, w.vram_mb, if w.running { "" } else { ", not running" }
+                )),
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
