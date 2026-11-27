@@ -434,24 +434,26 @@ fn priority(kind: Kind) -> Option<D3D12_RESIDENCY_PRIORITY> {
     }
 }
 
-static DEVICE1: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
-
-/// Sets `object`'s residency priority by `kind`, in the card's memory.
-fn prioritize(this: *mut c_void, object: &ID3D12Pageable, kind: Kind, place: usize) {
-    if !priority_on() || place != CARD {
+/// Sets `object`'s residency priority by `kind`, in the card's memory: only
+/// for what we made ourselves (a tag of ours is set), never for what the
+/// driver, Streamline or NGX make with the device (run vram8, with
+/// priorities for everything: Streamline's features did not start, no swap
+/// chain, a white window), and with our own device's interface.
+fn prioritize(_this: *mut c_void, object: &ID3D12Pageable, kind: Kind, place: usize) {
+    if !priority_on() || place != CARD || TAG.get() == 0 {
         return;
     }
     let Some(p) = priority(kind) else {
         return;
     };
-    let device = DEVICE1.get_or_init(|| {
-        // SAFETY: `this` is the live device.
-        let device = unsafe { ID3D12Device::from_raw_borrowed(&this) }?;
-        device.cast::<ID3D12Device1>().ok()
-    });
+    static DEVICE1: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
+    let Some(host) = crate::host::made_host() else {
+        return;
+    };
+    let device = DEVICE1.get_or_init(|| host.device.cast::<ID3D12Device1>().ok());
     if let Some(device) = device {
-        // SAFETY: a live pageable object.
         let one = [Some(object.clone())];
+        // SAFETY: a live pageable object of the device's.
         let _ = unsafe { device.SetResidencyPriority(1, one.as_ptr(), &p) };
         PRIORITIZED.fetch_add(1, Relaxed);
     }
