@@ -1,0 +1,43 @@
+# Tuning log, 2026-11-27 (overnight)
+
+Machine: RTX 5060 Ti 16 GB, i7-14700F, 48 GB RAM. Branch `ali-foxhound-work` (PR #6).
+Every run: new game, Enter only on the title screen, then no input; 7 minutes in-world (opening cutscenes through the first boat ride).
+Numbers are from the runtime's frame lines with more than 3,000 draws a frame. "Dark cells per burst": 10 frames 50 ms apart every ~5 s,
+counting 1/576 screen cells that go dark for exactly one frame (one-frame black parts on characters); lower is better. Earlier runs used
+a sparser sampling, so compare dark cells only between runs of the same night section.
+
+## Runs
+
+| run | DLSS | extra switches | fps p10 / median / p90 | ms/frame | preparing ms | dark cells per burst | log |
+|---|---|---|---|---|---|---|---|
+| deser-show (unmeasured flicker) | performance | DESERIALIZE_GFX=1 COMPUTE=1 | 14.3 / **17.7** / 19.7 | 56.7 | 44.7 | — |  |
+| n-base | performance | — | 12.9 / **18.8** / 20.6 | 53.3 | 43 | 10.1 | foxhound-20261127-203915.log |
+| n-room | performance | VICTORY_CARD_ROOM_FOR_TARGETS_MB = '2048' VICTORY_TEXTURE_ROOM_PERCENT = '85' | 14.8 / **21.7** / 22.7 | 46.1 | 35.8 | 17.7 | foxhound-20261127-204751.log |
+| n-roomA-reuse0 | performance | VICTORY_CARD_ROOM_FOR_TARGETS_MB = '2048' VICTORY_TEXTURE_ROOM_PERCENT = '85' VICTORY_BUFFER_REUSE = '0' | 14.6 / **21.8** / 22.8 | 45.9 | 35.6 | 16.9 | foxhound-20261127-205717.log |
+| n-roomB-reuse1 | performance | VICTORY_CARD_ROOM_FOR_TARGETS_MB = '2048' VICTORY_TEXTURE_ROOM_PERCENT = '85' | 13.7 / **21.3** / 22.3 | 47.1 | 37.2 | 11.1 | foxhound-20261127-210549.log |
+| n-dlaa | dlaa | — | 10.8 / **16.6** / 17.9 | 60.2 | 36 | 9 | foxhound-20261127-211449.log |
+| r2-A-old | performance | VICTORY_SEND_WIDE = '0' VICTORY_STEPS_ONE_WALK = '0' | 14.6 / **21.5** / 22.4 | 46.8 | 36.9 | 6.7 | foxhound-20261127-212355.log |
+| r2-B-def | performance | — | 14.4 / **21.1** / 22.3 | 47.3 | 37.1 | 11.9 | foxhound-20261127-213229.log |
+| r2-C-beside | performance | VICTORY_ASK_BESIDE = '1' | 13.2 / **21.2** / 22.1 | 47.4 | 36.4 | 16.4 | foxhound-20261127-214110.log |
+| g-wcnb | performance | VICTORY_WC_NO_BACK = '1' VICTORY_WC_NO_BACK_MIN_KB = '1024' | 16.4 / **23.7** / 24.9 | 42.4 | 31.5 | 5.8 | foxhound-20261127-214936.log |
+| g-wcnb-2 | performance | VICTORY_WC_NO_BACK = '1' VICTORY_WC_NO_BACK_MIN_KB = '1024' | 16.3 / **23.8** / 25 | 42.1 | 31.3 | 6.3 | foxhound-20261127-215824.log |
+| g-ultra | performance | VICTORY_DLSS_MODE = 'ultraperformance' | 17.7 / **23.7** / 25.1 | 42.4 | 32.8 | 8.1 | foxhound-20261127-220733.log |
+| i-ambconst | performance | VICTORY_AMBIENT = 'constant:0.3' | 15.6 / **24.2** / 25.1 | 41.4 | 31.1 | 5.1 | foxhound-20261127-221636.log |
+| fg | performance -FrameGen | — | 15.8 / **21.1** / 22.7 | 47.5 | 34.9 | 8.6 | foxhound-20261127-233116.log |
+| off-new | off | — | 12.5 / **18.1** / 19 | 55.5 | 30.4 | 6.9 | foxhound-20261127-233956.log |
+| r3-A-old | performance | VICTORY_CARD_DIRTY_WIDE = '0' VICTORY_CARD_ONE_SEND = '0' | 16.9 / **23.6** / 25 | 42.4 | 31.7 | 7 | foxhound-20261127-234918.log |
+| r3-B-def | performance | — | 16.5 / **23.6** / 24.8 | 42.5 | 31.7 | 7.1 | foxhound-20261127-235749.log |
+
+## Decisions and notes
+
+- Start of the night: build fa61247 / launcher of 3e929c0 + room-less; DLSS performance.
+- VRAM room (2048 MB targets, 85 % textures) adopted: 18.8 -> 21.7/21.8 fps (2ae8fb3).
+- Buffer reuse (VICTORY_BUFFER_REUSE, 73259ff): no fps change (21.8 off vs 21.3 on); left on, cheap.
+- fps-resident round 2 (SEND_WIDE, STEPS_ONE_WALK): no change (21.5 old vs 21.1 new); ASK_BESIDE=1 21.2, still waits 3 ms -> off.
+- VICTORY_WC_NO_BACK=1 MIN_KB=1024 adopted: 23.7 / 23.8 fps, fewest dark cells (5f04c59).
+- DLSS ultraperformance: 23.7 fps, softer -> not adopted. DLAA: 16.6 fps -> not adopted.
+- VICTORY_AMBIENT=constant:0.3 adopted: 24.2 fps, purple 0.22 % -> 0.06 %, user played it and liked it (863ba4b).
+- Deserializer (VICTORY_DESERIALIZE_GFX/COMPUTE=1): 24k pipelines ok, 1 refused, 17.7 fps in an unmeasured run; stays off by default.
+- DLSS frame generation (-FrameGen): game fps 21.1 (vs 24.2), ~42 shown; the title's world runs slower below 30 game fps, so not a default. Present call ~6 ms on the presenting thread.
+- DLSS off with the new defaults: 18.1 fps median (was 12.2 before room/WC_NO_BACK), GPU-limited (55 ms frame, 30 ms preparing); cleanest image, too slow.
+- fps-resident round 3 (CARD_DIRTY_WIDE, CARD_ONE_SEND on; SLOTS_BESIDE off): A 23.6 vs B 23.6 fps, preparing 31.7 both -> no gain. Card clock: our copy lists ~1.33 ms + compares ~1.06 ms of GPU a frame, so GPU time is almost all the title's own passes. Torn fetched pieces median A 7.61 / B 7.35 a frame.
