@@ -52,9 +52,16 @@ pub(crate) fn on() -> bool {
     })
 }
 
-/// Whether buffers of `kind` are used again: all kinds, unless
-/// `VICTORY_RECYCLE_KINDS` names some (comma-separated: upload, read-back,
-/// shared).
+/// Whether buffers of `kind` are used again: upload and read-back buffers,
+/// unless `VICTORY_RECYCLE_KINDS` names others (comma-separated: upload,
+/// read-back, shared).
+///
+/// Shared buffers are not by default: with `VICTORY_SCATTER_WIDE=8` the beach
+/// montage's full models were drawn solid black when they were used again
+/// (runs cand5, clash1, also with the wait for submissions above), and lit
+/// with upload and read-back buffers alone (clash3). They hold the host
+/// copies of title memory (windows, exact views, card sides), which something
+/// still reads by address after they are let go; not found yet.
 fn kind_on(kind: Kind) -> bool {
     static KINDS: OnceLock<u8> = OnceLock::new();
     let kinds = *KINDS.get_or_init(|| match std::env::var("VICTORY_RECYCLE_KINDS") {
@@ -64,7 +71,7 @@ fn kind_on(kind: Kind) -> bool {
             tracing::info!(kinds = v.trim(), "buffers used again of these kinds only (VICTORY_RECYCLE_KINDS)");
             bits
         }
-        _ => 0b111,
+        _ => 1 << Kind::Upload as u8 | 1 << Kind::ReadBack as u8,
     });
     kinds & 1 << kind as u8 != 0
 }
