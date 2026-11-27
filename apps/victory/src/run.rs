@@ -96,6 +96,15 @@ pub fn run(
             println!("display        VICTORY_RENDER_1080P is left out: VICTORY_DLSS_MODE sets the scene's size");
         }
         let (w, h) = native_1440p::prepare(&mut prepared, render_1080p && upscaler.is_none())?;
+        // `VICTORY_UI_FOLLOWS_OUTPUT=1`: the interface laid out on the console's
+        // 3840x2160 canvas and scaled to the 1440p output, at the console's
+        // proportions (without it the HUD is 1.5 times too big).
+        let ui_follows_output = std::env::var("VICTORY_UI_FOLLOWS_OUTPUT").as_deref() == Ok("1");
+        if ui_follows_output {
+            native_1440p::ui_follows_output(&mut prepared)?;
+            println!("display        interface laid out at 3840x2160 and scaled to the output (VICTORY_UI_FOLLOWS_OUTPUT=1)");
+        }
+        let ui = if ui_follows_output { "-ui" } else { "" };
         // SAFETY: nothing else runs yet; the title and the display mode list
         // read these later.
         unsafe {
@@ -111,14 +120,14 @@ pub fn run(
                     native_1440p::HEIGHT,
                     mode.name()
                 );
-                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr", mode.name()))?
+                cfg.cache_subdir(&format!("images/native-1440p-upscaler-{}-sdr{ui}", mode.name()))?
             }
             other => {
                 if let Some((_, Err(e))) = other {
                     println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
                 }
                 println!("display        {}x{} SDR, scene {w}x{h}", native_1440p::WIDTH, native_1440p::HEIGHT);
-                cfg.cache_subdir(if render_1080p { "images/1080p-to-1440p-sdr" } else { "images/native-1440p-sdr" })?
+                cfg.cache_subdir(&format!("images/{}{ui}", if render_1080p { "1080p-to-1440p-sdr" } else { "native-1440p-sdr" }))?
             }
         }
     } else if let Some(mode) = upscaler {
