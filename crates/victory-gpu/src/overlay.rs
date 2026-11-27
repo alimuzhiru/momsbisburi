@@ -123,6 +123,8 @@ pub(crate) struct Stats {
     /// Draws per frame.
     draws: f64,
     half_minute: Option<(f64, f64, f64)>,
+    /// With frame generation asked for: its row's value.
+    framegen: Option<String>,
 }
 
 /// Starts the overlay thread for the game window `hwnd` (the first call only), unless
@@ -287,6 +289,7 @@ fn sample(cpu: &mut Cpu, fallback: &mut Option<Option<Gpu3d>>, adapter: Option<&
         vram,
         cpu_name: names.0.clone(),
         gpu_name: names.1.clone(),
+        framegen: crate::streamline::framegen_window().map(|w| w.overlay_text()),
     }
 }
 
@@ -464,7 +467,7 @@ fn build() -> &'static str {
 fn rows(stats: &Stats) -> Vec<(&'static str, String)> {
     let pct = |p: f64| format!("{p:.0}%");
     let rate = |r: f64| if r < 10.0 { format!("{r:.1} fps") } else { format!("{r:.0} fps") };
-    vec![
+    let mut rows = vec![
         ("30 s high", stats.half_minute.map_or("...".into(), |(high, _, _)| rate(high))),
         ("30 s low", stats.half_minute.map_or("...".into(), |(_, low, _)| rate(low))),
         ("30 s avg", stats.half_minute.map_or("...".into(), |(_, _, mean)| format!("{mean:.1} fps"))),
@@ -474,7 +477,11 @@ fn rows(stats: &Stats) -> Vec<(&'static str, String)> {
         ("GPU", stats.gpu.map_or("n/a".into(), pct)),
         ("RAM", format!("{:.1} GB  \u{b7}  {:.1} / {:.0} GB", stats.ram.0, stats.ram.1, stats.ram.2)),
         ("VRAM", stats.vram.map_or("n/a".into(), |(u, b)| format!("{u:.1} / {b:.1} GB"))),
-    ]
+    ];
+    if let Some(fg) = &stats.framegen {
+        rows.insert(0, ("FG on", fg.clone()));
+    }
+    rows
 }
 
 /// Draws the panel at scale `s` (1: made for a 1080-line picture): a premultiplied RGBA bitmap,
@@ -917,6 +924,10 @@ mod tests {
         let rows = rows(&s);
         assert!(rows.contains(&("GPU", "62%".into())));
         assert!(rows.contains(&("Frame CPU / GPU", "9.2 / 10.3 ms".into())) || rows.contains(&("Frame CPU / GPU", "9.3 / 10.3 ms".into())));
+        assert!(!rows.iter().any(|(l, _)| *l == "FG on"));
+        let w = crate::streamline::FgWindow { rendered_fps: 17.0, on_fps: 17.0, shown_fps: 34.2, per_present: 2.01, running: true, ..Default::default() };
+        let s = Stats { framegen: Some(w.overlay_text()), ..s };
+        assert_eq!(super::rows(&s)[0], ("FG on", "2x, 34 fps shown (17 rendered)".into()));
     }
 
     #[test]
