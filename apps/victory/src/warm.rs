@@ -34,6 +34,11 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
     let fingerprint = known::fingerprint();
+    // Every known shader's static samplers listed first, in one order: each
+    // process below, and every run, gives them the same places in the
+    // card's table, which the driver's cache keys pipelines by.
+    let states = known::note_samplers(&dir);
+    println!("{states} static sampler states listed ({:.0} s)", began.elapsed().as_secs_f64());
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
     let keys = known::keys(&dir);

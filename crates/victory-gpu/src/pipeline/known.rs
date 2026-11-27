@@ -211,7 +211,61 @@ pub fn fingerprint() -> String {
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {
+    // The card's table of static samplers in the runs' order (`samplers`).
+    super::samplers::use_folder(dir.with_file_name("pipelines"));
     crate::shader_cache::use_shader_cache(dir);
+}
+
+/// Lists the static samplers of every known shader (from their
+/// translations, in the order the shaders are kept) in the card's table's
+/// fixed order (`samplers`), so that the warm's processes and the runs place
+/// them alike; how many states are listed now.
+pub fn note_samplers(dir: &Path) -> usize {
+    let Some(host) = crate::host::host() else { return 0 };
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+    // SAFETY: the feature query writes the structure of the given size.
+    let aniso_point_mip = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS19,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .is_ok()
+        && options.AnisoFilterWithPointMipSupported.as_bool();
+    let mut places = Vec::new();
+    walk_shaders(dir, |_, _, at, len| places.push((at, len)));
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
+    let mut seen = HashSet::new();
+    for (at, len) in places {
+        let mut bytes = vec![0; len as usize];
+        if file.seek(SeekFrom::Start(at)).is_err() || file.read_exact(&mut bytes).is_err() {
+            break;
+        }
+        let Ok(t) = crate::shader_cache::host_shader(&bytes) else { continue };
+        let descs: Vec<D3D12_STATIC_SAMPLER_DESC> = t
+            .static_samplers
+            .iter()
+            .map(|s| D3D12_STATIC_SAMPLER_DESC {
+                Filter: D3D12_FILTER(s.filter_for_host(aniso_point_mip) as i32),
+                AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+                AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+                AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+                MipLODBias: s.mip_lod_bias,
+                MaxAnisotropy: s.max_anisotropy,
+                ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+                BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+                MinLOD: s.min_lod,
+                MaxLOD: s.max_lod,
+                ..Default::default()
+            })
+            .collect();
+        for d in &descs {
+            seen.insert((d.Filter.0, d.AddressU.0, d.AddressV.0, d.AddressW.0, d.MipLODBias.to_bits(), d.MaxAnisotropy, d.ComparisonFunc.0, d.BorderColor.0, d.MinLOD.to_bits(), d.MaxLOD.to_bits()));
+        }
+        super::samplers::ensure(&host.device, &descs);
+    }
+    seen.len()
 }
 
 /// Makes the host pipelines of those of `which` (numbers in the file) and

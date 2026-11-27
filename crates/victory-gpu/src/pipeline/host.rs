@@ -592,6 +592,9 @@ impl HostPipeline {
             }
             bound.push(stage);
         }
+        // Their states' places in the card's table are those of every other
+        // process (`samplers`): the driver's cache serves the pipeline.
+        super::samplers::ensure(&host.device, &samplers);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {
