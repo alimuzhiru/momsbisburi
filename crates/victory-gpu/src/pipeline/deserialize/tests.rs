@@ -81,6 +81,7 @@ fn the_d3d12_part_reads() {
 /// depth off, one target written and not blended.
 fn state_part() -> Vec<u8> {
     let mut s = vec![0u8; 0x184];
+    put(&mut s, reg::LAYOUT, 4);
     put(&mut s, reg::CLIP_CNTL, 0x0008_0000);
     put(&mut s, reg::SC_MODE_CNTL, 0x0020_1a40);
     put(&mut s, reg::DEPTH_CONTROL, 0x0070_07f0);
@@ -157,6 +158,26 @@ fn registers_read_as_d3d12_state() {
     put(&mut op, reg::STENCIL_CONTROL, 0x2);
     assert!(state(&op, 1).is_err());
     assert!(state(&state_part()[..0x100], 1).is_err());
+    let mut unknown = state_part();
+    put(&mut unknown, reg::LAYOUT, 5);
+    assert!(state(&unknown, 1).is_err());
+}
+
+/// A mesh pipeline's registers sit 0x54 bytes later.
+#[test]
+fn mesh_pipelines_have_their_registers_later() {
+    let vertex = state_part();
+    let mut mesh = vec![0u8; 0x54];
+    mesh.extend_from_slice(&vertex);
+    put(&mut mesh, reg::LAYOUT, 6);
+    put(&mut mesh, 0x54 + reg::LAYOUT, 0);
+    put(&mut mesh, 0x54 + reg::SC_MODE_CNTL, 0x0020_1a42);
+    put(&mut mesh, 0x54 + reg::POLY_OFFSET_FRONT_SCALE, 16f32.to_bits());
+    let s = state(&mesh, 1).unwrap();
+    assert_eq!((s.rasterizer.CullMode, s.rasterizer.SlopeScaledDepthBias), (D3D12_CULL_MODE_BACK, 1.0));
+    // Read with the vertex layout the same bytes would be other registers.
+    put(&mut mesh, reg::LAYOUT, 4);
+    assert!(state(&mesh, 1).map_or(true, |s| s.rasterizer.CullMode != D3D12_CULL_MODE_BACK));
 }
 
 #[test]
@@ -222,6 +243,16 @@ fn saved_descriptions_match_the_titles_pipelines() {
             states.entry(hashes.clone()).or_default().push(canonical(g));
         }
     }
+    // (pixel container, state) of each mesh pipeline created.
+    let stage_of: HashMap<[u8; 32], u8> = shaders.iter().map(|(s, h, _)| (*h, *s)).collect();
+    let mut mesh_states: Vec<([u8; 32], String)> = Vec::new();
+    for (hashes, g) in &pipelines {
+        if let (Some(g), [m, p]) = (g, &hashes[..])
+            && stage_of.get(m) == Some(&7)
+        {
+            mesh_states.push((*p, canonical(g)));
+        }
+    }
     let mut outcomes: HashMap<&str, usize> = HashMap::new();
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -240,6 +271,32 @@ fn saved_descriptions_match_the_titles_pipelines() {
         }
         let outcome = (|| {
             let stages = graphics_stages(&d).map_err(|_| "not read")?;
+            // Mesh descriptions of an old dump lack their mesh code: matched by the pixel
+            // container against pipelines of it and a mesh container.
+            if std::env::var_os("VICTORY_DESERIALIZE_TEST_MESH").is_some() {
+                if stages[0].1 != HwStage::Ms || stages.len() < 2 {
+                    return Err("not mesh");
+                }
+                let code = parts.get(&d.pairs[PIXEL].0).ok_or("a program not saved")?;
+                let head: Head = code[..HEAD].try_into().unwrap();
+                let ps = *by_head.get(&(HwStage::Ps, head)).ok_or("a program in no container of the book")?;
+                let g = graphics_state(&parts[&d.pairs[STATE].0], &parts[&d.pairs[META].0]).map_err(|_| "state not read")?;
+                let mine = canonical(&g);
+                let created: Vec<&String> = mesh_states.iter().filter(|(p, _)| *p == ps).map(|(_, s)| s).collect();
+                if created.is_empty() {
+                    return Err("no pipeline of these containers created");
+                }
+                if created.contains(&&mine) {
+                    return Ok("the state of a pipeline the title created");
+                }
+                if std::env::var_os("VICTORY_DESERIALIZE_TEST_SHOW").is_some() {
+                    let common = |s: &String| s.bytes().zip(mine.bytes()).take_while(|(a, b)| a == b).count();
+                    let near = created.iter().max_by_key(|s| common(s)).unwrap();
+                    let at = common(near).saturating_sub(60);
+                    eprintln!("{}\n  ours  {}\n  title {}", path.display(), &mine[at..(at + 220).min(mine.len())], &near[at..(at + 220).min(near.len())]);
+                }
+                return Ok("a state the title's pipelines of these containers have not");
+            }
             let mut hashes = Vec::new();
             for (pair, stage) in stages {
                 let code = parts.get(&d.pairs[pair].0).ok_or("a program not saved")?;
