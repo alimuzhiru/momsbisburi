@@ -1290,6 +1290,11 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// [`HostList::title_calls`] at the last reset, and the most title
+    /// calls one recording held since the allocator was made: what its
+    /// allocator keeps over a reset ([`HostList::peak`]).
+    calls_at_reset: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -4285,6 +4290,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                calls_at_reset: std::sync::atomic::AtomicU64::new(0),
+                peak: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
@@ -6596,6 +6603,9 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        // What the allocator keeps from now on (a reset gives nothing back).
+        self.peak.fetch_max(self.load(), Ordering::Relaxed);
+        self.calls_at_reset.store(self.title_calls(), Ordering::Relaxed);
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -6659,6 +6669,19 @@ impl HostList {
     /// The title calls recorded into the list so far.
     pub(crate) fn title_calls(&self) -> u64 {
         self.title_calls.load(Ordering::Relaxed)
+    }
+
+    /// The title calls recorded since the last reset.
+    pub(crate) fn load(&self) -> u64 {
+        self.title_calls().saturating_sub(self.calls_at_reset.load(Ordering::Relaxed))
+    }
+
+    /// The most title calls one recording of the list held since it was
+    /// made, as of its last reset: a command allocator keeps the memory of
+    /// its biggest recording over every reset, and only gives it back when
+    /// it goes (`crate::list::fresh_list` hands lists out by it).
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
     }
 
     /// Records the indirect execution held back, if one is: before
