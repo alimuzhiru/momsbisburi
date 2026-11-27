@@ -697,6 +697,67 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     touched.iter().filter_map(|weak| dirty_of(weak, sent_as, fetched)).collect()
 }
 
+/// Joins the ranges that changed on the CPU sides of copies in the card's
+/// memory, where they stand, on a thread of its own: called when a
+/// submission's refreshes are done (most of what it sends up is in), so
+/// that [`card_dirty`], on the submitting thread after the lists' steps,
+/// finds them in order and joined, or nearly: its sort then only walks them
+/// (`VICTORY_CARD_PREJOIN=0`: not; it sorted some 16,000 ranges a
+/// submission, most of "what changed", 2.9 ms a frame in
+/// foxhound-20261128-001626). A copy's list is joined under its lock, whole:
+/// the same bytes, in order, as [`card_dirty`] would make of it; what is
+/// added after is added behind, as before.
+pub(crate) fn prejoin_dirty() {
+    if !prejoin() || !cards() {
+        return;
+    }
+    let touched: Vec<std::sync::Weak<Shadow>> = TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if touched.is_empty() {
+        return;
+    }
+    let job: PrejoinJob = Box::new(move || {
+        let began = std::time::Instant::now();
+        let (mut copies, mut ranges) = (0, 0);
+        for weak in &touched {
+            let Some(shadow) = weak.upgrade() else { continue };
+            let Some(card) = &shadow.card else { continue };
+            let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            if dirty.windows(2).all(|w| w[0].1 < w[1].0) {
+                continue;
+            }
+            ranges += dirty.len() as u64;
+            *dirty = joined(std::mem::take(&mut *dirty));
+            copies += 1;
+        }
+        PREJOINED[0].fetch_add(copies, Ordering::Relaxed);
+        PREJOINED[1].fetch_add(ranges, Ordering::Relaxed);
+        PREJOINED[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    });
+    static JOINER: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<PrejoinJob>>> = std::sync::OnceLock::new();
+    let joiner = JOINER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PrejoinJob>();
+        let _ = std::thread::Builder::new().name("victory-prejoin".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        Mutex::new(tx)
+    });
+    // (Not done at all if the thread is gone: `card_dirty` joins them.)
+    let _ = joiner.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+}
+
+type PrejoinJob = Box<dyn FnOnce() + Send>;
+
+fn prejoin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PREJOIN").is_none_or(|v| v != "0"))
+}
+
+/// [`prejoin_dirty`] since the start: copies joined, their ranges before,
+/// microseconds.
+pub(crate) static PREJOINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// [`card_dirty`] of one copy: what changed on its CPU side since the last
 /// send, taken, joined and noted as sent with `sent_as` (with the relay).
 fn dirty_of(weak: &std::sync::Weak<Shadow>, sent_as: u64, fetched: u64) -> Option<(Arc<Shadow>, Vec<(usize, usize)>)> {
@@ -6076,4 +6137,29 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod prejoin_tests {
+    use super::joined;
+
+    /// [`super::prejoin_dirty`] joins a copy's list where it stands; what is
+    /// added after goes behind. The join that takes it then makes the same.
+    #[test]
+    fn joining_ahead_changes_nothing() {
+        let all = vec![(100, 200), (10, 20), (150, 300), (400, 410), (20, 30), (500, 600), (5, 12), (300, 310)];
+        for cut in 0..=all.len() {
+            let (head, tail) = all.split_at(cut);
+            let mut ahead = joined(head.to_vec());
+            ahead.extend_from_slice(tail);
+            assert_eq!(joined(ahead), joined(all.clone()), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn joined_is_in_order_and_apart() {
+        let j = joined(vec![(100, 200), (10, 20), (150, 300), (20, 30), (300, 310)]);
+        assert_eq!(j, vec![(10, 30), (100, 310)]);
+        assert!(j.windows(2).all(|w| w[0].1 < w[1].0));
+    }
 }

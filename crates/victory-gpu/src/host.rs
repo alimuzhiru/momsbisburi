@@ -6112,6 +6112,9 @@ impl Host {
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        // What the refreshes sent to copies in the card's memory, joined
+        // beside the lists' steps (`VICTORY_CARD_PREJOIN`).
+        crate::shadow::prejoin_dirty();
         stage.next("submit: the lists' steps");
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -8498,6 +8501,18 @@ fn ahead_of_writes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
 }
 
+/// At most this many refreshes in front of a submission's steps, once those
+/// known to copy nothing are taken out, and no texture, are done on the
+/// submitting thread, without waking the kept threads
+/// (`VICTORY_REFRESH_INLINE=<n>`, 3 by default; 0: always on the threads,
+/// as before): a wake takes 50 microseconds and more, and the thread that
+/// asked waits for the last one woken, where a refresh takes some 19
+/// (foxhound-20261128-001626: 1,134 refreshes in 14.3 ms on all threads).
+fn refresh_inline() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("VICTORY_REFRESH_INLINE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3))
+}
+
 /// Whether everything a submission refreshes is brought up to date in one go,
 /// on several threads, ahead of its steps (`VICTORY_REFRESH_FRONT=1`, and with
 /// `VICTORY_JOIN_PARTS`, which needs it; else in groups where the steps ask
@@ -8918,8 +8933,17 @@ impl Batch {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
-        FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // A few refreshes to do (those known to copy nothing taken out
+        // above) are done here: waking threads for them took longer.
+        let n = spans.len() + due.len();
+        let inline = due.is_empty() && !many && n <= refresh_inline();
+        fine::add(fine::FRONT_CALLS, 1);
+        if inline {
+            fine::add(fine::FRONT_INLINE, 1);
+        } else {
+            FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        }
+        let each = move |i: usize| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 let refreshing = std::time::Instant::now();
@@ -8940,7 +8964,12 @@ impl Batch {
                 }
             }
             Self::update(shadow, *from, *to);
-        });
+        };
+        if inline {
+            (0..n).for_each(each);
+        } else {
+            crate::shadow::wide_each(n, each);
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -10023,7 +10052,7 @@ impl Meter {
                 );
             }
             tracing::info!(
-                "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
+                "{fps:.1} fps, {ms:.1} ms/frame (the submitting thread worked {worked:.1}; {cpu:.1} preparing: copies {copy_ms:.1} ms \
                  {copy_mb:.1} MB, textures {texture_ms:.1} ms {texture_mb:.1} MB; {gpu:.1} on the \
                  GPU; {back_ms:.1} copying back {back_mb:.1} MB), {draws:.0} draws/frame, \
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
@@ -10031,6 +10060,7 @@ impl Meter {
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
                  {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                worked = crate::queue::submit_worked_ms(),
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),

@@ -774,11 +774,14 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
+        let mut part = std::time::Instant::now();
         let (does, steps, fills) = does_of(written, runs);
         let chosen = plan(&does, stage(), placed_order(), &mut None)?;
         if chosen.is_empty() {
             return Ok(None);
         }
+        super::fine::since(super::fine::STEPS_CHOOSE, part);
+        part = std::time::Instant::now();
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -866,6 +869,8 @@ impl Host {
                 to,
             });
         }
+        super::fine::since(super::fine::STEPS_HOLD, part);
+        part = std::time::Instant::now();
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
@@ -919,6 +924,7 @@ impl Host {
         own.list.close();
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
+        super::fine::since(super::fine::STEPS_RECORD, part);
         spent.next("steps on the card: the slots");
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
