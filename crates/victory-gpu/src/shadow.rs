@@ -2200,6 +2200,12 @@ fn wc_no_back_min() -> u64 {
 /// were left on the card ([`wc_no_back`]), since the last frame-rate line.
 pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 
+/// Bytes of snapshots taken from copies in card memory the CPU maps
+/// ([`wc_bar`], `VICTORY_WINDOWS_BAR_MB`) since the last frame-rate line:
+/// reads across the bus, a few bytes at a time (what shaders write there
+/// through views they pick is still put back).
+pub(crate) static MAPPED_SNAPSHOT: AtomicU64 = AtomicU64::new(0);
+
 /// Whether a title buffer in write-combined memory gets one copy, in card
 /// memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, this
 /// PC's 4070 SUPER has a 16 GiB one) instead of two sides
@@ -2222,6 +2228,26 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+}
+
+/// The smallest write-combined title buffer [`wc_bar`] puts in card memory
+/// the CPU maps, in bytes (`VICTORY_WC_BAR_MIN_KB`; 1024 unset, 0 all).
+///
+/// What shaders write in such a copy is never put back into title memory,
+/// the risk [`wc_no_back`] takes only from its `VICTORY_WC_NO_BACK_MIN_KB`
+/// on (1024 in the play settings). Run rambar1 (2026-11-27) took it for
+/// every size, 3,361 of its 3,456 mapped buffers under 1 MiB (37 MB of 750):
+/// the small results the title's CPU reads back (exposure, as in run
+/// xd-wcnoback) stayed on the card, and the picture went dark, the faces
+/// red. From 1 MiB on it leaves on the card exactly what the play settings
+/// leave there already; smaller ones keep their two sides and copy-back.
+fn wc_bar_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        let kb = std::env::var("VICTORY_WC_BAR_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024);
+        tracing::info!(wc_bar_min_kb = kb, "write-combined title buffers in card memory the CPU maps from this size on");
+        kb << 10
+    })
 }
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
@@ -3337,6 +3363,9 @@ impl Shadow {
         pending.push(range);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
+        if self.mapped {
+            MAPPED_SNAPSHOT.fetch_add(taken as u64, Ordering::Relaxed);
+        }
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
         let snapshot = before.get_or_insert_with(|| pooled(total));
@@ -5253,6 +5282,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
         if wc_bar()
+            && len >= wc_bar_min()
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
