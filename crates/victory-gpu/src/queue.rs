@@ -466,6 +466,13 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// The submitting thread's work per frame at the last frame-rate line, in
+/// milliseconds (0 without [`behind`]).
+#[cfg(windows)]
+pub(crate) fn submit_worked_ms() -> f64 {
+    if behind::on() { behind::worked_ms() } else { 0.0 }
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

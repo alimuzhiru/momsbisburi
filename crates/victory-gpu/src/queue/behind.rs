@@ -265,12 +265,35 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        // Looks in a row at a line that stood: awake for the first
+        // [`POLLS_AWAKE`], then asleep.
+        let mut stood = 0u32;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                if state.asked != state.served {
+                    stood = 0;
+                }
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        stood = 0;
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                    } else if let Some(poll) = serve_poll().filter(|_| stood < POLLS_AWAKE) {
+                        stood += 1;
+                        // It stands at something the CPU may write without
+                        // a call of ours: looked at again in `poll`, awake
+                        // (a wait of a millisecond is one and more).
+                        drop(state);
+                        let began = Instant::now();
+                        while began.elapsed() < poll {
+                            std::thread::yield_now();
+                        }
+                        STATS[POLLS].fetch_add(1, Relaxed);
+                        state = self.lock();
+                        if state.asked != state.served {
+                            stood = 0;
+                        }
+                        break;
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
@@ -278,8 +301,10 @@ impl<W: Work> Lane<W> {
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
+                            STATS[POLLS].fetch_add(1, Relaxed);
                             break;
                         }
+                        stood = 0;
                     }
                 }
                 (state.asked, state.next)
@@ -706,7 +731,35 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// present, and for a drain, and the drains; what our thread worked; waits
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
-static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// Looks at a line that stood at something the CPU may write
+/// ([`serve_poll`]).
+const POLLS: usize = 12;
+/// [`serve_poll`]'s looks in a row before the thread sleeps between them:
+/// some 2 ms awake, not a core for as long as a line stands.
+const POLLS_AWAKE: u32 = 10;
+
+/// How long the thread that serves the line waits, awake, before it looks
+/// again at a line that stands at something the CPU may write without a
+/// call of ours (a memory value): `VICTORY_SERVE_POLL_US`, 200 by default;
+/// 1000 and more, or 0: asleep for a millisecond, as before (a wait that
+/// the system's timer makes one millisecond or more). `None`: asleep.
+fn serve_poll() -> Option<Duration> {
+    static POLL: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *POLL.get_or_init(|| {
+        let us = std::env::var("VICTORY_SERVE_POLL_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(200);
+        (us > 0 && us < 1000).then(|| Duration::from_micros(us))
+    })
+}
+
+/// The submitting thread's work per frame at the last line, in
+/// microseconds (for the frame-rate line).
+static WORKED_US: AtomicU64 = AtomicU64::new(0);
+
+/// [`WORKED_US`] in milliseconds.
+pub(crate) fn worked_ms() -> f64 {
+    WORKED_US.load(Relaxed) as f64 / 1000.0
+}
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -945,12 +998,14 @@ pub(super) fn present(
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
     let ms = |i: usize| s[i] / 1000.0 / frames;
+    WORKED_US.store((ms(BUSY) * 1000.0) as u64, Relaxed);
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
          line (under its lock); threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
+         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS); {:.1} looks again at a line \
+         that stood at a memory value (VICTORY_SERVE_POLL_US={})",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),
@@ -962,7 +1017,9 @@ pub(super) fn line(frames: f64) {
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
-        s[JOINED] / frames
+        s[JOINED] / frames,
+        s[POLLS] / frames,
+        serve_poll().map_or(1000, |d| d.as_micros())
     );
 }
 

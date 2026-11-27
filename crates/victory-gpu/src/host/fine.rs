@@ -55,7 +55,16 @@ pub(super) const SLOTS_BESIDE: usize = 23;
 pub(super) const SLOTS_WAIT: usize = 24;
 /// `VICTORY_CARD_ONE_SEND`: lists sent with the submission's.
 pub(super) const ONE_SEND: usize = 25;
-const N: usize = 26;
+/// `card_steps`'s choosing: the walk over what the steps do and the plan;
+/// what holds their bytes (writers, the ops); the list recorded (ns).
+pub(super) const STEPS_CHOOSE: usize = 26;
+pub(super) const STEPS_HOLD: usize = 27;
+pub(super) const STEPS_RECORD: usize = 28;
+/// Refreshes in front of the steps: calls, and those done on this thread
+/// alone (`VICTORY_REFRESH_INLINE`).
+pub(super) const FRONT_CALLS: usize = 29;
+pub(super) const FRONT_INLINE: usize = 30;
+const N: usize = 31;
 
 static FINE: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -73,6 +82,11 @@ pub(super) fn line(frames: f64) {
     static WIDE_BEFORE: AtomicU64 = AtomicU64::new(0);
     let wide_now = crate::shadow::CARD_DIRTY_WIDE.load(Relaxed);
     let dirty_wide = wide_now.saturating_sub(WIDE_BEFORE.swap(wide_now, Relaxed)) as f64;
+    static PREJOINED_BEFORE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+    let prejoined: [f64; 3] = std::array::from_fn(|i| {
+        let now = crate::shadow::PREJOINED[i].load(Relaxed);
+        now.saturating_sub(PREJOINED_BEFORE[i].swap(now, Relaxed)) as f64
+    });
     let v: [f64; N] = std::array::from_fn(|i| FINE[i].swap(0, Relaxed) as f64 / frames);
     let ms = |i: usize| v[i] / 1e6;
     tracing::info!(
@@ -83,7 +97,10 @@ pub(super) fn line(frames: f64) {
          {:.0} copy nothing, {:.2} ms doing {:.0}, {:.2} ms bringing {:.0} textures up to date; the asking beside the planning \
          (VICTORY_ASK_BESIDE): {:.1} used, {:.1} made again, {:.2} ms waited for, {:.2} ms on its thread; slots written beside \
          (VICTORY_SLOTS_BESIDE) {:.1}, {:.2} ms waited for; lists bringing what changed up sent with the submission's \
-         (VICTORY_CARD_ONE_SEND) {:.1}; what changed taken on the threads (VICTORY_CARD_DIRTY_WIDE) {:.1}",
+         (VICTORY_CARD_ONE_SEND) {:.1}; what changed taken on the threads (VICTORY_CARD_DIRTY_WIDE) {:.1}; choosing in parts: \
+         what the steps do and the plan {:.2} ms, what holds their bytes {:.2}, the list {:.2}; refreshes in front {:.1} times, {:.1} \
+         of them on this thread alone (VICTORY_REFRESH_INLINE); what changed joined beside (VICTORY_CARD_PREJOIN) in {:.1} copies, \
+         {:.0} ranges, {:.2} ms on its thread",
         ms(STEPS_WALK),
         ms(STEPS_TAKE),
         ms(STEPS_SLOTS),
@@ -111,5 +128,13 @@ pub(super) fn line(frames: f64) {
         ms(SLOTS_WAIT),
         v[ONE_SEND],
         dirty_wide / frames,
+        ms(STEPS_CHOOSE),
+        ms(STEPS_HOLD),
+        ms(STEPS_RECORD),
+        v[FRONT_CALLS],
+        v[FRONT_INLINE],
+        prejoined[0] / frames,
+        prejoined[1] / frames,
+        prejoined[2] / 1000.0 / frames,
     );
 }
