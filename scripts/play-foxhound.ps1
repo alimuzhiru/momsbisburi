@@ -63,6 +63,8 @@ $settings = @{
     VICTORY_PIPELINE_BOOK = '1'
     # The driver's shader cache file views kept out of the working set every 2 s (several GB less RAM)
     VICTORY_TRIM_MAPPED = '2'
+    # The title's scatter mapping calls on 8 threads: models load in time (no low-poly stand-ins in cutscenes)
+    VICTORY_SCATTER_WIDE = '8'
 }
 if (-not $SeriesS) {
     # 1440: the interface at the console's proportions too (it is laid out for the 4K output otherwise: 1.5x too big)

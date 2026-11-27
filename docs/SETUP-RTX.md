@@ -12,6 +12,10 @@ This branch is foxhound plus these fixes:
 - **No white window.** The game never presents to a console window (Windows Terminal), which left whole runs white.
 - **Less RAM.** `VICTORY_TRIM_MAPPED` keeps the driver's shader-cache files out of RAM.
 - **Shader translation.** Translation and warm do the biggest jobs first.
+- **No low-poly stand-ins in cutscenes.** The title's scatter mapping calls run on 8 threads (`VICTORY_SCATTER_WIDE=8`, on by default in the launcher), so models load in time: the opening montage's people and cars are at full detail (2 of 2 runs, 0 of 5 without it).
+- **No 30 fps cap (optional).** `-Fps 60` lets frames start every 16.7 ms instead of the title's 33.3; cutscene timing stays right. Loading screens reach 60, scenes gain 1–2.5 fps.
+- **Buffer recycling (opt-in, being fixed).** `-More @{VICTORY_RECYCLE='1'}` reuses upload/read-back buffers: +5–12% fps alone, but together with `VICTORY_SCATTER_WIDE` it drew some people and roads black in the opening montage, so it stays off for now.
+- **Out of memory after ~12 min?** The process can commit over 30 GB; with 32 GB RAM set the Windows page file to 32–64 GB (a fix for the growth is in progress).
 
 You need your **own** dump of the title (the folder with `game_scarlett_master.exe`). Nothing of the game is in this
 repository.
