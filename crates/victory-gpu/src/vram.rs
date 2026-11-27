@@ -671,6 +671,102 @@ unsafe extern "system" fn descriptors(
 }
 
 // ---------------------------------------------------------------------------
+// Waits for new memory to be resident (`crate::host::resident`).
+
+/// By kind and place: waits, microseconds, the longest, bytes.
+static WAITS: [[[AtomicU64; 4]; 2]; KINDS] = [const { [const { [const { AtomicU64::new(0) }; 4] }; 2] }; KINDS];
+/// By size (under 64 KiB, 1 MiB, 16 MiB, more): waits, microseconds, the longest.
+static WAIT_SIZES: [[AtomicU64; 3]; 4] = [const { [const { AtomicU64::new(0) }; 3] }; 4];
+/// Waits of 50 ms and more, and of 200 ms and more.
+static WAIT_LONG: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// `crate::host::resident` waited `us` for `object` (just made, on this
+/// thread: its tag is the one it was made with).
+pub(crate) fn note_wait(object: &ID3D12Pageable, us: u64) {
+    if !census_on() {
+        return;
+    }
+    let (kind, place, bytes) = if let Ok(r) = object.cast::<ID3D12Resource>() {
+        // SAFETY: plain queries of a live resource.
+        let desc = unsafe { r.GetDesc() };
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        let committed = unsafe { r.GetHeapProperties(Some(&mut props), None) }.is_ok();
+        let props = committed.then_some(props);
+        let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            desc.Width
+        } else {
+            crate::host::host().map_or(0, |h| unsafe { h.device.GetResourceAllocationInfo(0, &[desc]) }.SizeInBytes)
+        };
+        (kind_of(props.as_ref(), Some(&desc)), props.as_ref().map_or(CARD, place_of), bytes)
+    } else if let Ok(h) = object.cast::<ID3D12Heap>() {
+        // SAFETY: as above.
+        let d = unsafe { h.GetDesc() };
+        (kind_of(Some(&d.Properties), None), place_of(&d.Properties), d.SizeInBytes)
+    } else {
+        (Kind::None, CARD, 0)
+    };
+    let w = &WAITS[kind as usize][place];
+    w[0].fetch_add(1, Relaxed);
+    w[1].fetch_add(us, Relaxed);
+    w[2].fetch_max(us, Relaxed);
+    w[3].fetch_add(bytes, Relaxed);
+    let size = match bytes {
+        b if b < 64 << 10 => 0,
+        b if b < 1 << 20 => 1,
+        b if b < 16 << 20 => 2,
+        _ => 3,
+    };
+    let s = &WAIT_SIZES[size];
+    s[0].fetch_add(1, Relaxed);
+    s[1].fetch_add(us, Relaxed);
+    s[2].fetch_max(us, Relaxed);
+    if us >= 50_000 {
+        WAIT_LONG[0].fetch_add(1, Relaxed);
+    }
+    if us >= 200_000 {
+        WAIT_LONG[1].fetch_add(1, Relaxed);
+    }
+}
+
+fn wait_line() {
+    let mut parts = Vec::new();
+    for (k, name) in NAMES.iter().enumerate() {
+        for (place, at) in [(CARD, "card"), (PC, "PC")] {
+            let w = &WAITS[k][place];
+            let n = w[0].load(Relaxed);
+            if n > 0 {
+                parts.push(format!(
+                    "{name} ({at}) {n} waits {:.0} ms, longest {:.1} ms, {:.0} MB",
+                    w[1].load(Relaxed) as f64 / 1e3,
+                    w[2].load(Relaxed) as f64 / 1e3,
+                    w[3].load(Relaxed) as f64 / (1u64 << 20) as f64
+                ));
+            }
+        }
+    }
+    let sizes: Vec<String> = ["<64 KiB", "<1 MiB", "<16 MiB", ">=16 MiB"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let s = &WAIT_SIZES[i];
+            format!(
+                "{name} {} waits {:.0} ms longest {:.1} ms",
+                s[0].load(Relaxed),
+                s[1].load(Relaxed) as f64 / 1e3,
+                s[2].load(Relaxed) as f64 / 1e3
+            )
+        })
+        .collect();
+    tracing::info!(
+        "card memory census, waits for new memory to be resident (MakeResident) since the start, by kind: {}; by size: {}; waits of 50 ms and more: {}, of 200 ms and more: {}",
+        parts.join("; "),
+        sizes.join("; "),
+        WAIT_LONG[0].load(Relaxed),
+        WAIT_LONG[1].load(Relaxed)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The line.
 
 /// The census line, every `every`th call (`VICTORY_MEMORY_CENSUS=1`), with
@@ -732,6 +828,7 @@ pub(crate) fn log(memory: Option<[[u64; 4]; 2]>) {
             crate::pool::drained()
         );
     }
+    wait_line();
     crate::resource::idle_census_line();
     crate::shadow::card_idle_census_line();
 }
