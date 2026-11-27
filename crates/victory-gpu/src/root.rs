@@ -176,6 +176,22 @@ struct RootSignature {
     blob: Vec<u8>,
 }
 
+/// (Neptune) The serialized form of root signature `this` (`crate::pipeline::deserialize`);
+/// `None` unless it is one of ours.
+#[cfg(windows)]
+pub(crate) fn blob_of(this: This) -> Option<Vec<u8>> {
+    let mut table = [0u8; 8];
+    // Through the kernel first: the title's pointer is not known to be one of ours.
+    if this.is_null() || !crate::host::read_into(this.cast(), &mut table) {
+        return None;
+    }
+    if usize::from_le_bytes(table) != FUNCTIONS.0.as_ptr() as usize {
+        return None;
+    }
+    // SAFETY: its function table is ours, so it is a root signature of ours.
+    Some(unsafe { &*this.cast::<RootSignature>() }.blob.clone())
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,
