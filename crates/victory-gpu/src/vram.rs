@@ -447,7 +447,7 @@ fn prioritize(_this: *mut c_void, object: &ID3D12Pageable, kind: Kind, place: us
         return;
     };
     static DEVICE1: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
-    let Some(host) = crate::host::made_host() else {
+    let Some(host) = crate::host::host() else {
         return;
     };
     let device = DEVICE1.get_or_init(|| host.device.cast::<ID3D12Device1>().ok());
