@@ -15,6 +15,12 @@ mod warm;
 
 use std::path::PathBuf;
 
+/// mimalloc for the layer's Rust allocations (feature `mimalloc`; the
+/// diagnostics build counts allocations with an allocator of its own).
+#[cfg(all(feature = "mimalloc", not(feature = "diagnostics")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 

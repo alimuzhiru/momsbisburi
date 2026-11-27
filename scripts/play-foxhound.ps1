@@ -8,6 +8,8 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build prof -More @{VICTORY_PROFILE='120,420,2,C:\x\prof.txt'}
 #                                                             release build with the sampling profiler only
+#   .\scripts\play-foxhound.ps1 -Exe ... -Build noalloc       release build without mimalloc (copied to target\noalloc from
+#                                                             cargo build --release -p victory --no-default-features --target-dir target-noalloc)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
 #   .\scripts\play-foxhound.ps1 -Exe ... -Shaders             translate every shader ahead (once per build, minutes)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Warm                compile the pipelines earlier runs drew with (minutes)
@@ -18,7 +20,7 @@
 # %LOCALAPPDATA%\victory\logs. Every VICTORY_... switch is described in a comment where the code reads it.
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('diag', 'release', 'prof')][string]$Build = 'release',
+    [ValidateSet('diag', 'release', 'prof', 'noalloc')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by
     # the title; 4k: the stock Series X output (3840x2160).

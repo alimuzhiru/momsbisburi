@@ -20,8 +20,17 @@ blake3.workspace = true
 memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
+# The process's own allocator for the layer's Rust allocations (feature
+# `mimalloc`, on by default): the submitting thread spent ~3.7 ms a frame in
+# the system heap (profile 20261128-015109).
+mimalloc = { version = "0.1.52", optional = true, default-features = false }
 
 [features]
+default = ["mimalloc"]
+# mimalloc as the global allocator (`--no-default-features`: the system
+# heap, as before). Left out with `diagnostics`, which counts allocations
+# with an allocator of its own.
+mimalloc = ["dep:mimalloc"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

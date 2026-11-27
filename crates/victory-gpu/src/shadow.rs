@@ -1760,7 +1760,7 @@ fn wide(jobs: Vec<Job>) {
     // meanwhile looks at the queue before it sleeps again, and this thread
     // takes what nobody took.
     let wake = (jobs.len() - 1).min(wide_threads());
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new(), std::sync::atomic::AtomicUsize::new(jobs.len())));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
@@ -1770,6 +1770,7 @@ fn wide(jobs: Vec<Job>) {
                 job();
                 let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
                 *n -= 1;
+                left.2.store(*n, Ordering::Release);
                 if *n == 0 {
                     left.1.notify_all();
                 }
@@ -1792,11 +1793,49 @@ fn wide(jobs: Vec<Job>) {
         }
     }
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
+    // The jobs left are on other threads now: this one stays awake a little
+    // for their ends ([`wait_awake`]), then sleeps.
+    if let Some(most) = wait_awake() {
+        let began = std::time::Instant::now();
+        let mut turns = 0u32;
+        while left.2.load(Ordering::Acquire) > 0 {
+            std::hint::spin_loop();
+            turns = turns.wrapping_add(1);
+            if turns % 64 == 0 && began.elapsed() >= most {
+                break;
+            }
+        }
+        WAITED_AWAKE[0].fetch_add(1, Ordering::Relaxed);
+        if left.2.load(Ordering::Acquire) == 0 {
+            WAITED_AWAKE[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
         n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
     }
 }
+
+/// How long the thread that spread work over the kept threads waits awake
+/// for the pieces still running on them before it sleeps
+/// (`VICTORY_WIDE_WAIT_US`, 150 by default; 0: asleep at once, as before).
+/// That thread is the submitting one, which has nothing else to do then: in
+/// profile 20261128-015109 it slept 5.1 ms a frame in these waits (the
+/// refreshes' 2.8 of it) with the kept threads 90% idle, and each sleep
+/// costs a wake on top of the last piece's end. Only this thread spins; the
+/// kept threads sleep as before (`VICTORY_WIDE_SPIN`, which made them spin,
+/// was slower). The same work in the same pieces either way.
+fn wait_awake() -> Option<std::time::Duration> {
+    static MOST: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let us = std::env::var("VICTORY_WIDE_WAIT_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(150);
+        (us > 0).then(|| std::time::Duration::from_micros(us))
+    })
+}
+
+/// [`wide`]'s waits awake ([`wait_awake`]), and those that saw the last
+/// piece end in them, since the start.
+pub(crate) static WAITED_AWAKE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// [`wide`], for the host's own work on host copies (a submission's
 /// refreshes, the merge of what shaders wrote to card copies).
@@ -4633,6 +4672,7 @@ impl Shadow {
             return;
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        dirty.reserve(runs.size_hint().1.unwrap_or(0));
         for (from, to) in runs {
             match dirty.last_mut() {
                 Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),

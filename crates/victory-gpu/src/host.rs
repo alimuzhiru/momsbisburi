@@ -1305,6 +1305,10 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// The prelude's list as a command list (asked once), and its
+    /// recordings since its allocator was last reset ([`prelude_reset_every`]).
+    prelude_cast: OnceLock<Option<ID3D12CommandList>>,
+    prelude_uses: AtomicU32,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1362,6 +1366,18 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A list's prelude's allocator is reset at one recording in this many
+/// (`VICTORY_PRELUDE_RESET_EVERY`, 8 by default; 1: at every one, as
+/// before). A prelude is recorded only when its submission has run (every
+/// one is waited for before its list is reset), so whatever its allocator
+/// holds is done with; what it does not give back in between is a few
+/// barriers and copies per recording. The driver's resets of preludes were
+/// part of 1.4 ms a frame of the submitting thread (profile 20261128-015109).
+fn prelude_reset_every() -> u32 {
+    static EVERY: OnceLock<u32> = OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("VICTORY_PRELUDE_RESET_EVERY").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(8).max(1))
+}
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -4495,6 +4511,8 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                prelude_cast: OnceLock::new(),
+                prelude_uses: AtomicU32::new(0),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -7389,8 +7407,12 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
+        // The allocator is reset every few recordings, not each: what the
+        // ones between keep is a few barriers' worth (`prelude_reset_every`).
+        let uses = self.prelude_uses.fetch_add(1, Ordering::Relaxed);
+        let reset = uses % prelude_reset_every() == 0;
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+            (if reset { allocator.Reset() } else { Ok(()) }).and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
@@ -7413,7 +7435,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        self.prelude_cast.get_or_init(|| list.cast().ok()).clone()
     }
 
     /// Notes what the command about to be recorded does, as a marker
