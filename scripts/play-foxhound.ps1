@@ -66,7 +66,7 @@ if ($Dlss -ne 'off') {
         Write-Host "No NVIDIA Streamline in $sl (set VICTORY_STREAMLINE_DIR, see README): running without DLSS."
     }
 }
-if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
+if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000.0 / $Fps, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
