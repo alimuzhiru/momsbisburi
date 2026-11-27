@@ -1739,8 +1739,38 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_padding(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
+}
+
+/// A placed view's descriptions with their padding words zeroed: the title
+/// passes them from its stack, and what lies in the padding is whatever was
+/// there, so the same view came with ever new words. The resource
+/// description's word 1 (after the dimension, before the 64-bit alignment)
+/// and word 13 (after the flags, to 56 bytes); a shader resource view's word
+/// 3 (after the component mapping, before the union of 64-bit members); a
+/// buffer view's word 9 (after its members, to the union's 24 bytes, or the
+/// unordered view's 32). Of 2.05 million shapes of placed views after
+/// twelve minutes, nearly all of buffers, those words had 3,500, 1,000 and
+/// 21,000 distinct values (run memD1), and a new value was a new shape,
+/// kept for the run. D3D12 reads none of them.
+/// `VICTORY_VIEW_PADDING=1` keeps them, as before.
+fn without_padding(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("VICTORY_VIEW_PADDING").is_some_and(|v| v == "1")) {
+        return (resource, desc);
+    }
+    const BUFFER: u32 = 1;
+    resource[1] = 0;
+    resource[13] = 0;
+    if !unordered {
+        desc[3] = 0;
+    }
+    if desc[1] == BUFFER {
+        desc[9] = 0;
+    }
+    (resource, desc)
 }
 
 pub(crate) extern "system" fn create_placed_uav(
@@ -1750,6 +1780,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_padding(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -2128,6 +2159,29 @@ mod tests {
         assert_ne!(constant_words(0x1000, 256), constant_words(0x1000, 512));
         assert_ne!(constant_words(0x1000, 256), constant_words(0x1100, 256));
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
+    }
+
+    /// Placed views that differ in their padding words only are one view
+    /// (run memD1: the title's stack left in them).
+    #[test]
+    fn placed_views_padding_left_out() {
+        let null = std::ptr::null();
+        let (a, b) = ([0u64; 4], [0u64; 4]);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x7110_0000 + k as u32);
+        resource[0] = 1;
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7220_0000 + k as u32);
+        desc[1] = 1;
+        (desc[10], desc[11]) = (0x4000_0000, 0xd);
+        create_placed_srv(null, &resource, &desc, a.as_ptr() as u64);
+        (resource[1], resource[13], desc[3], desc[9]) = (0x3f57_7632, 0xc3f0_0000, 0x290e_bf30, 0x2e28_6b80);
+        create_placed_srv(null, &resource, &desc, b.as_ptr() as u64);
+        // SAFETY: both handles are slots of 32 bytes above.
+        let words = |handle: &[u64; 4]| unsafe { *(handle.as_ptr() as *const [u32; 3]) };
+        assert_eq!(words(&a), words(&b));
+        // A word that is no padding still tells views apart.
+        desc[4] += 1;
+        create_placed_srv(null, &resource, &desc, b.as_ptr() as u64);
+        assert_ne!(words(&a), words(&b));
     }
 
     /// Shapes of placed views by halves (runs ramcensus, memB0): a new
