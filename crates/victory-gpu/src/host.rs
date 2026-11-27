@@ -2371,6 +2371,30 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// With [`card_clock`]: its first timestamp, whether its list and its
+    /// compare wrote theirs.
+    stamps: Option<(u32, bool, bool)>,
+}
+
+/// The list a plan recorded to bring what changed up to the copies, not
+/// sent yet ([`card_one_send`]): it goes to the queue in front of the
+/// submission's lists, in the same call, and the order of the queue
+/// ([`QUEUE_ORDER`]) is held until then.
+struct CardSend {
+    list: ID3D12CommandList,
+    _order: Option<std::sync::MutexGuard<'static, u64>>,
+}
+
+/// Whether a submission sent ahead sends the list that brings what changed
+/// up to copies in the card's memory in the same call as its own lists
+/// (`VICTORY_CARD_ONE_SEND=0`: a call of its own, as before): 17 calls a
+/// frame fewer. The list runs in front of them either way; the order of the
+/// queue is held until both are on it, so a fetch of the relay's that goes
+/// to the same queue waits that much longer (with `VICTORY_RELAY_COPY=1` it
+/// goes to a queue of its own and does not wait).
+fn card_one_send() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ONE_SEND").is_none_or(|v| v != "0"))
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4035,6 +4059,7 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 pub(crate) mod awake;
+mod card_clock;
 mod card_steps;
 mod fine;
 pub(crate) mod indirects;
@@ -4608,7 +4633,13 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        declared: &[Declared],
+        picked: &crate::picked::Ranges,
+        flown: bool,
+        defer: &mut Option<CardSend>,
+    ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -4639,6 +4670,9 @@ impl Host {
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
+        let stamps = card_clock::take(&self.device);
+        let (mut stamped_sync, mut stamped_check) = (false, false);
+        let mut unsent: Option<ID3D12CommandList> = None;
         // A copy whose shader writes are declared for the first time gets
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
@@ -4676,6 +4710,9 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    if let Some(base) = stamps {
+                        card_clock::stamp(list, base, card_clock::SYNC_BEGIN);
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
@@ -4754,8 +4791,17 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    if let Some(base) = stamps {
+                        card_clock::stamp(list, base, card_clock::SYNC_END);
+                        card_clock::resolve(list, base, card_clock::SYNC_BEGIN, 2);
+                        stamped_sync = true;
+                    }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if order.is_some() && card_one_send() && flown {
+                        unsent = Some(list.cast()?);
+                    } else {
+                        self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    }
                     Ok(())
                 })()
             };
@@ -4765,7 +4811,10 @@ impl Host {
             used.push((false, sync));
         }
         fine::since(fine::CARD_LIST, listing);
-        drop(order);
+        match unsent {
+            Some(list) => *defer = Some(CardSend { list, _order: order }),
+            None => drop(order),
+        }
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -4774,6 +4823,7 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            stamps: None,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4837,6 +4887,9 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    if let Some(base) = stamps {
+                        card_clock::stamp(list, base, card_clock::CHECK_BEGIN);
+                    }
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -4847,6 +4900,9 @@ impl Host {
                             }),
                         },
                     }]);
+                    if let Some(base) = stamps {
+                        card_clock::stamp(list, base, card_clock::CHECK_DRAINED);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -4861,6 +4917,11 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    if let Some(base) = stamps {
+                        card_clock::stamp(list, base, card_clock::CHECK_END);
+                        card_clock::resolve(list, base, card_clock::CHECK_BEGIN, 3);
+                        stamped_check = true;
+                    }
                     list.Close()?;
                     list.cast()
                 })()
@@ -4872,6 +4933,7 @@ impl Host {
             plan.lists.push((true, check));
         }
         work.out += 1;
+        plan.stamps = stamps.map(|base| (base, stamped_sync, stamped_check));
         Some(plan)
     }
 
@@ -4891,6 +4953,10 @@ impl Host {
     /// when nothing of ours is on the card, so the compare's results start
     /// from the beginning again.
     fn card_done(&self, plan: CardPlan) {
+        if let Some((base, sync, check)) = plan.stamps {
+            card_clock::read(base, sync, check);
+            card_clock::say(&self.queue);
+        }
         if let Some(looks) = plan.looks {
             looks.read();
         }
@@ -6094,8 +6160,15 @@ impl Host {
         let declared = declared_writes(runs);
         fine::since(fine::DECLARE, declaring);
         let carding = std::time::Instant::now();
-        let card = self.card_before(&declared, &picked, flown);
+        let mut card_send: Option<CardSend> = None;
+        let card = self.card_before(&declared, &picked, flown, &mut card_send);
         fine::since(fine::CARD_BEFORE, carding);
+        // Its list in front of the submission's, sent with them.
+        if let Some(send) = &card_send {
+            lists.insert(0, Some(send.list.clone()));
+            firsts.iter_mut().for_each(|first| *first += 1);
+            fine::add(fine::ONE_SEND, 1);
+        }
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
@@ -6111,6 +6184,11 @@ impl Host {
             lists.push(Some(check));
         }
         split.part(4);
+        // (With `VICTORY_SLOTS_BESIDE`: the slots the steps done on the card
+        // make show their buffer, written meanwhile.)
+        if let Some(own) = &own {
+            own.slots_written();
+        }
         stage.next("submit: waiting for the heaps' records");
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
@@ -6150,6 +6228,8 @@ impl Host {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
                     from = to;
                 }
+                // The order of the queue goes with what was sent.
+                drop(card_send.take());
                 self.queue.Signal(&self.fence, *submitted)
             };
             awake::sent(&self.device);
