@@ -53,7 +53,11 @@ mod port;
 mod land;
 pub mod list;
 pub mod object;
+#[cfg(windows)]
+mod overlay;
 pub mod pipeline;
+#[cfg(windows)]
+mod pixels;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
@@ -72,6 +76,8 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
+#[cfg(windows)]
+mod screenshot;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]
