@@ -679,6 +679,8 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
+    // A join beside that is still at it stops at its next copy.
+    TAKING.fetch_add(1, Ordering::AcqRel);
     if dirty_wide() && touched.len() >= DIRTY_WIDE_FEW {
         // Each copy on its own (its locks, its ranges), several at a time;
         // the order of the copies kept.
@@ -688,14 +690,43 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         {
             let (touched, slots) = (touched.clone(), slots.clone());
             wide_each(touched.len(), move |i| {
-                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = dirty_of(&touched[i], sent_as, fetched);
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = dirty_of(&touched[i], sent_as, fetched, true).unwrap_or(None);
             });
         }
         CARD_DIRTY_WIDE.fetch_add(1, Ordering::Relaxed);
         return slots.iter().filter_map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).take()).collect();
     }
-    touched.iter().filter_map(|weak| dirty_of(weak, sent_as, fetched)).collect()
+    // Copies whose list another thread holds now (the join beside) come
+    // last: the others are taken meanwhile. In the order of `touched`.
+    let mut taken: Vec<(usize, (Arc<Shadow>, Vec<(usize, usize)>))> = Vec::new();
+    let mut busy: Vec<usize> = Vec::new();
+    for (i, weak) in touched.iter().enumerate() {
+        match dirty_of(weak, sent_as, fetched, false) {
+            Ok(Some(one)) => taken.push((i, one)),
+            Ok(None) => {}
+            Err(()) => busy.push(i),
+        }
+    }
+    if busy.is_empty() {
+        return taken.into_iter().map(|(_, one)| one).collect();
+    }
+    CARD_DIRTY_BUSY.fetch_add(busy.len() as u64, Ordering::Relaxed);
+    for i in busy {
+        if let Ok(Some(one)) = dirty_of(&touched[i], sent_as, fetched, true) {
+            taken.push((i, one));
+        }
+    }
+    taken.sort_unstable_by_key(|(i, _)| *i);
+    taken.into_iter().map(|(_, one)| one).collect()
 }
+
+/// Copies whose changed ranges [`card_dirty`] found held by another thread
+/// and took after the others, since the start.
+pub(crate) static CARD_DIRTY_BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// Takings of [`card_dirty`] begun: [`prejoin_dirty`]'s join stops when one
+/// begins.
+static TAKING: AtomicU64 = AtomicU64::new(0);
 
 /// Joins the ranges that changed on the CPU sides of copies in the card's
 /// memory, where they stand, on a thread of its own: called when a
@@ -715,10 +746,15 @@ pub(crate) fn prejoin_dirty() {
     if touched.is_empty() {
         return;
     }
+    let taking = TAKING.load(Ordering::Acquire);
     let job: PrejoinJob = Box::new(move || {
         let began = std::time::Instant::now();
         let (mut copies, mut ranges) = (0, 0);
         for weak in &touched {
+            // The submission takes them now: what is left is its to join.
+            if TAKING.load(Ordering::Acquire) != taking {
+                break;
+            }
             let Some(shadow) = weak.upgrade() else { continue };
             let Some(card) = &shadow.card else { continue };
             let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
@@ -760,14 +796,33 @@ pub(crate) static PREJOINED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// [`card_dirty`] of one copy: what changed on its CPU side since the last
 /// send, taken, joined and noted as sent with `sent_as` (with the relay).
-fn dirty_of(weak: &std::sync::Weak<Shadow>, sent_as: u64, fetched: u64) -> Option<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let shadow = weak.upgrade()?;
-    let ranges = shadow
-        .card
-        .as_ref()
+/// Without `wait`, `Err` if another thread holds the copy's list now
+/// (nothing taken).
+#[allow(clippy::type_complexity)]
+fn dirty_of(
+    weak: &std::sync::Weak<Shadow>,
+    sent_as: u64,
+    fetched: u64,
+    wait: bool,
+) -> Result<Option<(Arc<Shadow>, Vec<(usize, usize)>)>, ()> {
+    let Some(shadow) = weak.upgrade() else { return Ok(None) };
+    let Some(card) = shadow.card.as_ref() else { return Ok(None) };
+    if !card.touched.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    let held = if wait {
+        None
+    } else {
+        match card.dirty.try_lock() {
+            Ok(held) => Some(held),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => return Err(()),
+        }
+    };
+    let ranges = Some(card)
         .filter(|c| c.touched.swap(false, Ordering::AcqRel))
         .map(|c| {
-            let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dirty = held.unwrap_or_else(|| c.dirty.lock().unwrap_or_else(|e| e.into_inner()));
             let ranges = joined(std::mem::take(&mut *dirty));
             if relay() {
                 let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
@@ -777,7 +832,7 @@ fn dirty_of(weak: &std::sync::Weak<Shadow>, sent_as: u64, fetched: u64) -> Optio
             ranges
         })
         .unwrap_or_default();
-    (!ranges.is_empty()).then_some((shadow, ranges))
+    Ok((!ranges.is_empty()).then_some((shadow, ranges)))
 }
 
 /// Whether [`card_dirty`] takes each copy's ranges on the kept threads

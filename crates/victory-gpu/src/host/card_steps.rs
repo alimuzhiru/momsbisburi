@@ -423,7 +423,13 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
     let mut steps = Vec::new();
     let mut fills = Vec::new();
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        let deferred = list.deferred();
+        // (Grown once per list, not step by step: 0.25 ms a frame of
+        // reallocation in profile 20261128-015109.)
+        does.reserve(deferred.copies.len());
+        steps.reserve(deferred.copies.len());
+        fills.reserve(deferred.copies.len());
+        for (i, step) in deferred.copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
