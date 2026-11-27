@@ -41,9 +41,11 @@ $settings = @{
     VICTORY_CARD_REHASH_RUNS = '1'; VICTORY_JOIN_COPIES = '1'; VICTORY_CARD_STEPS = '2'; VICTORY_CARD_AWAKE = '1'
     VICTORY_CARD_BUFFERS_MIN_KB = '64'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_INDIRECT_BATCH = '2'
     VICTORY_UPLOAD_AHEAD = '1'; VICTORY_SHOW_AFTER = '1'; VICTORY_MAP_THREADS = '1'
-    # Not VICTORY_WC_NO_BACK (shader writes into big write-combined copies kept on the card): a page the
-    # title writes is then sent up whole over what shaders wrote there, and parts of characters went black
-    # for a frame (a white shirt, a cap). Off: boat scene median 21.9 fps against 22.4 with it.
+    # Shader writes into big write-combined copies stay on the card (VICTORY_WC_NO_BACK, 1 MB and up): no
+    # compare or copy-back for them. Boat scene with the room settings below: 21.1-21.5 -> 23.7 / 23.8 fps median
+    # (two runs), p10 14.4 -> 16.3, "preparing" 37 -> 31 ms. It was off for one-frame black character parts,
+    # but those show without it too (DLSS-path issue, see PR #6); burst counts were lower with it.
+    VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # Fetched pieces checked against what their flight ended with, and fetched again when a later flight
     # was still at them (4-5 torn pieces a frame in the boat scene). 23.0 fps median with it against 21.9
     # without (2026-11-27, RTX 5060 Ti). It does not remove the one-frame black or stretched parts of
