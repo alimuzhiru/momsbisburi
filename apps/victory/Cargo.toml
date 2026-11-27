@@ -30,6 +30,9 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# The sampling profiler alone (`VICTORY_PROFILE`) in an optimized build:
+# `cargo build --profile prof -p victory --features profile`.
+profile = ["victory-loader/profile"]
 
 [lints]
 workspace = true

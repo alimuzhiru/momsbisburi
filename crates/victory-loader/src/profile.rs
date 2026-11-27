@@ -9,6 +9,13 @@
 //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
 //! `module+rva`), where the phase is what the caller's function says of the
 //! frame at that moment.
+//!
+//! Only the threads of ours (named `victory…`) are sampled
+//! (`VICTORY_PROFILE_ALL=1`: every thread, as before), their walks stop at
+//! code outside the loaded images (`crash::unwind_checked`), and the file
+//! is written every [`WRITE_EVERY`] as well, so that a run that ends early
+//! leaves what it had: run 20261128-014404 faulted in the unwinder walking
+//! one of the title's threads, and wrote nothing.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -20,7 +27,47 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::crash::locate;
-use crate::stacks::{frames_of, name_of, other_threads, start_of};
+use crate::stacks::{frames_with, name_of, other_threads, start_of};
+
+/// How often the file is written while the profile runs.
+const WRITE_EVERY: Duration = Duration::from_secs(30);
+
+/// Whether every thread is sampled, the title's too (`VICTORY_PROFILE_ALL=1`).
+fn all_threads() -> bool {
+    std::env::var_os("VICTORY_PROFILE_ALL").is_some_and(|v| v == "1")
+}
+
+/// Whether a thread of this name is sampled.
+fn sampled(name: &str) -> bool {
+    all_threads() || name.starts_with("victory")
+}
+
+/// The loaded images' ranges (start, end), sorted: where a walk may go.
+fn modules() -> Vec<(usize, usize)> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE,
+    };
+    let mut out = Vec::new();
+    // SAFETY: a snapshot of this process's modules, read and closed here.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: MODULEENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<MODULEENTRY32W>() as u32;
+        let mut more = Module32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let base = entry.modBaseAddr as usize;
+            out.push((base, base + entry.modBaseSize as usize));
+            more = Module32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    out.sort_unstable();
+    out
+}
 
 /// The threads sampled: those that ran most since they were last chosen.
 const BUSIEST: usize = 28;
@@ -81,18 +128,27 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
     let mut counts: HashMap<(u32, u32, Vec<u64>), u64> = HashMap::new();
     let mut phases: HashMap<u32, u64> = HashMap::new();
     let mut choose_at = Instant::now();
+    let mut write_at = Instant::now() + WRITE_EVERY;
     let mut rounds = 0u64;
+    let mut images: Vec<(usize, usize)> = Vec::new();
     while start.elapsed() < to {
         let round = Instant::now();
         if round >= choose_at {
             choose_at = round + CHOOSE;
             choose(&mut threads, &mut chosen);
+            images = modules();
+        }
+        if round >= write_at {
+            write_at = round + WRITE_EVERY;
+            if let Err(e) = write(&file, &threads, &counts, &phases, rounds, false) {
+                eprintln!("VIctory: the profile so far was not written: {e}");
+            }
         }
         let phase = phase();
         *phases.entry(phase).or_default() += 1;
         for id in &chosen {
             if let Some(t) = threads.get_mut(id) {
-                let (frames, _) = frames_of(t.handle);
+                let (frames, _) = frames_with(t.handle, Some(&images));
                 t.samples += 1;
                 if !frames.is_empty() {
                     *counts.entry((*id, phase, frames)).or_default() += 1;
@@ -103,10 +159,14 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
         std::thread::sleep(every.saturating_sub(round.elapsed()));
     }
     choose(&mut threads, &mut chosen);
-    if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
+    if let Err(e) = write(&file, &threads, &counts, &phases, rounds, true) {
         eprintln!("VIctory: the profile was not written: {e}");
     } else {
         eprintln!("VIctory: the profile is in {file}");
+    }
+    for t in threads.values().filter(|t| !t.handle.is_null()) {
+        // SAFETY: opened by `choose`.
+        unsafe { CloseHandle(t.handle) };
     }
 }
 
@@ -132,6 +192,13 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
     }
     let mut ran: Vec<(u64, u32)> = Vec::new();
     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
+        // (A thread opened before it was named is asked again.)
+        if t.name.is_empty() {
+            t.name = name_of(t.handle);
+        }
+        if !sampled(&t.name) {
+            continue;
+        }
         t.now = cpu(t.handle);
         ran.push((t.now - t.last, id));
         t.last = t.now;
@@ -146,19 +213,18 @@ fn write(
     counts: &HashMap<(u32, u32, Vec<u64>), u64>,
     phases: &HashMap<u32, u64>,
     rounds: u64,
+    done: bool,
 ) -> std::io::Result<()> {
-    let mut out = std::io::BufWriter::new(std::fs::File::create(file)?);
-    writeln!(out, "rounds {rounds}")?;
+    // Written beside, then put in place: a reader never finds half a file.
+    let part = format!("{file}.part");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&part)?);
+    writeln!(out, "rounds {rounds}{}", if done { "" } else { " (so far)" })?;
     for (phase, n) in phases {
         writeln!(out, "phase {phase} {n}")?;
     }
     let mut names: HashMap<u64, String> = HashMap::new();
     for (id, t) in threads {
         writeln!(out, "thread {id} {} {} {} {}", t.start, (t.now - t.first) / 10_000, t.samples, t.name)?;
-        if !t.handle.is_null() {
-            // SAFETY: opened by `choose`.
-            unsafe { CloseHandle(t.handle) };
-        }
     }
     for ((id, phase, frames), n) in counts {
         write!(out, "stack {id} {phase} {n} ")?;
@@ -168,7 +234,9 @@ fn write(
         }
         writeln!(out)?;
     }
-    out.flush()
+    out.flush()?;
+    drop(out);
+    std::fs::rename(&part, file)
 }
 
 #[cfg(test)]
