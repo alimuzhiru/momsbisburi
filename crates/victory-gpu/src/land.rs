@@ -203,6 +203,8 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// Which of [`crate::waits`]' kinds a wait for its helpers is.
+    kind: usize,
 }
 
 struct State {
@@ -234,6 +236,11 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            kind: match name {
+                "victory-under" => crate::waits::UNDER_HELPERS,
+                "victory-land" => crate::waits::LAND_HELPERS,
+                _ => crate::waits::VIEW_HELPERS,
+            },
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -279,7 +286,7 @@ impl Pool {
             return;
         }
         let _spread = crate::timeline::span("landing: spread over threads");
-        let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = crate::waits::lock(&self.turn, crate::waits::POOL_TURN);
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
@@ -297,12 +304,14 @@ impl Pool {
                 f(i);
             }
         }));
+        let others = crate::waits::begin(self.kind);
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
+        others.end();
         let panicked = state.panicked;
         drop(state);
         if let Err(panic) = ran {
