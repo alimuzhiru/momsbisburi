@@ -125,6 +125,8 @@ pub(crate) struct Stats {
     half_minute: Option<(f64, f64, f64)>,
     /// With frame generation asked for: its row's value.
     framegen: Option<String>,
+    /// With the memory governor on: its row's value.
+    mem: Option<String>,
 }
 
 /// Starts the overlay thread for the game window `hwnd` (the first call only), unless
@@ -290,6 +292,7 @@ fn sample(cpu: &mut Cpu, fallback: &mut Option<Option<Gpu3d>>, adapter: Option<&
         cpu_name: names.0.clone(),
         gpu_name: names.1.clone(),
         framegen: crate::streamline::framegen_window().map(|w| w.overlay_text()),
+        mem: crate::governor::overlay_text(),
     }
 }
 
@@ -480,6 +483,9 @@ fn rows(stats: &Stats) -> Vec<(&'static str, String)> {
     ];
     if let Some(fg) = &stats.framegen {
         rows.insert(0, ("FG on", fg.clone()));
+    }
+    if let Some(mem) = &stats.mem {
+        rows.push(("Mem / budget", mem.clone()));
     }
     rows
 }

@@ -3218,7 +3218,7 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let idle_ms = crate::governor::idle_ms(3, crate::host::ram_idle_ms(crate::host::available_physical_ram()), 2_000);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
