@@ -165,6 +165,21 @@ fn parse_specular(set: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
+/// `VICTORY_AMBIENT_SPECULAR_CAP=<x>`: the reflections' estimate no brighter
+/// than `x` times the room's slow mean (unset or 0: no cap). Against glare on
+/// glossy surfaces under lamps (play session 2026-11-28 11:41: table tops,
+/// the aquarium's lid, the counter's edge blown out white).
+fn specular_cap() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_SPECULAR_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
@@ -242,7 +257,7 @@ fn title_colour() -> bool {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -252,7 +267,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float title_colour;
+    float title_colour; float reflect_cap;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -370,6 +385,15 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
+// VICTORY_AMBIENT_SPECULAR_CAP: reflected light no brighter than `reflect_cap`
+// times the room's slow mean (0: no cap), so lamp panels among the cells
+// around a point do not blow out the glossy surfaces under them.
+float3 capped(float3 c) {
+    if (reflect_cap <= 0.0) return c;
+    float most_here = reflect_cap * dot(cells[CELLS].rgb, LUMA);
+    float has = dot(c, LUMA);
+    return has > most_here ? c * (most_here / max(has, 1e-6)) : c;
+}
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
@@ -414,6 +438,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
+    found = capped(found);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
@@ -437,7 +462,7 @@ void flat_light(uint3 at : SV_DispatchThreadID) {
         int2 c = clamp(q + int2(x, y), int2(0, 0), int2(CX, CY) - 1);
         near_by += cells[c.y * CX + c.x].rgb;
     }
-    float3 found = lerp(near_by / 25.0, cells[CELLS].rgb, 0.5) * level;
+    float3 found = capped(lerp(near_by / 25.0, cells[CELLS].rgb, 0.5)) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -785,7 +810,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -796,6 +821,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = if title_colour() { 1.0f32 } else { 0.0 }.to_bits();
+    words[13] = specular_cap().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

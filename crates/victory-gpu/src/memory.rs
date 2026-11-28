@@ -178,6 +178,9 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// A zeroed directory and a fault buffer nobody reads, for the programs
+    /// that walk ray-tracing structures while the builder is off ([`empty`]).
+    unbuilt: Option<(ID3D12Resource, u64, ID3D12Resource, u64)>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -253,6 +256,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            unbuilt: None,
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -1066,6 +1070,76 @@ pub(crate) fn ready(
     Some(Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
+        base,
+    })
+}
+
+/// `VICTORY_RT_WALK_UNBUILT=1`: the programs that walk the ray-tracing
+/// structures read title memory at the structures' addresses while the
+/// builder is off, as before [`empty`].
+pub(crate) fn walks_unbuilt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_WALK_UNBUILT").is_some_and(|v| v == "1"))
+}
+
+/// For a draw whose shader walks ray-tracing structures while the
+/// structure builder is off (`crate::pipeline::builder_runs`): title memory
+/// by address with no page in it (ported from Neptune's `memory::empty`).
+/// What lies at a structure's address is then not a structure, and stale
+/// bytes there would turn into random hits (speckle, black patches). A
+/// structure of zeros is the empty scene (its root is a triangle of three
+/// equal points, which no ray hits), so every ray misses and the stand-ins
+/// (`crate::ambient`) take every ray. Every read gives 0 (the directory's
+/// entries all name copy 0, the null view), every store is dropped, the
+/// faults go to a buffer nobody reads, and nothing is copied for it.
+/// None if the host cannot hold it; the draw is then dropped.
+pub(crate) fn empty(list: &HostList, heap: &HostHeap) -> Option<Ready> {
+    let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let m = guard.as_mut()?;
+    let key = std::ptr::from_ref(heap) as usize;
+    let base = match m.heaps.get(&key) {
+        Some(&(base, _)) => base,
+        None => {
+            // As in [`ready`]: held for the heap's life, every slot null
+            // until a copy's view is put there.
+            let base = heap.dynamic(COPIES + 1)?;
+            for n in 0..=COPIES {
+                heap.null_raw_uav_at(base + n);
+            }
+            m.heaps.insert(key, (base, 0));
+            base
+        }
+    };
+    if m.unbuilt.is_none() {
+        let host = host()?;
+        let zeroed = |bytes: u64, name: &'static str| -> Option<(ID3D12Resource, u64)> {
+            let (buffer, data) = host.shared_buffer(bytes)?;
+            // SAFETY: a fresh mapping of at least that many bytes.
+            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+            crate::host::name(&buffer, || name.into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            Some((buffer, gpu))
+        };
+        let (directory, directory_gpu) = zeroed(u64::from(MEMORY_PAGES) * 8, "title memory by address: directory of unbuilt structures")?;
+        let (faults, faults_gpu) = zeroed(u64::from(MEMORY_FAULTS) * 4, "title memory by address: faults of unbuilt structures")?;
+        m.unbuilt = Some((directory, directory_gpu, faults, faults_gpu));
+        tracing::info!(
+            "ray tracing: the structure builder is off, so the programs that walk its structures are given empty ones (every ray misses) and no title memory is copied for them (VICTORY_RT_WALK_UNBUILT=1: as before)"
+        );
+    }
+    let (directory, directory_gpu, faults, faults_gpu) = m.unbuilt.as_ref()?;
+    const UNBUILT: usize = usize::MAX - 0x6f;
+    if list.first_use(UNBUILT) {
+        list.keep(directory);
+        list.keep(faults);
+    }
+    Some(Ready {
+        directory: *directory_gpu,
+        faults: *faults_gpu,
         base,
     })
 }
