@@ -707,6 +707,7 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
 /// stack pointer does not move up, instead of letting the unwinder read
 /// what is not there (run 20261128-014404 faulted in it at the profile's
 /// start). Allocates nothing when `frames` has room for `MAX_FRAMES`.
+#[cfg_attr(not(any(feature = "profile", feature = "diagnostics")), allow(dead_code))]
 pub(crate) fn unwind_checked(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>, modules: &[(usize, usize)]) {
     let inside = |pc: u64| {
         let pc = pc as usize;
