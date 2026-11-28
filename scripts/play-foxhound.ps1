@@ -67,8 +67,9 @@ $settings = @{
     VICTORY_SCATTER_WIDE = '8'
     # Upload and read-back buffers used again instead of made and released (fewer waits for new memory, +fps)
     VICTORY_RECYCLE = '1'
-    # VICTORY_VRAM_HEADROOM_MB stays off for now: it darkened the opening indoor scene while the world loads (a fix is
-    # being verified); VICTORY_RESIDENCY_PRIORITY and VICTORY_POOL_COMPACT stay off with it.
+    # Card memory: fill lines 1 GB under the live budget (no eviction), our targets and copies kept resident first,
+    # texture blocks whose textures all went idle given back
+    VICTORY_VRAM_HEADROOM_MB = '1024'; VICTORY_RESIDENCY_PRIORITY = '1'; VICTORY_POOL_COMPACT = '1'
 }
 if (-not $SeriesS) {
     # 1440: the interface at the console's proportions too (it is laid out for the 4K output otherwise: 1.5x too big)
