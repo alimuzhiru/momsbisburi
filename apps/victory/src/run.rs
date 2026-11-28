@@ -285,6 +285,10 @@ pub fn run(
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
+    // With VICTORY_SUBMIT_CORE: the kept cores out of the process's default
+    // processor sets before the title's threads start.
+    #[cfg(windows)]
+    victory_hle::reserve_cores();
     // With mimalloc: what it holds free goes back to the system when the
     // PC's memory runs low.
     #[cfg(all(windows, feature = "mimalloc", not(feature = "diagnostics")))]

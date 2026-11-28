@@ -17,6 +17,8 @@ mod image_watch;
 pub use victory_gpu::frame_phase;
 #[cfg(windows)]
 pub use victory_gpu::on_host_memory_pressure;
+#[cfg(windows)]
+pub use victory_gpu::reserve_cores;
 pub use victory_gpu::frames_begun;
 
 pub mod modules;
