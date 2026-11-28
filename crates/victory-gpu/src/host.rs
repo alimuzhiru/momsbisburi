@@ -1379,6 +1379,132 @@ fn prelude_reset_every() -> u32 {
     *EVERY.get_or_init(|| std::env::var("VICTORY_PRELUDE_RESET_EVERY").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(8).max(1))
 }
 
+/// What a list's prelude records, worked out on the submitting thread (the
+/// states moved on, in order): recorded there, or beside ([`prelude_beside`]).
+struct PreludeRec {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    reset: bool,
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    uploads: Vec<crate::texture::PreludeUpload>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+    /// The textures the barriers name.
+    _keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+}
+
+// SAFETY: D3D12 objects (free-threaded), barriers that name textures the
+// record holds, and the record's list, which nothing else records into
+// until it has been recorded (it is waited for before the submission is
+// sent, and a list's prelude is recorded once per submission).
+unsafe impl Send for PreludeRec {}
+
+impl PreludeRec {
+    fn record(self) {
+        let (allocator, list) = (&self.allocator, &self.list);
+        // SAFETY: the prelude is not executing (every submission is waited
+        // for); the textures are live (held by the record).
+        let recorded = unsafe {
+            (if self.reset { allocator.Reset() } else { Ok(()) }).and_then(|()| {
+                list.Reset(allocator, None)?;
+                if !self.aliasing.is_empty() {
+                    list.ResourceBarrier(&self.aliasing);
+                }
+                if !self.to_copy.is_empty() {
+                    list.ResourceBarrier(&self.to_copy);
+                }
+                for (depth, twin, colour) in &self.syncs {
+                    record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for upload in &self.uploads {
+                    upload.record(list);
+                }
+                if !self.barriers.is_empty() {
+                    list.ResourceBarrier(&self.barriers);
+                }
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+    }
+}
+
+/// Whether the lists' preludes are recorded on a thread of their own, in
+/// order, while the submitting thread goes on preparing, and waited for
+/// before the submission's lists go to the queue (`VICTORY_PRELUDE_BESIDE=0`:
+/// on the submitting thread, as before). What they record is worked out on
+/// the submitting thread as before (the textures' states move on there, list
+/// by list); only the driver's calls move: 2.7 ms a frame of the submitting
+/// thread in profile 20261128-044930 (the lists' Reset, Close and barriers).
+mod prelude_beside {
+    use super::PreludeRec;
+    use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+    use std::sync::{Mutex, OnceLock};
+
+    enum Msg {
+        Record(PreludeRec),
+        Done(SyncSender<()>),
+    }
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_BESIDE").is_none_or(|v| v != "0"))
+    }
+
+    fn thread() -> &'static Mutex<Sender<Msg>> {
+        static TX: OnceLock<Mutex<Sender<Msg>>> = OnceLock::new();
+        TX.get_or_init(|| {
+            let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
+            let _ = std::thread::Builder::new().name("victory-preludes".into()).spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        Msg::Record(rec) => rec.record(),
+                        Msg::Done(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+            Mutex::new(tx)
+        })
+    }
+
+    /// Preludes sent and not waited for yet.
+    static OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// Records `rec` beside (here if the thread is gone).
+    pub(super) fn send(rec: PreludeRec) {
+        let sent = thread().lock().unwrap_or_else(|e| e.into_inner()).send(Msg::Record(rec));
+        match sent {
+            Ok(()) => {
+                OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                super::fine::add(super::fine::PRELUDES_BESIDE, 1);
+            }
+            Err(back) => {
+                if let Msg::Record(rec) = back.0 {
+                    rec.record();
+                }
+            }
+        }
+    }
+
+    /// Every prelude sent so far is recorded.
+    pub(super) fn wait() {
+        if OUT.swap(0, std::sync::atomic::Ordering::Relaxed) == 0 {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let (ack, done) = sync_channel(1);
+        if thread().lock().unwrap_or_else(|e| e.into_inner()).send(Msg::Done(ack)).is_ok() {
+            let _ = done.recv();
+        }
+        super::fine::since(super::fine::PRELUDES_WAIT, started);
+    }
+}
+
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
 /// `VICTORY_FRESH_OPEN=0`: closed at once and reset again, as before). What
@@ -6243,6 +6369,8 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // The preludes recorded beside are done (`VICTORY_PRELUDE_BESIDE`).
+        prelude_beside::wait();
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -7398,11 +7526,15 @@ impl HostList {
             }
             copying.insert(key, COPY_DEST);
         }
+        // (The textures the barriers name, held until they are recorded.)
+        let mut keep: Vec<std::sync::Arc<crate::resource::HostTexture>> = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            (real != *first).then(|| {
+                keep.push(copy.clone());
+                transition(&copy.texture, host_state(real), host_state(*first))
+            })
         }));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
@@ -7414,35 +7546,25 @@ impl HostList {
         else {
             fail(format_args!("no host list for a state prelude"));
         };
-        // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
         // The allocator is reset every few recordings, not each: what the
         // ones between keep is a few barriers' worth (`prelude_reset_every`).
         let uses = self.prelude_uses.fetch_add(1, Ordering::Relaxed);
-        let reset = uses % prelude_reset_every() == 0;
-        let recorded = unsafe {
-            (if reset { allocator.Reset() } else { Ok(()) }).and_then(|()| {
-                list.Reset(allocator, None)?;
-                if !aliasing.is_empty() {
-                    list.ResourceBarrier(&aliasing);
-                }
-                if !to_copy.is_empty() {
-                    list.ResourceBarrier(&to_copy);
-                }
-                for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
-                }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
-                if !barriers.is_empty() {
-                    list.ResourceBarrier(&barriers);
-                }
-                list.Close()
-            })
+        let rec = PreludeRec {
+            allocator: allocator.clone(),
+            list: list.clone(),
+            reset: uses % prelude_reset_every() == 0,
+            aliasing,
+            to_copy,
+            syncs,
+            uploads: uploads.iter().map(|(upload, _)| upload.clone()).collect(),
+            barriers,
+            _keep: keep,
         };
-        if let Err(e) = recorded {
-            fail(format_args!("a host state prelude did not record ({e})"));
+        drop(states);
+        if prelude_beside::on() {
+            prelude_beside::send(rec);
+        } else {
+            rec.record();
         }
         self.prelude_cast.get_or_init(|| list.cast().ok()).clone()
     }
