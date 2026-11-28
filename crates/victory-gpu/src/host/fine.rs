@@ -68,7 +68,10 @@ pub(super) const FRONT_INLINE: usize = 30;
 /// wait for them (ns).
 pub(super) const SEND_BESIDE: usize = 31;
 pub(super) const SEND_WAIT: usize = 32;
-const N: usize = 33;
+/// `VICTORY_PRELUDE_BESIDE`: preludes recorded beside, the wait for them (ns).
+pub(super) const PRELUDES_BESIDE: usize = 33;
+pub(super) const PRELUDES_WAIT: usize = 34;
+const N: usize = 35;
 
 static FINE: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
@@ -114,7 +117,8 @@ pub(super) fn line(frames: f64) {
          of them on this thread alone (VICTORY_REFRESH_INLINE); what changed joined beside (VICTORY_CARD_PREJOIN) in {:.1} copies, \
          {:.0} ranges, {:.2} ms on its thread; copies whose ranges another thread held, taken last {:.1}; waits for the kept \
          threads' last pieces made awake (VICTORY_WIDE_WAIT_US) {:.1}, {:.1} of them ending awake; sends taken out beside the \
-         list (VICTORY_SEND_BESIDE) {:.1}, {:.2} ms waited for",
+         list (VICTORY_SEND_BESIDE) {:.1}, {:.2} ms waited for; preludes recorded beside (VICTORY_PRELUDE_BESIDE) {:.1}, \
+         {:.2} ms waited for",
         ms(STEPS_WALK),
         ms(STEPS_TAKE),
         ms(STEPS_SLOTS),
@@ -155,5 +159,7 @@ pub(super) fn line(frames: f64) {
         awake[1] / frames,
         v[SEND_BESIDE],
         ms(SEND_WAIT),
+        v[PRELUDES_BESIDE],
+        ms(PRELUDES_WAIT),
     );
 }
