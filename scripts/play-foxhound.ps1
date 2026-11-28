@@ -65,9 +65,10 @@ $settings = @{
     VICTORY_TRIM_MAPPED = '2'
     # The title's scatter mapping calls on 8 threads: models load in time (no low-poly stand-ins in cutscenes)
     VICTORY_SCATTER_WIDE = '8'
-    # Off for now: with recycling and the VRAM headroom/priority/compaction switches on, people in the opening
-    # cops scene came out dark (being bisected). Opt in with -More @{VICTORY_RECYCLE='1'; ...} to test.
-    VICTORY_RECYCLE = '0'
+    # Upload and read-back buffers used again instead of made and released (fewer waits for new memory, +fps)
+    VICTORY_RECYCLE = '1'
+    # VICTORY_VRAM_HEADROOM_MB stays off for now: it darkened the opening indoor scene while the world loads (a fix is
+    # being verified); VICTORY_RESIDENCY_PRIORITY and VICTORY_POOL_COMPACT stay off with it.
 }
 if (-not $SeriesS) {
     # 1440: the interface at the console's proportions too (it is laid out for the 4K output otherwise: 1.5x too big)
