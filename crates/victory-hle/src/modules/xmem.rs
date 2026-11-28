@@ -1658,6 +1658,12 @@ fn side_by_side() -> usize {
 /// a page at a time, 0.3 to 0.45 ms each (runs cutD1, cutAoff: 20,000 unmaps
 /// and 12,000 maps in 15 s of the opening's beach montage), while the models it
 /// streams waited: low-detail stand-ins on screen.
+/// `VICTORY_MAP_SAME_SKIP=1`: see [`change`].
+fn map_same_skip() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_MAP_SAME_SKIP").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
 fn scatter_wide() -> usize {
     static N: LazyLock<usize> = LazyLock::new(|| {
         let n = std::env::var("VICTORY_SCATTER_WIDE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(32);
@@ -1781,6 +1787,28 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // VICTORY_MAP_SAME_SKIP=1: a page mapped again at the address that
+    // already shows it changes nothing (the console's mapping over a mapped
+    // range is a plain replace, here of the page by itself), so it costs no
+    // unmap and map of the host (streaming notes 2026-11-28: at cuts each
+    // costs the title's streaming thread about 0.2 ms).
+    if map_same_skip() {
+        let before = ops.len();
+        ops.retain(|op| {
+            let Some(new) = &op.slice else { return true };
+            !matches!(physical.views.get(&op.at), Some((PAGE, old))
+                if Arc::ptr_eq(&old.section, &new.section) && old.index == new.index)
+        });
+        let skipped = (before - ops.len()) as u64;
+        if skipped > 0 {
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let was = SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+            // At the first and each time the count passes a power of two.
+            if was == 0 || (was + skipped).ilog2() > was.ilog2() {
+                tracing::info!(so_far = was + skipped, "pages mapped again where they already were: left as they are");
+            }
+        }
+    }
     for op in &mut ops {
         let there = physical
             .views
