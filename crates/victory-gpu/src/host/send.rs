@@ -182,6 +182,9 @@ struct Copy {
 
 /// Where a submission's bytes are taken to.
 pub(super) struct Own {
+    /// With [`beside`]: the bytes still being taken out. First: dropped
+    /// (waited for) before the memory they go to.
+    pending: Option<Pending>,
     memory: Memory,
     copies: Vec<Copy>,
 }
@@ -272,8 +275,50 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
+    // (Owned by the job below as addresses: `dirty` outlives it, see
+    // [`Pending`].)
+    let work: Vec<(usize, usize, usize, usize)> =
+        work.into_iter().map(|(from, ranges, to)| (from, ranges.as_ptr() as usize, ranges.len(), to)).collect();
+    let pieces = if wide() { pieces(&moves, PIECE) } else { Vec::new() };
+    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
+    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    if !pieces.is_empty() {
+        super::fine::add(super::fine::SEND_PIECES, pieces.len() as u64);
+    }
+    let job = move || {
+        copy_out(&work, &pieces, moves);
+    };
+    let pending = if beside() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let job: SendJob = Box::new(move || {
+            job();
+            let _ = tx.send(());
+        });
+        // (Done here if the thread is gone.)
+        if let Err(back) = sender().lock().unwrap_or_else(|e| e.into_inner()).send(job) {
+            (back.0)();
+        }
+        super::fine::add(super::fine::SEND_BESIDE, 1);
+        Some(Pending(std::sync::Mutex::new(Some(rx))))
+    } else {
+        job();
+        None
+    };
+    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(Own { memory, copies, pending })
+}
+
+/// The bytes of a submission's sends taken out of the CPU sides: `work`
+/// (the copy's CPU side, its ranges by address and length, where its pairs
+/// go), `pieces` of `moves` on the threads, else `moves` here.
+fn copy_out(work: &[(usize, usize, usize, usize)], pieces: &[Vec<(usize, usize, usize)>], moves: Vec<(usize, usize, usize)>) {
+    let short = |&(a, b): &(usize, usize)| short(a, b - a);
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, at, len, to) = work[i];
+        // SAFETY: a chunk of the ranges of an entry of `take`'s `dirty`,
+        // which lives until the copy is waited for ([`Pending`]).
+        let ranges: &[(usize, usize)] = unsafe { std::slice::from_raw_parts(at as *const (usize, usize), len) };
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             for offset in (a..b).step_by(4) {
@@ -290,7 +335,6 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     // The runs as well, in pieces, on the same threads ([`wide`]).
-    let pieces = if wide() { pieces(&moves, PIECE) } else { Vec::new() };
     let each = |i: usize| match i.checked_sub(work.len()) {
         None => one(i),
         Some(p) => {
@@ -303,16 +347,59 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
     };
     crate::land::each_under(work.len() + pieces.len(), &each);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     if pieces.is_empty() {
         crate::shadow::copy_all(moves);
-    } else {
-        super::fine::add(super::fine::SEND_PIECES, pieces.len() as u64);
     }
-    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies })
+}
+
+/// Whether a submission's sends are taken out of the CPU sides on a thread
+/// of their own while the submitting thread records the list that sends
+/// them (`VICTORY_SEND_BESIDE=0`: on the submitting thread first, as
+/// before). In profile 20261128-044930 that thread spent 2.6 ms a frame in
+/// the copies itself, and 1.8 ms recording the list after them. The list
+/// names only where the bytes go; they are waited for before its
+/// submission's host copies are given up and before anything goes to the
+/// queue ([`Own::wait`]), and nothing of the submission writes the CPU
+/// sides in between.
+fn beside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BESIDE").is_none_or(|v| v != "0"))
+}
+
+type SendJob = Box<dyn FnOnce() + Send>;
+
+fn sender() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<SendJob>> {
+    static SENDER: OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<SendJob>>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<SendJob>();
+        let _ = std::thread::Builder::new().name("victory-send-beside".into()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        std::sync::Mutex::new(tx)
+    })
+}
+
+/// Sends being taken out beside ([`beside`]): waited for in [`Own::wait`],
+/// or when dropped.
+struct Pending(std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>);
+
+impl Pending {
+    fn wait(&self) {
+        let rx = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(rx) = rx {
+            let started = std::time::Instant::now();
+            let _ = rx.recv();
+            super::fine::since(super::fine::SEND_WAIT, started);
+        }
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.wait();
+    }
 }
 
 impl Own {
@@ -384,8 +471,16 @@ impl Own {
         }
     }
 
+    /// The bytes are in the memory ([`beside`]).
+    pub(super) fn wait(&self) {
+        if let Some(p) = &self.pending {
+            p.wait();
+        }
+    }
+
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
+        self.wait();
         self.memory
     }
 }
