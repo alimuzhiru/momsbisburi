@@ -1825,7 +1825,7 @@ fn wide(jobs: Vec<Job>) {
 /// costs a wake on top of the last piece's end. Only this thread spins; the
 /// kept threads sleep as before (`VICTORY_WIDE_SPIN`, which made them spin,
 /// was slower). The same work in the same pieces either way.
-fn wait_awake() -> Option<std::time::Duration> {
+pub(crate) fn wait_awake() -> Option<std::time::Duration> {
     static MOST: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         let us = std::env::var("VICTORY_WIDE_WAIT_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(150);

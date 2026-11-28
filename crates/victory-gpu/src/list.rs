@@ -261,7 +261,15 @@ fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// With it go the upload memory and the dynamic descriptor slots its
 /// commands name, kept until it has run.
 #[cfg(windows)]
-pub(crate) struct Detached {
+///
+/// Boxed: the line moves these from vector to vector (taken, cut into
+/// parts, joined with the next submission's) and each held a host list and
+/// a draw state by value, some kilobytes copied at every move (0.6 ms a
+/// frame of the submitting thread in profile 20261128-044930).
+pub(crate) struct Detached(Box<DetachedParts>);
+
+#[cfg(windows)]
+struct DetachedParts {
     host: crate::host::HostList,
     _uploads: Vec<Upload>,
     _state: crate::draw::State,
@@ -269,14 +277,18 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    fn new(host: crate::host::HostList, uploads: Vec<Upload>, state: crate::draw::State) -> Detached {
+        Detached(Box::new(DetachedParts { host, _uploads: uploads, _state: state }))
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
-        &self.host
+        &self.0.host
     }
 
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
-        self._state.tables_done();
+        self.0._state.tables_done();
     }
 }
 
@@ -344,7 +356,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, detached) in lists.into_iter().enumerate() {
+        let DetachedParts { host, _uploads, _state } = *detached.0;
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
@@ -496,22 +509,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             .map(|part| {
                 (
                     part.waits,
-                    Detached {
-                        host: part.host,
-                        _uploads: Vec::new(),
-                        _state: Default::default(),
-                    },
+                    Detached::new(part.host, Vec::new(), Default::default()),
                 )
             })
             .collect();
-        pieces.push((
-            gate,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        pieces.push((gate, Detached::new(host, uploads, state)));
         let mut last = None;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
@@ -568,14 +570,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             (host, uploads, state)
         };
         order.push(taken.len());
-        taken.push((
-            this,
-            Detached {
-                host,
-                _uploads: uploads,
-                _state: state,
-            },
-        ));
+        taken.push((this, Detached::new(host, uploads, state)));
     }
     (taken.into_iter().map(|(_, d)| d).collect(), order)
 }

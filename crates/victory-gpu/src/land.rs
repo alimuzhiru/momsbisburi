@@ -203,6 +203,8 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    /// `State::running`, for the caller's wait awake (`each`).
+    busy: std::sync::atomic::AtomicUsize,
 }
 
 struct State {
@@ -234,6 +236,7 @@ impl Pool {
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            busy: std::sync::atomic::AtomicUsize::new(0),
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -257,6 +260,7 @@ impl Pool {
                 continue;
             };
             state.running += 1;
+            self.busy.store(state.running, std::sync::atomic::Ordering::Release);
             drop(state);
             let working = crate::timeline::span("a landing's job");
             // SAFETY: counted in `running`, so `each` has not returned.
@@ -264,6 +268,7 @@ impl Pool {
             working.end();
             state = self.state();
             state.running -= 1;
+            self.busy.store(state.running, std::sync::atomic::Ordering::Release);
             state.panicked |= ran.is_err();
             if state.running == 0 {
                 self.idle.notify_all();
@@ -300,6 +305,23 @@ impl Pool {
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
+        // The calls still running are on the helpers now: awake a little
+        // for their ends, as `shadow::wide` waits (`VICTORY_WIDE_WAIT_US`).
+        if state.running > 0
+            && let Some(most) = crate::shadow::wait_awake()
+        {
+            drop(state);
+            let began = std::time::Instant::now();
+            let mut turns = 0u32;
+            while self.busy.load(std::sync::atomic::Ordering::Acquire) > 0 {
+                std::hint::spin_loop();
+                turns = turns.wrapping_add(1);
+                if turns % 64 == 0 && began.elapsed() >= most {
+                    break;
+                }
+            }
+            state = self.state();
+        }
         while state.running > 0 {
             state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
         }
