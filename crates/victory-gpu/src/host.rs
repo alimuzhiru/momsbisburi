@@ -4830,6 +4830,10 @@ impl Host {
                         stamped_sync = true;
                     }
                     list.Close()?;
+                    // (Sent now: the bytes it copies are there first.)
+                    if let Some(own) = &own {
+                        own.wait();
+                    }
                     if order.is_some() && card_one_send() && flown {
                         unsent = Some(list.cast()?);
                     } else {
@@ -4847,6 +4851,11 @@ impl Host {
         match unsent {
             Some(list) => *defer = Some(CardSend { list, _order: order }),
             None => drop(order),
+        }
+        // The bytes taken out beside the recording (`send::beside`) are
+        // there before the copies' ranges go below.
+        if let Some(own) = &own {
+            own.wait();
         }
         let mut plan = CardPlan {
             ranges: Vec::new(),

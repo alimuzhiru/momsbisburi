@@ -110,6 +110,18 @@ pub(crate) fn refresh() {
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
+    // The process's allocator gives back what it holds free: when pressure
+    // begins, then every 10 s while it lasts.
+    if pressure && let Some(hook) = PRESSURE_HOOK.get() {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now = crate::host::coarse_ms();
+        let last = LAST.load(Ordering::Relaxed);
+        if !was || now >= last + 10_000 {
+            LAST.store(now, Ordering::Relaxed);
+            hook();
+            tracing::info!("host memory pressure: the allocator was asked to give back what it holds free");
+        }
+    }
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -133,6 +145,15 @@ pub(crate) fn refresh() {
 pub(crate) fn headroom() -> Option<u64> {
     let bytes = HEADROOM.load(Ordering::Relaxed);
     (bytes != u64::MAX).then_some(bytes)
+}
+
+/// What gives the allocator's free memory back under pressure (the app's,
+/// with mimalloc: `mi_collect`).
+static PRESSURE_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Sets [`PRESSURE_HOOK`] (once).
+pub(crate) fn on_pressure(hook: fn()) {
+    let _ = PRESSURE_HOOK.set(hook);
 }
 
 pub(crate) fn pressured() -> bool {
