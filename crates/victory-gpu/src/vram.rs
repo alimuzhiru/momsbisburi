@@ -67,9 +67,16 @@ pub(crate) enum Kind {
     MappedCard,
     Descriptors,
     Reserved,
+    /// Copies of title memory found by address (`crate::memory`: the
+    /// ray-tracing structures' arenas, their directory, small windows), both
+    /// sides; before, counted with the title copies.
+    ByAddress,
+    /// Title buffers' one copy in card memory the CPU maps (`VICTORY_WC_BAR`);
+    /// before, counted with the windows there.
+    BarCopy,
 }
 
-const KINDS: usize = 22;
+const KINDS: usize = 24;
 const NAMES: [&str; KINDS] = [
     "?",
     "title textures",
@@ -93,6 +100,8 @@ const NAMES: [&str; KINDS] = [
     "other mapped card memory",
     "descriptor heaps",
     "reserved (no memory)",
+    "title memory by address (ray-tracing arenas)",
+    "title buffers in mapped card memory",
 ];
 
 /// Where: the card's own memory (0) or the PC's (1).
@@ -341,9 +350,18 @@ fn kind_of(props: Option<&D3D12_HEAP_PROPERTIES>, desc: Option<&D3D12_RESOURCE_D
 /// The priority `kind` is given ([`priority_on`]); `None`: left normal.
 fn priority(kind: Kind) -> Option<D3D12_RESIDENCY_PRIORITY> {
     match kind {
-        Kind::Target | Kind::TargetOther | Kind::DepthTwin | Kind::CardCopy | Kind::WindowCard | Kind::WindowMapped | Kind::CardBuffer | Kind::Descriptors => {
-            Some(D3D12_RESIDENCY_PRIORITY_HIGH)
-        }
+        Kind::Target
+        | Kind::TargetOther
+        | Kind::DepthTwin
+        | Kind::CardCopy
+        | Kind::WindowCard
+        | Kind::WindowMapped
+        | Kind::BarCopy
+        | Kind::CardBuffer
+        | Kind::Descriptors => Some(D3D12_RESIDENCY_PRIORITY_HIGH),
+        // (As before unless `VICTORY_BVH_ON_CARD` is on: then high whatever
+        // this switch says, `crate::shadow::by_address`.)
+        Kind::ByAddress if crate::shadow::by_address_on_card() => Some(D3D12_RESIDENCY_PRIORITY_HIGH),
         _ => None,
     }
 }
@@ -360,17 +378,30 @@ fn prioritize(object: &ID3D12Pageable, kind: Kind, place: usize) {
     let Some(p) = priority(kind) else {
         return;
     };
+    set_priority(object, p);
+}
+
+/// Sets `object`'s residency priority to `p` with our own device's
+/// interface, whatever [`priority_on`] says: for the switches that give
+/// objects of ours a priority of their own (`VICTORY_BVH_ON_CARD`,
+/// `VICTORY_IDLE_BLOCKS_LOW`). Only for what we made ourselves (see
+/// [`prioritize`]). Whether it was set.
+pub(crate) fn set_priority(object: &ID3D12Pageable, p: D3D12_RESIDENCY_PRIORITY) -> bool {
     static DEVICE1: OnceLock<Option<ID3D12Device1>> = OnceLock::new();
     let Some(host) = crate::host::made_host() else {
-        return;
+        return false;
     };
     let device = DEVICE1.get_or_init(|| host.device.cast::<ID3D12Device1>().ok());
-    if let Some(device) = device {
-        let one = [Some(object.clone())];
-        // SAFETY: a live pageable object of the device's.
-        let _ = unsafe { device.SetResidencyPriority(1, one.as_ptr(), &p) };
+    let Some(device) = device else {
+        return false;
+    };
+    let one = [Some(object.clone())];
+    // SAFETY: a live pageable object of the device's.
+    let set = unsafe { device.SetResidencyPriority(1, one.as_ptr(), &p) }.is_ok();
+    if set {
         PRIORITIZED.fetch_add(1, Relaxed);
     }
+    set
 }
 
 static PRIORITIZED: AtomicU64 = AtomicU64::new(0);
@@ -588,6 +619,19 @@ pub(crate) fn log(memory: Option<[[u64; 4]; 2]>) {
             c[2],
             mb(c[3]),
             crate::pool::drained()
+        );
+    }
+    {
+        let [card, pc] = crate::shadow::by_address_bytes();
+        let d = crate::resource::DEMOTIONS.iter().map(|c| c.load(Relaxed)).collect::<Vec<_>>();
+        tracing::info!(
+            "card memory census, title memory by address (ray-tracing arenas, their directory, small windows): {:.0} MB with the side shaders read on the card,              {:.0} MB with it in the PC's memory, each with a CPU's side as big in the PC's memory (VICTORY_BVH_ON_CARD: {}); texture blocks of low priority              (VICTORY_IDLE_BLOCKS_LOW): {} now, {} made low and {} made normal again since the start",
+            mb(card),
+            mb(pc),
+            crate::shadow::by_address_on_card(),
+            d[2],
+            d[0],
+            d[1]
         );
     }
     wait_line();

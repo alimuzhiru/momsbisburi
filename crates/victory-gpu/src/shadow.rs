@@ -99,6 +99,11 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// A copy of title memory by address ([`by_address`]): 0 not one; 1
+    /// counted with the windows' card sides, 2 apart from them
+    /// ([`by_address_on_card`]); and 4: the side shaders read is in the
+    /// PC's memory.
+    by_address: u8,
     /// Of a copy in card memory the CPU maps, with [`bar_mirror`]: what our
     /// refreshes last wrote into it.
     mirror: Option<Mirror>,
@@ -2364,7 +2369,7 @@ pub(crate) static MIRRORED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let _census = crate::vram::tag(crate::vram::Kind::WindowMapped);
+    let _census = crate::vram::tag(crate::vram::Kind::BarCopy);
     let (_, most) = card_limits();
     if size >= 1 << 30 {
         return None;
@@ -2854,8 +2859,13 @@ impl Drop for Shadow {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
+        if self.by_address != 0 {
+            BY_ADDRESS_BYTES[usize::from(self.by_address & 4 != 0)].fetch_sub(self.len, Ordering::Relaxed);
+        }
         if let Some(card) = &mut self.card {
-            if window {
+            if window && self.by_address & 2 != 0 {
+                // (Counted apart, `by_address`.)
+            } else if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3353,6 +3363,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            by_address: 0,
             mirror: None,
             place: None,
         }
@@ -5760,39 +5771,66 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
-    let _census = crate::vram::tag_outer(crate::vram::Kind::TitleCopy);
+    let _census = crate::vram::tag_outer(crate::vram::Kind::ByAddress);
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
     }
+    let apart = by_address_on_card();
     // At most so much on the card's own memory (4 GiB unless
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
+    // that the side shaders see is in the PC's memory. (With
+    // `VICTORY_BVH_ON_CARD`: whatever room the card has, up to that.)
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = apart || host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
         None
     };
+    let carded_now = on_card.is_some();
     let buffer = match on_card {
-        Some(buffer) => buffer,
+        Some(buffer) => {
+            if apart && let Ok(pageable) = windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>(&buffer) {
+                crate::vram::set_priority(&pageable, windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH);
+            }
+            buffer
+        }
         None => host.shared_buffer(len)?.0,
     };
+    BY_ADDRESS_BYTES[usize::from(!carded_now)].fetch_add(len, Ordering::Relaxed);
+    if !carded_now {
+        let n = BY_ADDRESS_IN_PC.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                n,
+                on_card_mb = BY_ADDRESS_BYTES[0].load(Ordering::Relaxed) >> 20,
+                in_pc_mb = BY_ADDRESS_BYTES[1].load(Ordering::Relaxed) >> 20,
+                "title memory by address: a copy's side shaders read is in the PC's memory (no room on the card, or VICTORY_MEMORY_CARD_MB used up)"
+            );
+        }
+    }
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // (Counted down with the windows' on the card when it goes; with
+    // `VICTORY_BVH_ON_CARD` apart from them, so that 3 GB of arenas do not
+    // use up the windows' room on the card, `window_card_most`.)
+    if !apart {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.by_address = (if apart { 2 } else { 1 }) | if carded_now { 0 } else { 4 };
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -5806,6 +5844,46 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let shadow = Arc::new(shadow);
     carded(&shadow);
     Some(shadow)
+}
+
+/// Whether the copies of title memory found by address ([`by_address`]:
+/// the ray-tracing structures' arenas, their directory, small windows) are
+/// kept on the card whatever room it has (`VICTORY_BVH_ON_CARD=1`; off).
+///
+/// Every step of every ray reads them, so a side shaders read in the PC's
+/// memory makes the structure builder and the walkers read over the bus.
+/// Before, a copy went to the card only while the card was under 97 % of
+/// its budget: in run ng-rtnorefit-a the arenas grew from 16 to 48 (1 to 3
+/// GB) between 45 and 180 s into the run while the card sat at its budget,
+/// so the later ones had both sides in the PC's memory; and their bytes
+/// counted with the windows' card sides, which used up the windows' room on
+/// the card (`window_card_most`, about 930 MB) with the first 15 arenas.
+/// With the switch: the side shaders read is on the card up to
+/// `VICTORY_MEMORY_CARD_MB` (4096) whatever the room, with a high residency
+/// priority (the system moves other things out first: idle texture blocks
+/// with `VICTORY_IDLE_BLOCKS_LOW`, then textures), counted apart from the
+/// windows.
+pub(crate) fn by_address_on_card() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_ON_CARD").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("title memory by address: its copies are on the card whatever room it has, with a high priority (VICTORY_BVH_ON_CARD)");
+        }
+        on
+    })
+}
+
+/// Bytes alive of copies of title memory by address ([`by_address`]) whose
+/// side shaders read is on the card, and in the PC's memory (each has a
+/// CPU's side of the same size in the PC's memory besides).
+static BY_ADDRESS_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// Such copies made with that side in the PC's memory, since the start.
+static BY_ADDRESS_IN_PC: AtomicU64 = AtomicU64::new(0);
+
+/// [`BY_ADDRESS_BYTES`]: on the card, in the PC's memory.
+pub(crate) fn by_address_bytes() -> [u64; 2] {
+    [BY_ADDRESS_BYTES[0].load(Ordering::Relaxed), BY_ADDRESS_BYTES[1].load(Ordering::Relaxed)]
 }
 
 /// Copies of title memory outside buffers, by (start, length).
