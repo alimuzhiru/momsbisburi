@@ -7840,6 +7840,11 @@ impl HostList {
                         batch.title_written();
                     }
                     if let Some(bytes) = p.prepare(free) {
+                        // A copy in card memory the CPU maps with a mirror
+                        // (`VICTORY_BAR_MIRROR`) takes the bytes now, before
+                        // any later refresh of this submission would write
+                        // them into the card ahead of the list's own copy.
+                        p.shadow.mirror_took(p.dst, &bytes);
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     (started, p.len)
@@ -9442,12 +9447,25 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
-            if passes + compares + wc_left > 0.0 {
+            let bar_read = crate::shadow::MAPPED_SNAPSHOT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            if passes + compares + wc_left + bar_read > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
-                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
+                     {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK); \
+                     {bar_read:.2} MB of snapshots read from card memory the CPU maps",
                     if rehash_runs() { "on" } else { "off" }
+                );
+            }
+            // Copies in card memory the CPU maps, refreshed through their
+            // mirror (`VICTORY_BAR_MIRROR`): what was looked at, and what of
+            // it changed and crossed the bus.
+            let [seen, put] = [0, 1].map(|i| crate::shadow::MIRRORED[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if seen > 0.0 {
+                let held = crate::shadow::MIRROR_BYTES.load(Ordering::Relaxed) >> 20;
+                tracing::info!(
+                    "card memory the CPU maps, per frame: {seen:.1} MB refreshed through mirrors, {put:.2} MB of it changed \
+                     and written to the card; mirrors hold {held} MB (VICTORY_BAR_MIRROR)"
                 );
             }
         }
