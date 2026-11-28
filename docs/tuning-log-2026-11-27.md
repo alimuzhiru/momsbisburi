@@ -47,6 +47,8 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 | r8-B | quality -SeriesS | — | 20.9 / **28.7** / 29.5 | 35.2 | 26.2 | 6.7 | foxhound-20261128-050313.log |
 | r9-B | quality -SeriesS | — | 21.5 / **28.2** / 29.7 | 35.4 | 25.6 | 9.2 | foxhound-20261128-051640.log |
 | r9-A-off | quality -SeriesS | VICTORY_PRELUDE_BESIDE = '0' | 20 / **28** / 29.5 | 35.8 | 26 | 9.3 | foxhound-20261128-052535.log |
+| r10-B | quality -SeriesS | — | 20.9 / **26.6** / 27.7 | 37.5 | 27.9 | 8.9 | foxhound-20261128-053908.log |
+| r10-B2 | quality -SeriesS | — | 19 / **28.2** / 29.5 | 35.4 | 25.4 | 7.3 | foxhound-20261128-054750.log |
 
 ## Decisions and notes
 
@@ -80,3 +82,4 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 - Profile 2 (round 7 code, Series S quality, profiler on): 26.8 fps, worked 36.1 ms; sent for round 8.
 - Round 8 (VICTORY_SEND_BESIDE: card-copy sends taken out on their own thread; step lists sized once) on Series S quality: 28.7 fps median, p90 29.5, worked 33.7 ms, frame 35.2 ms (from 27.7 / 34.8 / 36.2); taken out 3.1 -> 0.4 ms; torn pieces 6.9 (normal).
 - Round 9 (VICTORY_PRELUDE_BESIDE: preludes' D3D12 calls on their own thread): B 28.2 fps / worked 33.9 vs A (=0) 28.0 / 34.5 -> marginal, kept on; dark cells equal (9.2 / 9.3).
+- Round 10 (taken lists boxed, merges wait awake): 26.6 fps in one run, 28.2 / worked 34.0 in a repeat -> neutral (run-to-run spread up to ~1.5 fps); kept.
