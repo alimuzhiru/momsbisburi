@@ -310,7 +310,39 @@ unsafe impl Send for Idle {}
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
 #[cfg(windows)]
-static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
+static IDLE: std::sync::Mutex<([Vec<Idle>; SIZE_CLASSES], u64)> =
+    std::sync::Mutex::new(([const { Vec::new() }; SIZE_CLASSES], 0));
+
+/// Idle host lists are kept by the size of their biggest recording
+/// ([`crate::host::HostList::peak`], title calls, by powers of four), and a
+/// title's list gets one of the class of its last recording. A command
+/// allocator keeps the memory of its biggest recording over every reset, and
+/// the lists went round: each of some 1,500 host lists served every size of
+/// the title's lists in turn and kept the biggest's memory, the driver's
+/// write-combined blocks of 64 and 32 MB, 8 to 12 GB committed (runs
+/// recoff3, memB0: not the upload buffers, run recon3).
+/// `VICTORY_LIST_SIZED=1` turns it on; off by default: in run memD1 the
+/// driver's write-combined blocks stayed as they were (12.1 GB against
+/// 12.3 in memB0).
+#[cfg(windows)]
+const SIZE_CLASSES: usize = 8;
+
+#[cfg(windows)]
+fn size_class(calls: u64) -> usize {
+    ((u64::BITS - calls.leading_zeros()).div_ceil(2) as usize).min(SIZE_CLASSES - 1)
+}
+
+#[cfg(windows)]
+fn sized() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_SIZED").is_some_and(|v| v == "1"))
+}
+
+/// The idle host lists of every class.
+#[cfg(windows)]
+fn idle_count(idle: &[Vec<Idle>; SIZE_CLASSES]) -> usize {
+    idle.iter().map(Vec::len).sum()
+}
 
 /// The most host lists kept idle (128 were too few: flights land several at
 /// a time, so lists were thrown away and others made in the same frame, with
@@ -332,10 +364,19 @@ fn pools() -> bool {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+fn fresh_list(load: u64) -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = idle.0.pop();
+        let taken = if sized() {
+            // The nearest class at or above the load, else the biggest
+            // below it (which grows to it).
+            let class = size_class(load);
+            (class..SIZE_CLASSES)
+                .chain((0..class).rev())
+                .find_map(|c| idle.0[c].pop())
+        } else {
+            idle.0.iter_mut().rev().find_map(Vec::pop)
+        };
         if let Some(Idle(_, bytes)) = &taken {
             idle.1 -= bytes;
         }
@@ -361,16 +402,17 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i) || idle_count(&IDLE.lock().unwrap_or_else(|e| e.into_inner()).0) >= IDLE_MOST.0 {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
         let bytes = host.scratch_kept();
+        let class = if sized() { size_class(host.peak()) } else { 0 };
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if idle_count(&idle.0) < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            idle.0[class].push(Idle(host, bytes));
             idle.1 += bytes;
         }
     }
@@ -408,7 +450,7 @@ fn cut(this: This, wait: ValueWait) {
         list.gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    let Some(fresh) = fresh_list(current.load()) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -485,15 +527,16 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        // The title's next recording is likely the size of this one.
+        let Some(fresh) = fresh_list(list.host.as_ref().map_or(0, |h| h.load())) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
-        // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -548,13 +591,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
+        let list = this.cast_mut().cast::<List>();
+        // The title's next recording is likely the size of this one.
+        // SAFETY: as below.
+        let load = unsafe { (*list).host.as_ref().map_or(0, |h| h.load()) };
+        let Some(fresh) = fresh_list(load) else {
             continue;
         };
         // A new host list is open; the title's next call on its list is a
         // reset, which finds it so (or wants it closed).
         fresh.leave_open();
-        let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
@@ -2282,7 +2328,7 @@ fn value_written(this: This, address: u64, value: u64) {
         let Some(current) = list.host.as_ref() else {
             return;
         };
-        let Some(fresh) = fresh_list() else {
+        let Some(fresh) = fresh_list(current.load()) else {
             return;
         };
         current.close();

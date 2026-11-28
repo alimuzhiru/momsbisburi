@@ -73,11 +73,11 @@ $settings = @{
     VICTORY_HEAP_SYNC_FIRST = '1'; VICTORY_SYNC_IN_PLACE = '1'; VICTORY_SPANS_QUICK = '1'; VICTORY_SYNC_FINE = '1'
     VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
     # Light without the title's ray tracing: an estimate of indirect light and of reflections
-    # Indirect light as a flat stand-in (constant:0.3), not the estimate from the frame (0.8): with the estimate the
-    # title's left-over probe light turned foliage purple/magenta on the DLSS path. Boat scene, DLSS performance:
-    # 23.8 -> 24.2 fps median, purple pixels 0.22 % -> 0.06 %, dark one-frame cells 6.3 -> 5.1 a burst; the user
-    # played it and found it good (2026-11-27).
-    VICTORY_AMBIENT = 'constant:0.3'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
+    # Indirect light as a flat stand-in, not the estimate from the frame (0.8): with the estimate the title's
+    # left-over probe light turned foliage purple/magenta on the DLSS path. Boat scene, DLSS performance:
+    # 23.8 -> 24.2 fps median, purple pixels 0.22 % -> 0.06 %, dark one-frame cells 6.3 -> 5.1 a burst. 0.7: the
+    # user found 0.3 and 0.5 shadows too dark, trees fine (2026-11-28).
+    VICTORY_AMBIENT = 'constant:0.7'; VICTORY_AMBIENT_AIR = '1.5'; VICTORY_AMBIENT_SPECULAR = '1'
     # Pixel programs keep the console's early depth test
     VICTORY_EARLY_DEPTH = '1'
     # Left out: the decal heap's defragmentation (5.6 ms of GPU a frame) and the heat-haze pass (smeared blocks)
@@ -86,6 +86,16 @@ $settings = @{
     VICTORY_PIPELINE_BOOK = '1'
     # The driver's shader cache file views kept out of the working set every 2 s (several GB less RAM)
     VICTORY_TRIM_MAPPED = '2'
+    # The title's scatter mapping calls on 8 threads: models load in time (no low-poly stand-ins in cutscenes)
+    VICTORY_SCATTER_WIDE = '8'
+    # Upload and read-back buffers used again instead of made and released (fewer waits for new memory, +fps)
+    VICTORY_RECYCLE = '1'
+    # Card memory: fill lines 1 GB under the live budget (no eviction), our targets and copies kept resident first,
+    # texture blocks whose textures all went idle given back. With VICTORY_CARD_ROOM_FOR_TARGETS_MB=2048 above the
+    # texture queue keeps the larger of the two free, not their sum (resource::kept_room): 2 GB while targets are
+    # being made, the headroom once they settle. The card copies' and windows' lines take the headroom off theirs
+    # (shadow.rs), which the targets' room does not touch.
+    VICTORY_VRAM_HEADROOM_MB = '1024'; VICTORY_RESIDENCY_PRIORITY = '1'; VICTORY_POOL_COMPACT = '1'
 }
 if (-not $SeriesS) {
     # 1440: the interface at the console's proportions too (it is laid out for the 4K output otherwise: 1.5x too big)
@@ -101,7 +111,7 @@ if ($Dlss -ne 'off') {
         Write-Host "No NVIDIA Streamline in $sl (set VICTORY_STREAMLINE_DIR, see README): running without DLSS."
     }
 }
-if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math]::Round(1000000 / $Fps) }
+if ($Fps -gt 0) { $settings.VICTORY_FRAME_INTERVAL_MS = ([math]::Round(1000.0 / $Fps, 3)).ToString([Globalization.CultureInfo]::InvariantCulture) }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 

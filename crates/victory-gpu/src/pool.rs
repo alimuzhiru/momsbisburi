@@ -188,6 +188,9 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Until when (ms) no new piece is cut from it: its textures were let
+    /// go so that it empties and goes ([`drain`]).
+    draining: u64,
 }
 
 struct Pool<B> {
@@ -232,6 +235,7 @@ impl<B: Clone> Pool<B> {
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
                 && ripe.is(block)
+                && block.draining <= now
                 && let Some(start) = block.free.take(len, align)
             {
                 found = Some((i, start));
@@ -243,7 +247,10 @@ impl<B: Clone> Pool<B> {
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, i)| {
+                let block = self.blocks[i].as_mut().filter(|b| b.draining <= now)?;
+                Some((i, block.free.take(len, align)?))
+            });
         }
         // A failed 64 MiB block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -294,7 +301,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms(), draining: 0 });
         i
     }
 
@@ -326,6 +333,12 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(BLOCK)) {
+                    // A block drained on purpose goes, whatever is kept.
+                    if block.as_ref().is_some_and(|b| b.draining > now) {
+                        DRAINED.fetch_add(1, Ordering::Relaxed);
+                        *block = None;
+                        continue;
+                    }
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -380,6 +393,7 @@ impl Drop for StagingPiece {
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    let _census = crate::vram::tag(crate::vram::Kind::Staging);
     if !on() {
         return None;
     }
@@ -621,9 +635,77 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
     unseen.get(&raw).copied().filter(|&begun| begun > finished)
 }
 
+/// The private data under which a pooled texture holds its [`Reclaim`].
+const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Blocks let go once drained ([`drain`]), since the start.
+static DRAINED: AtomicU64 = AtomicU64::new(0);
+
+/// The piece `texture` was cut from, if it was cut from a block.
+pub(crate) fn piece_of(texture: &ID3D12Resource) -> Option<(usize, u64)> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    // SAFETY: the data under KEY is an interface pointer (the runtime hands
+    // out a reference with it); ours, a `Reclaim`.
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let object = IUnknown::from_raw(raw);
+        if !std::ptr::eq((*raw.cast::<Reclaim>()).methods, &RECLAIM.0) {
+            return None;
+        }
+        let piece = (*raw.cast::<Reclaim>()).piece;
+        drop(object);
+        Some((piece.block, piece.len))
+    }
+}
+
+/// For the compaction (`crate::resource::compact`): each block's index,
+/// the bytes of it no piece holds now (free or resting), and whether it is
+/// draining already.
+pub(crate) fn blocks_free() -> Vec<(usize, u64, bool)> {
+    let pool = lock(&TEXTURES);
+    let now = now();
+    let mut resting: BTreeMap<usize, u64> = BTreeMap::new();
+    for (_, piece) in &pool.resting {
+        *resting.entry(piece.block).or_default() += piece.len;
+    }
+    pool.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let b = b.as_ref()?;
+            let free: u64 = b.free.0.values().sum();
+            Some((i, free + resting.get(&i).copied().unwrap_or(0), b.draining > now))
+        })
+        .collect()
+}
+
+/// No new piece is cut from `blocks` for `ms`; once empty they go.
+pub(crate) fn drain(blocks: &[usize], ms: u64) {
+    let mut pool = lock(&TEXTURES);
+    let until = now() + ms;
+    for &i in blocks {
+        if let Some(Some(b)) = pool.blocks.get_mut(i) {
+            b.draining = until;
+        }
+    }
+}
+
+/// Blocks let go once drained, since the start.
+pub(crate) fn drained() -> u64 {
+    DRAINED.load(Ordering::Relaxed)
+}
+
+/// Bytes of the texture blocks.
+pub(crate) fn block_bytes() -> u64 {
+    lock(&TEXTURES).blocks() as u64 * BLOCK
+}
+
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
@@ -667,6 +749,7 @@ pub(crate) unsafe fn texture(
     }
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+        let _census = crate::vram::tag(crate::vram::Kind::PoolBlock);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: BLOCK,
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
@@ -678,6 +761,9 @@ pub(crate) unsafe fn texture(
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
+        }
+        if let Some(h) = &heap {
+            crate::vram::made_heap(h);
         }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
@@ -693,6 +779,7 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
+            crate::vram::made(&made, true);
             HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);

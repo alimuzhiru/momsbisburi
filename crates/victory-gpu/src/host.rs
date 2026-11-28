@@ -370,9 +370,10 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
+    let made = unsafe { device.MakeResident(&[Some(object.clone())]) };
     let us = started.elapsed().as_micros() as u64;
     crate::reuse::resident_by(std::panic::Location::caller(), us);
+    crate::vram::note_wait(&object, us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -455,7 +456,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     unsafe {
         let methods = *raw.cast::<*const [Method; 3]>();
         ((*methods)[1])(raw);
-        ((*methods)[2])(raw)
+        let n = ((*methods)[2])(raw);
+        // The pool of buffers used again holds one more (VICTORY_RECYCLE).
+        if recycle::held(raw as usize) { n.saturating_sub(1) } else { n }
     }
 }
 
@@ -500,6 +503,19 @@ fn sweep() {
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+}
+
+/// What something let go now waits for, as [`retire`] counts it: the
+/// submissions begun and those the title made that the host has not begun.
+pub(crate) fn retire_mark() -> u64 {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued()
+}
+
+/// Whether what was let go at `mark` ([`retire_mark`]) would have been
+/// dropped by now ([`bury`]): every submission that could name it has
+/// finished, [`bury_lag`] more as well.
+pub(crate) fn buried(mark: u64) -> bool {
+    FINISHED.load(Ordering::Acquire).saturating_sub(bury_lag()) >= mark
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -889,8 +905,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
-/// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
+/// The host GPU if it is made already (never makes it: for what runs
+/// while it is made, as the residency priorities of `crate::vram`).
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -1337,6 +1353,11 @@ pub(crate) struct HostList {
     epoch: std::sync::atomic::AtomicU64,
     /// The title calls that may record into the list ([`HostList::title_call`]).
     title_calls: std::sync::atomic::AtomicU64,
+    /// [`HostList::title_calls`] at the last reset, and the most title
+    /// calls one recording held since the allocator was made: what its
+    /// allocator keeps over a reset ([`HostList::peak`]).
+    calls_at_reset: std::sync::atomic::AtomicU64,
+    peak: std::sync::atomic::AtomicU64,
     /// The run of indirect executions the list's last one belongs to
     /// ([`crate::indirect::merge`]), and its execution if it is held back.
     indirect_run: Mutex<Option<(crate::indirect::merge::Run, Option<crate::indirect::merge::Held>)>>,
@@ -4223,6 +4244,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+pub(crate) mod recycle;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4649,6 +4671,8 @@ impl Host {
                 coming: Mutex::default(),
                 epoch: std::sync::atomic::AtomicU64::new(next_epoch()),
                 title_calls: std::sync::atomic::AtomicU64::new(0),
+                calls_at_reset: std::sync::atomic::AtomicU64::new(0),
+                peak: std::sync::atomic::AtomicU64::new(0),
                 indirect_run: Mutex::default(),
                 holding: std::sync::atomic::AtomicBool::new(false),
                 upscale: std::sync::atomic::AtomicU64::new(0),
@@ -7067,6 +7091,9 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        // What the allocator keeps from now on (a reset gives nothing back).
+        self.peak.fetch_max(self.load(), Ordering::Relaxed);
+        self.calls_at_reset.store(self.title_calls(), Ordering::Relaxed);
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -7141,6 +7168,19 @@ impl HostList {
     /// The title calls recorded into the list so far.
     pub(crate) fn title_calls(&self) -> u64 {
         self.title_calls.load(Ordering::Relaxed)
+    }
+
+    /// The title calls recorded since the last reset.
+    pub(crate) fn load(&self) -> u64 {
+        self.title_calls().saturating_sub(self.calls_at_reset.load(Ordering::Relaxed))
+    }
+
+    /// The most title calls one recording of the list held since it was
+    /// made, as of its last reset: a command allocator keeps the memory of
+    /// its biggest recording over every reset, and only gives it back when
+    /// it goes (`crate::list::fresh_list` hands lists out by it).
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
     }
 
     /// Records the indirect execution held back, if one is: before
@@ -9683,6 +9723,9 @@ impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        if let Some((buffer, _)) = recycle::take(recycle::Kind::ReadBack, size.max(1)) {
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -9713,7 +9756,13 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    crate::vram::made(b, false);
+                    recycle::lend(recycle::Kind::ReadBack, b, std::ptr::null_mut(), size.max(1));
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -9723,6 +9772,10 @@ impl Host {
 
     #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(again) = recycle::take(recycle::Kind::Upload, size.max(1)) {
+            return Some(again);
+        }
+        // (Counted as new only past the recycling: `crate::reuse`'s line.)
         let _making = crate::reuse::Making::begin(crate::reuse::UPLOAD);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -9758,6 +9811,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    crate::vram::made(b, false);
                     resident(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -9769,7 +9823,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                recycle::lend(recycle::Kind::Upload, &buffer, data.cast(), size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -9896,7 +9954,7 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
-        crate::streamline::line(frames);
+        crate::streamline::line(frames, elapsed.as_secs_f64());
         let idle = card_clock_line(frames, ms);
         {
             // The stats overlay: the card's busy share of the frame (the
@@ -9994,6 +10052,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            crate::vram::log(crate::host::host().and_then(|h| h.video_memory_groups()));
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -10239,7 +10298,11 @@ impl Meter {
                  {indirect:.0} indirect ({left_out:.0} of all these left out on purpose: \
                  ray-tracing passes without the structure builder); heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}{fg}",
+                fg = crate::streamline::framegen_window().map_or(String::new(), |w| format!(
+                    "; frame generation: {:.2} shown per present, {:.1} fps shown ({:.1} rendered, {:.1} with it on), status {:#x}, its memory estimate {} MB{}",
+                    w.per_present, w.shown_fps, w.rendered_fps, w.on_fps, w.status, w.vram_mb, if w.running { "" } else { ", not running" }
+                )),
                 worked = crate::queue::submit_worked_ms(),
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
@@ -10827,6 +10890,10 @@ impl Host {
                 .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared)
                 .ok()?;
         }
+        // `VICTORY_VRAM_BUDGET_MB`: our accounting as on a card with that
+        // budget (a test of small cards on a big one).
+        own.Budget = crate::vram::capped_budget(own.Budget);
+        crate::vram::saw_budget(own.Budget);
         // The card's budget moved by 256 MB or more since the last look:
         // said at once, with what was in use at the last look, so the log
         // has the moment. (It fell from 11,242 MB to some 10,300 MB with
@@ -10898,6 +10965,9 @@ impl Host {
     /// the common state (buffers move out of it implicitly).
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(again) = recycle::take(recycle::Kind::Shared, size.max(1)) {
+            return Some(again);
+        }
         let _making = crate::reuse::Making::begin(crate::reuse::SHARED);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -10936,6 +11006,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    crate::vram::made(b, false);
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
@@ -10948,7 +11019,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                recycle::lend(recycle::Kind::Shared, &buffer, data.cast(), size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
@@ -11027,6 +11102,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    crate::vram::made(b, false);
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
@@ -11081,6 +11157,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::vram::made(b, false);
         }
         let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
         match made {

@@ -14,6 +14,13 @@
 //! of at most an eighth), at most [`PER_SIZE`] wait on one shelf, at most
 //! [`most`] bytes on all, and one that waited [`IDLE_MS`] is freed.
 //!
+//! With `VICTORY_RECYCLE` too (`host::recycle`): this pool owns the
+//! lists' uploads (`HostList::upload`, large scratch), which it makes with
+//! that one left out (`recycle::bypassed`); that one owns every other
+//! upload, read-back and shared buffer of the host. No buffer is in both.
+//! Without this pool (`VICTORY_BUFFER_REUSE=0`) the lists' uploads are made
+//! as before and that one may keep them.
+//!
 //! Every new buffer of the host is counted too, by kind and by the line
 //! that asked for it, with the `MakeResident` calls and the waits for
 //! mappings: logged every five seconds as rates per second and per frame
@@ -281,10 +288,11 @@ mod on_windows {
                 (buffer, data as *mut u8)
             }
             None => {
-                let made = match kind {
-                    Kind::Upload => host.upload_buffer(width)?,
-                    Kind::Shared => host.shared_buffer(width)?,
-                };
+                // (Ours alone: `VICTORY_RECYCLE` leaves it out.)
+                let made = crate::host::recycle::bypassed(|| match kind {
+                    Kind::Upload => host.upload_buffer(width),
+                    Kind::Shared => host.shared_buffer(width),
+                })?;
                 COUNTS[MADE].fetch_add(1, Relaxed);
                 made
             }
