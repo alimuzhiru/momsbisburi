@@ -185,6 +185,11 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// With `VICTORY_PREP_BREAKDOWN=1`: when the title submitted it
+    /// (nanoseconds after [`since`], 0: not yet), and the nanoseconds its
+    /// translation took.
+    submitted_at: AtomicU64,
+    spent: AtomicU64,
 }
 
 #[derive(Default)]
@@ -208,6 +213,8 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submitted_at: AtomicU64::new(0),
+            spent: AtomicU64::new(0),
         }
     }
 
@@ -246,9 +253,22 @@ impl Recording {
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            let split = crate::host::prep::on();
+            if split {
+                self.spent.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
+                if split {
+                    let at = self.submitted_at.load(Acquire);
+                    if at != 0 {
+                        let lag = since().saturating_sub(at);
+                        LAG[1].fetch_add(lag, Relaxed);
+                        LAG[2].fetch_max(lag, Relaxed);
+                    }
+                    LAG[3].fetch_max(self.spent.load(Relaxed), Relaxed);
+                }
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
@@ -330,6 +350,7 @@ fn start() {
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
+    let split = crate::host::prep::on();
     lists
         .iter()
         .filter(|l| !l.is_null())
@@ -338,9 +359,35 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            if split && let Some(recording) = &front.recording {
+                recording.submitted_at.store(since().max(1), Release);
+                LAG[4].fetch_add(1, Relaxed);
+                if !recording.done() {
+                    LAG[0].fetch_add(1, Relaxed);
+                }
+            }
             front.recording.clone()
         })
         .collect()
+}
+
+/// Nanoseconds since the first look at the clock here.
+fn since() -> u64 {
+    static BASE: OnceLock<std::time::Instant> = OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+}
+
+/// With `VICTORY_PREP_BREAKDOWN=1`, since the last frame line: recordings not
+/// translated to their end when the title submitted them; the nanoseconds
+/// from the submit call until they were, in all and the most; the most
+/// nanoseconds one recording's translation took; recordings submitted.
+static LAG: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// [`LAG`], taken: recordings late, ms behind in all, the most ms behind,
+/// the longest translation's ms, recordings.
+pub(crate) fn lag_split() -> [f64; 5] {
+    let n: [f64; 5] = std::array::from_fn(|i| LAG[i].swap(0, Relaxed) as f64);
+    [n[0], n[1] / 1e6, n[2] / 1e6, n[3] / 1e6, n[4]]
 }
 
 /// For the frame-rate line.
