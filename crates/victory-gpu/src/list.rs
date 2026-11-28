@@ -368,8 +368,8 @@ pub(crate) fn trim_idle(keep: usize) -> usize {
     };
     let n = gone.len();
     for Idle(list, _) in gone {
-        // Idle: reset, and every submission that named it has run.
-        list.give_prelude();
+        // Idle: reset, and every submission that named it has run (its
+        // prelude, if any, goes with it).
         drop(list);
     }
     n

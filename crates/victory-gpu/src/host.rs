@@ -2114,10 +2114,10 @@ pub(crate) fn recycle_trim() -> u64 {
 }
 
 /// The preludes no list holds let go; how many (`VICTORY_MEM_GOVERNOR`).
+/// Without the shared prelude pool (`VICTORY_PRELUDE_POOL`, not on this
+/// branch) each list's prelude goes with its list: nothing to let go here.
 pub(crate) fn trim_preludes() -> usize {
-    let gone = std::mem::take(&mut *PRELUDES.lock().unwrap_or_else(|e| e.into_inner()));
-    PRELUDES_ALIVE.fetch_sub(gone.len() as u64, Ordering::Relaxed);
-    gone.len()
+    0
 }
 
 /// [`trim_spare_chunks`], with the bytes it let go (`VICTORY_MEM_GOVERNOR`).
