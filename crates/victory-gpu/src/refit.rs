@@ -145,6 +145,11 @@ impl Throttle {
         unsafe { data.cast::<u64>().write_volatile(1) };
         r.keys.push(key);
         r.words.push(data as usize);
+        // `scratch_held` gives the word's GPU address; predication takes its
+        // offset in the buffer (the address there made the list fail to close
+        // with E_INVALIDARG and removed the device: run ng-rtcost-a, 55 s).
+        // SAFETY: a live buffer.
+        let offset = offset - unsafe { buffer.GetGPUVirtualAddress() };
         // SAFETY: an open list; an upload buffer the list holds, which
         // predication reads (its state includes it).
         unsafe { list.list.SetPredication(&buffer, offset, D3D12_PREDICATION_OP_EQUAL_ZERO) };
