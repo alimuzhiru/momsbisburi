@@ -1323,6 +1323,10 @@ pub(crate) struct HostList {
     /// ([`HostList::leave_open`]): that reset finds nothing to undo. The
     /// list's title calls and epoch then, each plus one (0: not left open).
     left_open: [std::sync::atomic::AtomicU64; 2],
+    /// The title closed its list, and the host list's own `Close` waits for
+    /// its submission, where the next list's prelude may go at its end
+    /// ([`merge_preludes`], [`HostList::close_tail`]).
+    tail_open: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The texts of the markers `note_op` set, in order (for device-removed
@@ -1351,6 +1355,59 @@ fn fresh_open() -> bool {
 /// title's resets that found one so and did nothing to it, and those closed
 /// after all (submitted again without a reset, or recorded into before it).
 static FRESH_OPEN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// `VICTORY_MERGE_PRELUDES=1` (off by default): a list's prelude (the
+/// transitions, twin copies and uploads decided at its submission) is
+/// recorded at the end of the list that runs just before it in the same
+/// submission, instead of into a list of its own between them. The title's
+/// `Close` leaves the host list open for it ([`HostList::close_title`]); the
+/// submission closes it after the next list's prelude, or as it is.
+///
+/// Why (gpu-timeline.md, feed.md 1c): ~265 preludes a frame are lists of
+/// their own between the title's, ~240 of the ~330 lists the card switches
+/// between (1.7 ms of switch gaps a frame in the police scene), and each
+/// costs the submitting thread an allocator Reset, a list Reset and a Close
+/// (~12 us, 3.2 ms a frame).
+///
+/// The card runs the same commands in the same order: P(i) still after
+/// L(i-1) and before L(i). A host list runs in one submission only
+/// (`crate::list::detach` gives the title's list a new one), so no
+/// prelude is run twice; a list named twice in one submission keeps its
+/// preludes apart.
+fn merge_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_MERGE_PRELUDES").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("a list's prelude goes at the end of the list before it (VICTORY_MERGE_PRELUDES)");
+        }
+        on
+    })
+}
+
+/// Since the last frame line: preludes recorded at the end of the list
+/// before ([`merge_preludes`]), and in lists of their own.
+static PRELUDES_MERGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// What [`HostList::prelude`] made.
+enum Made {
+    /// Nothing to do before the list.
+    None,
+    /// A list of its own, to run just before.
+    Apart(ID3D12CommandList),
+    /// Recorded at the end of the list before.
+    Merged,
+}
+
+/// [`PRELUDES_MERGED`], for the frame-rate line.
+fn preludes_merged_line(frames: f64) {
+    let [merged, apart] = [0, 1].map(|i| PRELUDES_MERGED[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if merge_preludes() && merged + apart > 0.0 {
+        tracing::info!(
+            "lists' preludes per frame (VICTORY_MERGE_PRELUDES): {merged:.1} at the end of the list before, {apart:.1} in lists of their own"
+        );
+    }
+}
 
 /// [`FRESH_OPEN`], for the frame-rate line.
 fn fresh_open_line(frames: f64) {
@@ -4374,6 +4431,7 @@ impl Host {
                 upscale: std::sync::atomic::AtomicU64::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 left_open: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+                tail_open: std::sync::atomic::AtomicBool::new(false),
                 _alive: Counted::new(),
                 #[cfg(feature = "diagnostics")]
                 notes,
@@ -5932,17 +5990,36 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        for list in runs {
+        // VICTORY_MERGE_PRELUDES: the list just before, left open by the
+        // title's `Close`, that the next prelude may end.
+        let mut before: Option<&HostList> = None;
+        for &list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             let mut laps = prep::Laps::begin();
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            let into = before.take();
+            if let Made::Apart(prelude) = list.prelude(&uploads, into) {
                 lists.push(Some(prelude));
+            }
+            if let Some(into) = into {
+                into.close_tail();
+            }
+            // Its own `Close` waits for the next prelude only if it runs
+            // once in this submission.
+            if list.tail_open() {
+                if runs.iter().filter(|&&l| std::ptr::eq(l, list)).count() == 1 {
+                    before = Some(list);
+                } else {
+                    list.close_tail();
+                }
             }
             laps.lap(prep::PRELUDES);
             lists.push(list.list.cast().ok());
+        }
+        if let Some(last) = before {
+            last.close_tail();
         }
         let mut laps = prep::Laps::begin();
         batch.fill();
@@ -6588,6 +6665,33 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        self.close_as(false);
+    }
+
+    /// The title's `Close`: with [`merge_preludes`] all but the host list's
+    /// own `Close`, which waits for its submission ([`HostList::close_tail`]).
+    pub(crate) fn close_title(&self) {
+        self.close_as(merge_preludes());
+    }
+
+    /// The host list's own `Close`, if the title's left it open
+    /// ([`HostList::close_title`]).
+    pub(crate) fn close_tail(&self) {
+        if self.tail_open.swap(false, Ordering::AcqRel) {
+            // SAFETY: our list, open, with nothing recording into it.
+            if let Err(e) = crate::waits::timed(crate::waits::LIST_RESET, || unsafe { self.list.Close() }) {
+                fail(format_args!(
+                    "a host command list did not close ({e}): a command recorded into it was invalid"
+                ));
+            }
+        }
+    }
+
+    fn tail_open(&self) -> bool {
+        self.tail_open.load(Ordering::Acquire)
+    }
+
+    fn close_as(&self, keep_tail: bool) {
         let _closing = crate::timeline::span("closing a host list");
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
@@ -6608,6 +6712,10 @@ impl HostList {
                 self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
             }
+        }
+        if keep_tail {
+            self.tail_open.store(true, Ordering::Release);
+            return;
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
@@ -6692,6 +6800,8 @@ impl HostList {
     /// Only after the list's last submission finished (every one is waited
     /// for).
     pub(crate) fn reset(&self) {
+        // Closed by the title and never submitted: its own `Close` first.
+        self.close_tail();
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();
@@ -7089,7 +7199,7 @@ impl HostList {
     /// `crate::texture::prelude_uploads`) are copied into their host copies
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
-    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
+    fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)], into: Option<&HostList>) -> Made {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7183,7 +7293,35 @@ impl HostList {
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
-            return None;
+            return Made::None;
+        }
+        // VICTORY_MERGE_PRELUDES: at the end of the list before, still open.
+        if let Some(before) = into {
+            let list = &before.list;
+            // SAFETY: the list before, open and recorded (the title closed
+            // it); the textures are live.
+            unsafe {
+                if !aliasing.is_empty() {
+                    list.ResourceBarrier(&aliasing);
+                }
+                if !to_copy.is_empty() {
+                    list.ResourceBarrier(&to_copy);
+                }
+                for (depth, twin, colour) in &syncs {
+                    record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for (upload, _) in uploads {
+                    upload.record(list);
+                }
+                if !barriers.is_empty() {
+                    list.ResourceBarrier(&barriers);
+                }
+            }
+            PRELUDES_MERGED[0].fetch_add(1, Ordering::Relaxed);
+            return Made::Merged;
+        }
+        if merge_preludes() {
+            PRELUDES_MERGED[1].fetch_add(1, Ordering::Relaxed);
         }
         let Some((allocator, list)) = self
             .prelude
@@ -7220,7 +7358,10 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
-        list.cast().ok()
+        match list.cast() {
+            Ok(list) => Made::Apart(list),
+            Err(_) => Made::None,
+        }
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -9519,6 +9660,7 @@ impl Meter {
         prep::line(frames);
         crate::waits::line(frames);
         fresh_open_line(frames);
+        preludes_merged_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
