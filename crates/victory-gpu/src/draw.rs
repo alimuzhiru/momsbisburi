@@ -1979,7 +1979,22 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                // The structure builder off: what its structures' walkers
+                // would read is not a structure (`crate::memory::empty`).
+                let unbuilt = t.walks
+                    && use_ == crate::memory::Use::Reads
+                    && !crate::pipeline::builder_runs()
+                    && !crate::memory::walks_unbuilt();
+                let ready = if unbuilt {
+                    match self.heaps[0] {
+                        0 => None,
+                        h => crate::descriptor::heap(h as This).host(),
+                    }
+                    .and_then(|heap| crate::memory::empty(list, heap))
+                } else {
+                    self.memory_ready(list, &t, compute, use_)
+                };
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -3791,10 +3806,18 @@ impl State {
         // depth read is the opaque one behind them; outdoors on water that is
         // the bottom, the reflected direction is wrong and the estimate dark
         // (play session 2026-11-27: dark patches on the water around a boat).
-        let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        let alpha_setting = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").unwrap_or_default();
+        let alpha_too = alpha_setting.trim() == "1";
         // Without a depth (the indoor variant: `crate::ambient::flat`) the
         // alpha layer is taken too: nothing behind it is read there.
         let flat = role == Role::Miss && crate::ambient::flat();
+        // VICTORY_AMBIENT_SPECULAR_ALPHA=flat: the alpha layer (eyes, glasses,
+        // glass, foam) takes the light around (`flat_light`) in every variant,
+        // the one with a depth too, instead of the title's sky: no direction
+        // is read from the opaque depth behind it, so water keeps no dark
+        // patches, and eyes stop reflecting the sky indoors (glowing white
+        // eyes, play session 2026-11-28 11:41).
+        let alpha_flat = flat && alpha_setting.trim() == "flat";
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE
                 || ((alpha_too || flat) && layer == crate::ambient::MISS_ALPHA))
@@ -3802,7 +3825,7 @@ impl State {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
-        let alpha_if_flat = role == Role::Miss && layer == crate::ambient::MISS_ALPHA && !alpha_too;
+        let alpha_if_flat = role == Role::Miss && layer == crate::ambient::MISS_ALPHA && !alpha_too && !alpha_flat;
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
             return false;
@@ -3950,7 +3973,7 @@ impl State {
         // (a 1x1 texture at its usual place): its reflections take the
         // light around instead of the sky (`crate::ambient::flat`).
         if flat
-            && depth.is_none()
+            && (depth.is_none() || (alpha_flat && layer == crate::ambient::MISS_ALPHA))
             && let Some((of, image)) = image.as_ref()
             && of.Format.0 == 26
             && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
