@@ -4843,7 +4843,7 @@ impl Host {
             }) {
                 whole.push(shadow.clone());
                 if !dirty.iter().any(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    dirty.push((shadow.clone(), Vec::new()));
+                    dirty.push((shadow.clone(), crate::shadow::Ranges::default()));
                 }
             }
         }
@@ -4888,7 +4888,7 @@ impl Host {
                             continue;
                         };
                         if own.is_none() {
-                            for &(a, b) in ranges {
+                            for &(a, b) in ranges.iter() {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
                         }
@@ -7071,7 +7071,18 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
-        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            // Emptied, and made smaller when it is far bigger than this
+            // recording needed: host lists are pooled and taken by any of the
+            // title's lists, so a table grew to the biggest one ever and each
+            // prelude's walk over it went over every empty place too.
+            let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+            let used = states.len();
+            states.clear();
+            if states.capacity() > 256 && states.capacity() > 8 * used {
+                states.shrink_to(used.max(32) * 2);
+            }
+        }
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -7530,7 +7541,8 @@ impl HostList {
         let mut keep: Vec<std::sync::Arc<crate::resource::HostTexture>> = Vec::new();
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
+            // (Most preludes copy nothing: no hashing of every key then.)
+            let real = if copying.is_empty() { real } else { copying.get(key).copied().unwrap_or(real) };
             (real != *first).then(|| {
                 keep.push(copy.clone());
                 transition(&copy.texture, host_state(real), host_state(*first))
