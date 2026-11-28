@@ -104,10 +104,12 @@ pub(crate) fn kept() -> [u64; 7] {
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
+    let mut new = false;
+    let shader = shaders
         .get_or_insert_with(HashMap::new)
         .entry(*full.as_bytes())
         .or_insert_with(|| {
+            new = true;
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
@@ -120,7 +122,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 translated: OnceLock::new(),
             })
         })
-        .clone()
+        .clone();
+    drop(shaders);
+    // Its programs can stand for deserialized ones (`deserialize`).
+    #[cfg(windows)]
+    if new {
+        deserialize::note(&shader);
+    }
+    #[cfg(not(windows))]
+    let _ = new;
+    shader
 }
 
 /// A translated shader and the console resources its code reads.
@@ -136,6 +147,8 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it walks ray-tracing structures ([`walks`]).
+    pub(crate) walks: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -213,6 +226,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let walks = programs.iter().any(walks);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -231,6 +245,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        walks,
         picks: Default::default(),
     })
 }
@@ -393,6 +408,15 @@ fn stores(program: &victory_shader::NativeProgram) -> bool {
 /// (`crate::memory`): a flat or global store or atomic, or code that does
 /// not decode. The programs that only walk ray-tracing structures do not,
 /// whatever they store through views.
+/// Whether a console program walks ray-tracing structures: it has one of the
+/// two instructions that test a ray against a node of one (as Neptune's
+/// `pipeline::walks`).
+#[cfg(windows)]
+fn walks(program: &victory_shader::NativeProgram) -> bool {
+    victory_shader::gfx10::decode(&program.code)
+        .is_ok_and(|code| code.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+}
+
 #[cfg(windows)]
 fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
     use victory_shader::gfx10::{Encoding, decode};
@@ -580,6 +604,8 @@ fn hand_out(
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
+    #[cfg(windows)]
+    deserialize::created(&shaders);
     #[cfg(windows)]
     let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
@@ -777,6 +803,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+pub(crate) mod deserialize;
 #[cfg(windows)]
 pub(crate) mod samplers;
 

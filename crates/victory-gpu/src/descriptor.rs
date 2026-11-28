@@ -561,7 +561,7 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED | PLACED_WIDE) && host.copied_waits() {
                             out.wait.push(index);
                             continue;
                         }
@@ -1070,8 +1070,8 @@ impl View {
 /// [`placed_words`]), and the table holds only what is bounded: views of
 /// resource objects (freed with the resource), samplers (as many as there
 /// are sampler states), and the shapes of placed views (their descriptions
-/// without the address: as many as the title has kinds of textures and
-/// buffers, however often it moves them).
+/// without the address: thought as many as the title has kinds of textures
+/// and buffers, but they are not: [`Shapes`] keeps them by halves).
 /// `VICTORY_VIEW_INLINE=0`: every view is an entry, as before.
 struct Views {
     /// Each entry's view and generation.
@@ -1080,9 +1080,110 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// The shapes of views of placed memory ([`Shapes`]).
+    shapes: Shapes,
+}
+
+/// A table of ours keyed by our own words.
+type Fast = std::hash::BuildHasherDefault<crate::host::AddressHash>;
+
+/// The shapes of views of placed memory, kept by halves: each distinct
+/// resource description and each distinct view description (without the
+/// address) once, and a shape as the pair of their numbers with the
+/// unordered flag. A shape was one entry of 116 bytes in a list and again
+/// in a tree (some 300 bytes), and the title makes new ones all through
+/// play, nearly all a known half with another: 1.45 million after nine
+/// minutes (run ramcensus), past 2 million (the list's 464 MB block) after
+/// twenty (run memB0), never let go. A new pair now costs some 24 bytes.
+struct Shapes {
+    halves: Vec<[u32; 14]>,
+    half_index: std::collections::HashMap<Half, u32, Fast>,
+    /// Each shape: unordered flag (bit 63), resource half (bits 32..63),
+    /// view half (bits 0..31).
+    pairs: Vec<u64>,
+    pair_index: std::collections::HashMap<u64, u32, Fast>,
+}
+
+impl Shapes {
+    const fn new() -> Self {
+        Shapes {
+            halves: Vec::new(),
+            half_index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            pairs: Vec::new(),
+            pair_index: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.pairs.len()
+    }
+
+    /// The number of a known shape.
+    fn known(&self, shape: &Shape) -> Option<u32> {
+        let resource = *self.half_index.get(&Half(shape.1))?;
+        let view = *self.half_index.get(&Half(shape.2))?;
+        self.pair_index.get(&pair(shape.0, resource, view)).copied()
+    }
+
+    /// The shape numbered `at`.
+    fn get(&self, at: usize) -> Option<Shape> {
+        let p = *self.pairs.get(at)?;
+        let half = |i: u64| self.halves.get(i as usize).copied();
+        Some((p >> 63 != 0, half(p >> 32 & 0x7fff_ffff)?, half(p & 0x7fff_ffff)?))
+    }
+
+    fn half(&mut self, words: [u32; 14]) -> u32 {
+        if let Some(&i) = self.half_index.get(&Half(words)) {
+            return i;
+        }
+        let i = self.halves.len() as u32;
+        self.halves.push(words);
+        self.half_index.insert(Half(words), i);
+        i
+    }
+
+    /// The number of `shape`, a new one if it is not there yet; `None` when
+    /// there are `limit` already.
+    fn number(&mut self, shape: Shape, limit: usize) -> Option<u32> {
+        if let Some(at) = self.known(&shape) {
+            return Some(at);
+        }
+        if self.pairs.len() >= limit {
+            return None;
+        }
+        let (resource, view) = (self.half(shape.1), self.half(shape.2));
+        let key = pair(shape.0, resource, view);
+        let at = self.pairs.len() as u32;
+        self.pairs.push(key);
+        self.pair_index.insert(key, at);
+        Some(at)
+    }
+
+    /// Bytes held (an estimate: the lists' room and the tables' entries
+    /// with their share of empty room).
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    fn bytes(&self) -> u64 {
+        (self.halves.capacity() * 56 + self.half_index.capacity() * 61 + self.pairs.capacity() * 8 + self.pair_index.capacity() * 13) as u64
+    }
+}
+
+/// A half of a shape as a key: hashed seven 64-bit words at a time (the
+/// array's own hash goes byte by byte through [`Fast`]'s hasher, 56 rounds;
+/// every placed view the title writes looks its two halves up).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Half([u32; 14]);
+
+impl std::hash::Hash for Half {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for pair in self.0.chunks_exact(2) {
+            state.write_u64(u64::from(pair[0]) | u64::from(pair[1]) << 32);
+        }
+    }
+}
+
+/// A shape's key in [`Shapes`].
+fn pair(unordered: bool, resource: u32, view: u32) -> u64 {
+    u64::from(unordered) << 63 | u64::from(resource) << 32 | u64::from(view)
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1094,8 +1195,7 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shapes: Shapes::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1109,6 +1209,12 @@ const KIND_SHIFT: u32 = 30;
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
+/// A view of placed memory below 64 GiB (all of the title's memory) whose
+/// shape number needs more than [`PLACED`]'s 22 bits: 36 bits of address,
+/// 26 of shape.
+const PLACED_WIDE: u32 = 3;
+const WIDE_ADDRESS_BITS: u32 = 36;
+const WIDE_SHAPES: usize = 1 << (62 - WIDE_ADDRESS_BITS);
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -1183,32 +1289,46 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 }
 
 /// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// shape number `shape`: [`PLACED`] where both fit its bits, else
+/// [`PLACED_WIDE`] where they fit those; `None` if neither (the view is then
+/// a table entry). The same pair gives the same words always.
+fn placed_words(shape: u32, address: u64) -> Option<[u32; 2]> {
+    if (shape as usize) < SHAPES && address >> PLACED_ADDRESS_BITS == 0 {
+        Some(kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address))
+    } else if (shape as usize) < WIDE_SHAPES && address >> WIDE_ADDRESS_BITS == 0 {
+        Some(kind_words(PLACED_WIDE, u64::from(shape) << WIDE_ADDRESS_BITS | address))
+    } else {
+        None
+    }
+}
+
+/// The most shapes a view at `address` can be named by: [`PLACED_WIDE`]'s
+/// numbers below 64 GiB, [`PLACED`]'s above.
+fn shape_limit(address: u64) -> usize {
+    if address >> WIDE_ADDRESS_BITS == 0 { WIDE_SHAPES } else { SHAPES }
 }
 
 impl Views {
     /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
+    /// the shapes are full for a view at `address` (the view is then a
+    /// table entry).
+    fn shape(&mut self, shape: Shape, address: u64) -> Option<u32> {
+        let at = self.shapes.number(shape, shape_limit(address));
+        if at.is_none() {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            let shapes = self.shapes.len();
+            SAID.call_once(|| tracing::warn!(shapes, "shapes of placed views full: new ones are table entries from now on"));
         }
-        if self.shapes.len() >= SHAPES {
-            return None;
-        }
-        let at = self.shapes.len() as u32;
-        self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
-        Some(at)
+        at
     }
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
+    /// The view of placed memory [`placed_words`] named (record kind
+    /// `kind`).
+    fn placed_of(&self, kind: u32, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let bits = if kind == PLACED_WIDE { WIDE_ADDRESS_BITS } else { PLACED_ADDRESS_BITS };
+        let address = payload & ((1 << bits) - 1);
+        let (unordered, resource, rest) = self.shapes.get((payload >> bits) as usize)?;
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -1265,11 +1385,11 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    let known = views_read().shapes.known(&shape);
+                    let shape = known.or_else(|| views_write().shape(shape, address));
+                    if let Some(words) = shape.and_then(|shape| placed_words(shape, address)) {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                        return words;
                     }
                 }
             }
@@ -1309,6 +1429,59 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     }
 }
 
+/// For the memory line, once a minute: of the newest 100,000 shapes of
+/// placed views, how many are of buffers and of textures, and for each word
+/// (u: the unordered flag, r0..r13 the resource description, d0..d13 the
+/// view's words without the address) how many distinct values it has; then
+/// the newest three shapes. Says which words make new shapes.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn shape_spread() -> Option<String> {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    if now < LAST.load(Relaxed) + 60_000 {
+        return None;
+    }
+    LAST.store(now, Relaxed);
+    let views = views_read();
+    let n = views.shapes.len();
+    let tail: Vec<Shape> = (n.saturating_sub(100_000)..n).filter_map(|at| views.shapes.get(at)).collect();
+    let tail = &tail[..];
+    let buffers = tail.iter().filter(|s| s.1[0] == 1).count();
+    let mut spread = Vec::new();
+    for kind in [true, false] {
+        let mut sets: Vec<std::collections::HashSet<u32>> = vec![Default::default(); 29];
+        for s in tail.iter().filter(|s| (s.1[0] == 1) == kind) {
+            sets[0].insert(u32::from(s.0));
+            for k in 0..14 {
+                sets[1 + k].insert(s.1[k]);
+                sets[15 + k].insert(s.2[k]);
+            }
+        }
+        let words: Vec<String> = sets
+            .iter()
+            .enumerate()
+            .filter(|(_, set)| set.len() > 1)
+            .map(|(k, set)| {
+                let name = if k == 0 { "u".to_string() } else if k < 15 { format!("r{}", k - 1) } else { format!("d{}", k - 15) };
+                format!("{name}:{}", set.len())
+            })
+            .collect();
+        spread.push(format!("{}: {}", if kind { "buffers" } else { "textures" }, words.join(" ")));
+    }
+    let newest: Vec<String> = tail.iter().rev().take(3).map(|s| format!("{s:08x?}")).collect();
+    Some(format!(
+        "shapes of placed views: {} in all ({} distinct halves); of the newest {}: {} of buffers, {} of textures; distinct values by word: {}; newest: {}",
+        views.shapes.len(),
+        views.shapes.halves.len(),
+        tail.len(),
+        buffers,
+        tail.len() - buffers,
+        spread.join("; "),
+        newest.join(" | ")
+    ))
+}
+
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
@@ -1322,7 +1495,6 @@ pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
     let each = size_of::<(View, u32)>() as u64;
-    let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
     for (view, _) in &views.list {
         match view {
@@ -1336,8 +1508,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + views.shapes.bytes(),
         constants,
         placed,
         views.shapes.len() as u64,
@@ -1508,7 +1679,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        kind @ (PLACED | PLACED_WIDE) => views_read().placed_of(kind, i, generation),
         _ => None,
     }
 }
@@ -1582,8 +1753,38 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_padding(false, resource, desc);
         record(handle, View::Placed(false, resource, desc));
     }
+}
+
+/// A placed view's descriptions with their padding words zeroed: the title
+/// passes them from its stack, and what lies in the padding is whatever was
+/// there, so the same view came with ever new words. The resource
+/// description's word 1 (after the dimension, before the 64-bit alignment)
+/// and word 13 (after the flags, to 56 bytes); a shader resource view's word
+/// 3 (after the component mapping, before the union of 64-bit members); a
+/// buffer view's word 9 (after its members, to the union's 24 bytes, or the
+/// unordered view's 32). Of 2.05 million shapes of placed views after
+/// twelve minutes, nearly all of buffers, those words had 3,500, 1,000 and
+/// 21,000 distinct values (run memD1), and a new value was a new shape,
+/// kept for the run. D3D12 reads none of them.
+/// `VICTORY_VIEW_PADDING=1` keeps them, as before.
+fn without_padding(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *KEEP.get_or_init(|| std::env::var_os("VICTORY_VIEW_PADDING").is_some_and(|v| v == "1")) {
+        return (resource, desc);
+    }
+    const BUFFER: u32 = 1;
+    resource[1] = 0;
+    resource[13] = 0;
+    if !unordered {
+        desc[3] = 0;
+    }
+    if desc[1] == BUFFER {
+        desc[9] = 0;
+    }
+    (resource, desc)
 }
 
 pub(crate) extern "system" fn create_placed_uav(
@@ -1593,6 +1794,7 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let (resource, desc) = without_padding(true, resource, desc);
         record(handle, View::Placed(true, resource, desc));
     }
 }
@@ -1973,6 +2175,71 @@ mod tests {
         assert_ne!(constant_words(0x1000, 1 << 14), constant_words(0x1000, 64));
     }
 
+    /// Placed views that differ in their padding words only are one view
+    /// (run memD1: the title's stack left in them).
+    #[test]
+    fn placed_views_padding_left_out() {
+        let null = std::ptr::null();
+        let (a, b) = ([0u64; 4], [0u64; 4]);
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x7110_0000 + k as u32);
+        resource[0] = 1;
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7220_0000 + k as u32);
+        desc[1] = 1;
+        (desc[10], desc[11]) = (0x4000_0000, 0xd);
+        create_placed_srv(null, &resource, &desc, a.as_ptr() as u64);
+        (resource[1], resource[13], desc[3], desc[9]) = (0x3f57_7632, 0xc3f0_0000, 0x290e_bf30, 0x2e28_6b80);
+        create_placed_srv(null, &resource, &desc, b.as_ptr() as u64);
+        // SAFETY: both handles are slots of 32 bytes above.
+        let words = |handle: &[u64; 4]| unsafe { *(handle.as_ptr() as *const [u32; 3]) };
+        assert_eq!(words(&a), words(&b));
+        // A word that is no padding still tells views apart.
+        desc[4] += 1;
+        create_placed_srv(null, &resource, &desc, b.as_ptr() as u64);
+        assert_ne!(words(&a), words(&b));
+    }
+
+    /// Shapes of placed views by halves (runs ramcensus, memB0): a new
+    /// view description of a known resource adds one half, not a resource;
+    /// numbers past 22 bits still name views (as PLACED_WIDE records).
+    #[test]
+    fn shapes_keep_halves_once_and_number_past_22_bits() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: Shapes::new(),
+        };
+        let resource: [u32; 14] = std::array::from_fn(|k| 0x1000 + k as u32);
+        let view = |n: u32| -> [u32; 14] { std::array::from_fn(|k| if k == 3 { n } else { 0x2000 + k as u32 }) };
+        // 1,000 views of one resource: 1,001 halves, not 1,000 resources.
+        for n in 0..1000 {
+            assert_eq!(views.shape((false, resource, view(n)), 0x1000), Some(n));
+        }
+        assert_eq!(views.shapes.halves.len(), 1001);
+        assert_eq!(views.shape((false, resource, view(7)), 0x1000), Some(7));
+        assert_eq!(views.shape((true, resource, view(7)), 0x1000), Some(1000));
+        // Numbers past PLACED's 22 bits are named as PLACED_WIDE and read
+        // back; past 64 GiB they cannot be (a table entry).
+        let key = views.shapes.pairs[5];
+        views.shapes.pairs.resize(SHAPES + 2, key);
+        let big = SHAPES as u32 + 1;
+        let address = 0xd_4940_1230;
+        let [i, generation] = placed_words(big, address).expect("wide words");
+        assert_eq!(generation >> KIND_SHIFT, PLACED_WIDE);
+        let mut desc = [0u32; 16];
+        desc[..10].copy_from_slice(&view(5)[..10]);
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        desc[12..].copy_from_slice(&view(5)[10..]);
+        assert_eq!(views.placed_of(PLACED_WIDE, i, generation), Some(View::Placed(false, resource, desc)));
+        assert_eq!(placed_words(big, 1 << WIDE_ADDRESS_BITS), None);
+        // A small number keeps the old words.
+        let [_, generation] = placed_words(5, address).unwrap();
+        assert_eq!(generation >> KIND_SHIFT, PLACED);
+        // Past 64 GiB only PLACED's numbers are given out.
+        assert_eq!(views.shape((false, resource, view(5000)), 1 << WIDE_ADDRESS_BITS), None);
+    }
+
     /// The leak of run 65: a title that writes constant buffer views and
     /// views of placed memory at ever new addresses adds nothing to the
     /// table; one shape stands for all the placed views alike.
@@ -1993,7 +2260,10 @@ mod tests {
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || {
+            let views = VIEWS.read().unwrap();
+            (0..views.shapes.len()).filter_map(|at| views.shapes.get(at)).filter(|s| s.1 == resource).count()
+        };
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);

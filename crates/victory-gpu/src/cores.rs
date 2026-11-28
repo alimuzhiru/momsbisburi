@@ -5,6 +5,12 @@
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
 fn cpu_sets() -> Vec<(u32, u8)> {
+    cpu_cores().into_iter().map(|(id, class, _)| (id, class)).collect()
+}
+
+/// [`cpu_sets`], each with the index of its core (two sets of one core are
+/// its two hardware threads).
+fn cpu_cores() -> Vec<(u32, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +30,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex));
         }
         at += info.Size as usize;
     }
@@ -83,6 +89,73 @@ fn helper_priority() -> Option<i32> {
     })
 }
 
+/// A core of its own for the thread that prepares and sends submissions
+/// (`VICTORY_SUBMIT_CORE=1`; off by default): it is kept on both hardware
+/// threads of one fast core, and every other thread of the process off them
+/// (ours by [`ask`], the title's and the driver's by the process's default
+/// sets). Off: it shares the fast cores with the threads of ours asked there.
+///
+/// Why: in the opening and the house (runs ct-base-a, hs-base-a) that thread
+/// worked 60-66 ms of a 64-69 ms frame and every frame waited for it, while
+/// eight threads of ours translated list calls (220-280 ms a frame, all of
+/// them), six helped it with refreshes and others landed flights and read
+/// the heaps' records: more busy threads than the eight fast cores have
+/// hardware threads. A fast core shared with another busy thread gives each
+/// of the two some 60-70% of what it does alone; what this costs is a core
+/// less for everything else. The frame line's split
+/// (`VICTORY_PREP_BREAKDOWN=1`) says how much of its working time the thread
+/// was on a processor.
+///
+/// The sets reserved and those left to the rest; `None` without the switch,
+/// or where there are not two cores to choose from.
+fn submit_core() -> Option<&'static (Vec<u32>, Vec<u32>)> {
+    static CORE: std::sync::OnceLock<Option<(Vec<u32>, Vec<u32>)>> = std::sync::OnceLock::new();
+    CORE.get_or_init(|| {
+        if !crate::switch::on("VICTORY_SUBMIT_CORE") {
+            return None;
+        }
+        let (own, rest) = core_apart(&cpu_cores())?;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+        // SAFETY: our own process and a list of the system's own set ids.
+        let ok = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32) };
+        if ok == 0 {
+            tracing::warn!(error = %std::io::Error::last_os_error(), "the process's threads could not be kept off the submitting thread's core (VICTORY_SUBMIT_CORE)");
+        }
+        tracing::info!(core = ?own, rest = rest.len(), "a core of its own for the submitting thread (VICTORY_SUBMIT_CORE=1)");
+        Some((own, rest))
+    })
+    .as_ref()
+}
+
+/// Of `sets` (id, class, core): the sets of the fast core with the highest
+/// index (not the first, which takes the system's interrupts), and all the
+/// others; `None` if there is one core.
+fn core_apart(sets: &[(u32, u8, u8)]) -> Option<(Vec<u32>, Vec<u32>)> {
+    let best = sets.iter().map(|s| s.1).max()?;
+    let core = sets.iter().filter(|s| s.1 == best).map(|s| s.2).max()?;
+    let (own, rest): (Vec<&(u32, u8, u8)>, Vec<&(u32, u8, u8)>) = sets.iter().partition(|s| s.2 == core && s.1 == best);
+    if rest.is_empty() {
+        return None;
+    }
+    Some((own.iter().map(|s| s.0).collect(), rest.iter().map(|s| s.0).collect()))
+}
+
+/// [`keep_on_fast_cores`] for the thread that prepares and sends
+/// submissions: with `VICTORY_SUBMIT_CORE=1` the core of its own
+/// ([`submit_core`]).
+pub(crate) fn keep_submitting_thread(what: &str) {
+    let Some((own, _)) = submit_core() else {
+        keep_on_fast_cores(what);
+        return;
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    // SAFETY: our own thread and a list of the system's own set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), own.as_ptr(), own.len() as u32) };
+    if ok == 0 {
+        tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept on its own core");
+    }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
     if let Some(priority) = helper_priority() {
@@ -96,7 +169,12 @@ fn ask(what: &str, from: u32) {
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let mut fast = fast_of(&sets);
+        // Not the submitting thread's own core (`VICTORY_SUBMIT_CORE=1`).
+        if let Some((own, _)) = submit_core() {
+            fast.retain(|id| !own.contains(id));
+        }
+        (fast, sets.len())
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
@@ -122,5 +200,16 @@ mod tests {
         assert!(fast_of(&[]).is_empty());
         assert!(!cpu_sets().is_empty());
         std::thread::spawn(|| keep_on_fast_cores("test")).join().unwrap();
+    }
+
+    #[test]
+    fn the_submitting_thread_gets_the_last_fast_core_whole() {
+        // Two fast cores of two hardware threads, two slow ones.
+        let sets = [(256, 1, 0), (257, 1, 0), (258, 1, 1), (259, 1, 1), (260, 0, 2), (261, 0, 3)];
+        assert_eq!(core_apart(&sets), Some((vec![258, 259], vec![256, 257, 260, 261])));
+        // All alike: the last core.
+        assert_eq!(core_apart(&[(1, 0, 0), (2, 0, 1)]), Some((vec![2], vec![1])));
+        assert_eq!(core_apart(&[(1, 0, 0)]), None);
+        assert_eq!(core_apart(&[]), None);
     }
 }

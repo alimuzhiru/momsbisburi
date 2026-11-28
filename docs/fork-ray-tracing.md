@@ -147,7 +147,10 @@ traces, the light visible surfaces send out (`CS_CacheScreenSpaceRadiance`,
 points, each cell weighted by the share of the surroundings it covers, as a
 directional value; each pixel takes it between the points by depth, with its
 normal and a shade in creases. So level and tint follow the hour, the room and
-its lamps. What the program left counts up to four times the estimate.
+its lamps. What the program left counts up to four times the estimate, for its
+brightness only: the result has the estimate's colour (without rays that light
+is red and blue on foliage: magenta leaves, purple palms;
+`VICTORY_AMBIENT_TITLE_COLOUR=1` keeps its colour too, as before).
 
 Where it can be put, and the crease shade, are beloooo's (VIctory-Belobug-AMD
 06031237, 4f45ab88, cd9f78ce); `VICTORY_AMBIENT=constant:<level>` is that
@@ -158,6 +161,7 @@ fork's constant.
 | `VICTORY_AMBIENT=<share>` | the estimate, 1 all of it (unset: the title's own) |
 | `VICTORY_AMBIENT=constant:<level>` | the same light everywhere |
 | `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
+| `VICTORY_AMBIENT_TITLE_COLOUR=1` | the title's own light keeps its colour where it is brighter (off: its brightness in the estimate's colour) |
 | `VICTORY_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: the brown veil in the day room stays with it, light-14) |
 
 It is off while the builder runs.

@@ -560,6 +560,8 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// The structure builder's runs (`VICTORY_BVH_REFIT_EVERY`).
+    refit: crate::refit::Throttle,
 }
 
 impl Drop for State {
@@ -1865,6 +1867,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.refit.bind(list, crate::pipeline::is_builder(self.pipeline as This));
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -1979,7 +1982,22 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                // The structure builder off: what its structures' walkers
+                // would read is not a structure (`crate::memory::empty`).
+                let unbuilt = t.walks
+                    && use_ == crate::memory::Use::Reads
+                    && !crate::pipeline::builder_runs()
+                    && !crate::memory::walks_unbuilt();
+                let ready = if unbuilt {
+                    match self.heaps[0] {
+                        0 => None,
+                        h => crate::descriptor::heap(h as This).host(),
+                    }
+                    .and_then(|heap| crate::memory::empty(list, heap))
+                } else {
+                    self.memory_ready(list, &t, compute, use_)
+                };
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -3751,8 +3769,17 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // A run of the builder's that repeats may be left out
+        // (`crate::refit`).
+        let predicated = crate::refit::every() > 1 && crate::pipeline::is_builder(self.pipeline as This) && {
+            let (key, must) = self.refit_key(threads);
+            self.refit.dispatch(list, key, must)
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if predicated {
+            crate::refit::Throttle::after(list);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3762,6 +3789,32 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+    }
+
+    /// A dispatch of the structure builder's (title counts `threads`): its key
+    /// for `crate::refit`, and whether it must run (the builder's program of
+    /// a structure's size, as `crate::memory` knows it, whose result the
+    /// title reads).
+    fn refit_key(&self, threads: [u32; 3]) -> (u64, bool) {
+        let roots = self.roots_ref(true);
+        let (mut words, mut views, mut constants) = (Vec::new(), Vec::new(), Vec::new());
+        for root in roots {
+            match root {
+                Root::None => words.push(0),
+                Root::Table(t) => words.extend([1, *t]),
+                Root::View(v) => {
+                    words.extend([2, *v]);
+                    views.push(*v);
+                }
+                Root::Constants(c) => {
+                    words.extend([3, c.len() as u64]);
+                    words.extend(c.iter().map(|&c| u64::from(c)));
+                    constants.extend_from_slice(c);
+                }
+            }
+        }
+        let size = threads == [1, 1, 1] && matches!(constants.as_slice(), [_, hi, 1..=3, ..] if (1..0x20).contains(hi));
+        (crate::refit::key(self.pipeline, threads, self.heaps, &words, &views), size)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -3791,13 +3844,26 @@ impl State {
         // depth read is the opaque one behind them; outdoors on water that is
         // the bottom, the reflected direction is wrong and the estimate dark
         // (play session 2026-11-27: dark patches on the water around a boat).
-        let alpha_too = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "1");
+        let alpha_setting = std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").unwrap_or_default();
+        let alpha_too = alpha_setting.trim() == "1";
+        // Without a depth (the indoor variant: `crate::ambient::flat`) the
+        // alpha layer is taken too: nothing behind it is read there.
+        let flat = role == Role::Miss && crate::ambient::flat();
+        // VICTORY_AMBIENT_SPECULAR_ALPHA=flat: the alpha layer (eyes, glasses,
+        // glass, foam) takes the light around (`flat_light`) in every variant,
+        // the one with a depth too, instead of the title's sky: no direction
+        // is read from the opaque depth behind it, so water keeps no dark
+        // patches, and eyes stop reflecting the sky indoors (glowing white
+        // eyes, play session 2026-11-28 11:41).
+        let alpha_flat = flat && alpha_setting.trim() == "flat";
         if role == Role::Miss
-            && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
+            && !(layer == crate::ambient::MISS_OPAQUE
+                || ((alpha_too || flat) && layer == crate::ambient::MISS_ALPHA))
         {
             crate::ambient::note_miss(MissNote::Water);
             return false;
         }
+        let alpha_if_flat = role == Role::Miss && layer == crate::ambient::MISS_ALPHA && !alpha_too && !alpha_flat;
         let Some(heap) = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This).host()).flatten()
         else {
             return false;
@@ -3941,6 +4007,33 @@ impl State {
             }),
             Role::Radiance | Role::Air => image,
         };
+        // The miss program's indoor variant holds no depth of the picture
+        // (a 1x1 texture at its usual place): its reflections take the
+        // light around instead of the sky (`crate::ambient::flat`).
+        if flat
+            && (depth.is_none() || (alpha_flat && layer == crate::ambient::MISS_ALPHA))
+            && let Some((of, image)) = image.as_ref()
+            && of.Format.0 == 26
+            && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        {
+            let ran = crate::ambient::after(list, role, &Views {
+                image: *image,
+                depth: *image,
+                size: [of.Width as u32, of.Height],
+                slices: 1,
+                depth_size: [of.Width as u32 * 2, of.Height * 2],
+                flat: true,
+            });
+            if ran {
+                crate::ambient::note_miss(MissNote::RanFlat(layer));
+            }
+            return ran;
+        }
+        if alpha_if_flat {
+            // The alpha layer with a depth: as the title has it.
+            crate::ambient::note_miss(MissNote::Water);
+            return false;
+        }
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
             if role == Role::Miss {
@@ -4014,6 +4107,7 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            flat: false,
         });
         if ran && role == Role::Miss {
             crate::ambient::note_miss(MissNote::Ran(layer));

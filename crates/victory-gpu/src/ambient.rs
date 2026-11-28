@@ -45,6 +45,15 @@
 //! right after that program, the same estimate taken along the reflected
 //! direction ([`Role::Miss`]); the screen-space resolve that comes next
 //! still writes what it found over it.
+//!
+//! Indoors the title runs a variant of the miss program whose tables hold
+//! no depth of the picture (a 1x1 texture where the others have it: the
+//! prison flashback, runs foxeyes-rec, foxdlss2, foxtint-*), so the estimate
+//! cannot be placed and every reflection there was the sky's: clouds in
+//! the social worker's glasses, lilac skies in the eyes and on the teeth.
+//! There the reflections take the light around instead, without a
+//! direction ([`flat`]); the alpha layer too (eyes, glasses), since nothing
+//! is read of a depth behind it.
 
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
@@ -156,9 +165,34 @@ fn parse_specular(set: &str) -> Option<Specular> {
     Some(Specular { share, sky })
 }
 
+/// `VICTORY_AMBIENT_SPECULAR_CAP=<x>`: the reflections' estimate no brighter
+/// than `x` times the room's slow mean (unset or 0: no cap). Against glare on
+/// glossy surfaces under lamps (play session 2026-11-28 11:41: table tops,
+/// the aquarium's lid, the counter's edge blown out white).
+fn specular_cap() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_SPECULAR_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
+}
+
+/// `VICTORY_AMBIENT_SPECULAR_FLAT=0`: a miss program without a depth of
+/// the picture (the indoor variant) keeps the title's sky in its
+/// reflections, as before. On by default, with `VICTORY_AMBIENT_SPECULAR`:
+/// the light around (the cells near the point and the room's slow mean)
+/// instead. With `VICTORY_AB` (diagnostics builds) on and off while the
+/// title runs.
+pub(crate) fn flat() -> bool {
+    specular().is_some() && crate::toggled!("VICTORY_AMBIENT_SPECULAR_FLAT")
 }
 
 /// `VICTORY_AMBIENT_ONCE=1`: the estimate is one bounce of the light the
@@ -206,8 +240,24 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// What the raise keeps of the light the title's resolve left
+/// (`VICTORY_AMBIENT_TITLE_COLOUR`). Without rays that light is the sky's
+/// outdoors and, in blocks of tiles, what the probes' memory held; on
+/// foliage it comes out red and blue with little green (runs foxplay3,
+/// foxtint-amb0 2026-11-27: magenta and violet leaves, purple palms, where
+/// the old builds and `VICTORY_AMBIENT=constant:..` show them green).
+/// - unset or `0`: its brightness only, in the estimate's colour: the
+///   estimate raised to it, up to `most` times as bright (the fix).
+/// - `1`: its colour too, as before: each channel the larger of the two
+///   (purple light stayed purple, and a purple and a green source made
+///   magenta).
+fn title_colour() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_TITLE_COLOUR").is_some_and(|v| v == "1"))
+}
+
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -217,6 +267,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
+    float title_colour; float reflect_cap;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -334,6 +385,15 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
 
 #ifdef REFLECT
 RWTexture2D<float3> reflected : register(u0);
+// VICTORY_AMBIENT_SPECULAR_CAP: reflected light no brighter than `reflect_cap`
+// times the room's slow mean (0: no cap), so lamp panels among the cells
+// around a point do not blow out the glossy surfaces under them.
+float3 capped(float3 c) {
+    if (reflect_cap <= 0.0) return c;
+    float most_here = reflect_cap * dot(cells[CELLS].rgb, LUMA);
+    float has = dot(c, LUMA);
+    return has > most_here ? c * (most_here / max(has, 1e-6)) : c;
+}
 // Each texel of the reflections' image (half the picture's size): the light
 // the points around send along the reflected direction, as `raise` takes it
 // along the normal; `level` is the share, `constant` the share of the
@@ -378,7 +438,31 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
+    found = capped(found);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 was = reflected[at.xy];
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    float has = dot(was, LUMA);
+    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
+    reflected[at.xy] = lerp(found, was, constant);
+}
+// No depth (the indoor variant of the miss program): the light the
+// surfaces around the point send out (the 5x5 cells about it) and the
+// room's slow mean, half each; `constant` as above.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void flat_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    int2 q = int2((float2(at.xy) + 0.5) / float2(w, h) * float2(CX, CY));
+    float3 near_by = 0;
+    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+        int2 c = clamp(q + int2(x, y), int2(0, 0), int2(CX, CY) - 1);
+        near_by += cells[c.y * CX + c.x].rgb;
+    }
+    float3 found = capped(lerp(near_by / 25.0, cells[CELLS].rgb, 0.5)) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -461,12 +545,18 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : was;
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
     was *= min(1.0, top / max(has, 1e-6));
-    float3 now = max(was, found);
+    // Its brightness in the estimate's colour (`title_colour`: its own
+    // colour too, channel by channel).
+    float lit = dot(found, LUMA);
+    float3 now = title_colour > 0.0 || lit <= 1e-6
+        ? max(was, found)
+        : found * max(1.0, dot(was, LUMA) / lit);
     light[p] = pack(now);
     if (once > 0.0) {
         // At the places the next keep reads, the share of the light that is
@@ -498,6 +588,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    flat: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -530,6 +621,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let flat = pipeline("REFLECT", s!("flat_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -540,6 +632,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        flat,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -577,6 +670,8 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    /// [`Role::Miss`] without a depth ([`flat`]): `depth` is not read.
+    pub(crate) flat: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -588,6 +683,8 @@ struct Said {
     frames: AtomicU64,
     water: AtomicU64,
     not_ready: AtomicU64,
+    /// Of those followed, dispatches without a depth ([`flat`]).
+    flat: AtomicU64,
     last_frame: AtomicU64,
     /// Bit 0 opaque surfaces, 1 alpha, 2 water, 3 others.
     layers: AtomicU64,
@@ -598,6 +695,7 @@ static SAID_MISS: Said = Said {
     frames: AtomicU64::new(0),
     water: AtomicU64::new(0),
     not_ready: AtomicU64::new(0),
+    flat: AtomicU64::new(0),
     last_frame: AtomicU64::new(u64::MAX),
     layers: AtomicU64::new(0),
 };
@@ -606,6 +704,8 @@ static SAID_MISS: Said = Said {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum MissNote {
     Ran(u32),
+    /// Ran without a depth ([`flat`]), of that layer.
+    RanFlat(u32),
     Water,
     NotReady,
 }
@@ -619,7 +719,10 @@ pub(crate) fn note_miss(note: MissNote) {
     }
     let s = &SAID_MISS;
     match note {
-        MissNote::Ran(layer) => {
+        MissNote::Ran(layer) | MissNote::RanFlat(layer) => {
+            if matches!(note, MissNote::RanFlat(_)) {
+                s.flat.fetch_add(1, Relaxed);
+            }
             s.ran.fetch_add(1, Relaxed);
             s.layers.fetch_or(1 << layer.min(3), Relaxed);
             let frame = crate::frame::current();
@@ -655,12 +758,13 @@ pub(crate) fn note_miss(note: MissNote) {
     tracing::info!(
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of CS_RayMiss followed (surfaces: {}), each by an estimate along \
-         the reflected direction put in right after it (before CS_ResolveScreenSpace); {} of water or the alpha layer \
+         the reflected direction put in right after it (before CS_ResolveScreenSpace), {} of them without a depth by the light around; {} of water or the alpha layer \
          and {} before a frame's light was kept left as the title had them",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
         if named.is_empty() { "none".to_owned() } else { named.join(", ") },
+        s.flat.swap(0, Relaxed),
         s.water.swap(0, Relaxed),
         s.not_ready.swap(0, Relaxed),
     );
@@ -706,7 +810,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 12];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -716,6 +820,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
+    words[12] = if title_colour() { 1.0f32 } else { 0.0 }.to_bits();
+    words[13] = specular_cap().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -723,7 +829,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     unsafe {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
-        l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
+        l.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
@@ -747,6 +853,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            Role::Miss if views.flat => run(&pass.flat, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
@@ -839,6 +946,54 @@ mod tests {
         }
         // Where the title's light is above the estimate nothing changes.
         assert_eq!(settle(0.8, 0.6, &[1.0, 1.0], true), vec![1.0, 1.0]);
+    }
+
+    const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+    fn luma(c: [f32; 3]) -> f32 {
+        c.iter().zip(LUMA).map(|(c, l)| c * l).sum()
+    }
+
+    /// The raise's last step as the shader has it: the title's light `was`
+    /// bounded by `most` times the estimate `found`, then combined with it.
+    fn raised(found: [f32; 3], was: [f32; 3], most: f32, title_colour: bool) -> [f32; 3] {
+        let top = (luma(found) * most).max(1e-6);
+        let was = was.map(|c| c * (top / luma(was).max(1e-6)).min(1.0));
+        let lit = luma(found);
+        if title_colour || lit <= 1e-6 {
+            [0, 1, 2].map(|i| was[i].max(found[i]))
+        } else {
+            found.map(|c| c * (luma(was) / lit).max(1.0))
+        }
+    }
+
+    /// Hue as the share of each channel.
+    fn hue(c: [f32; 3]) -> [f32; 3] {
+        let sum: f32 = c.iter().sum();
+        c.map(|v| v / sum)
+    }
+
+    /// Purple light the title left (red and blue, little green) on foliage
+    /// whose estimate is green: before, the channels' maxima made it
+    /// magenta; now it keeps the estimate's colour, as bright as the
+    /// title's light within `most`.
+    #[test]
+    fn the_titles_light_lends_its_brightness_not_its_colour() {
+        let found = [0.10f32, 0.16, 0.08];
+        // Brighter than the estimate (luma 0.40 against 0.14), within `most`.
+        let purple = [0.90f32, 0.15, 1.35];
+        let old = raised(found, purple, 4.0, true);
+        assert!(old[0] > old[1] && old[2] > old[1], "before: magenta {old:?}");
+        let new = raised(found, purple, 4.0, false);
+        for (a, b) in hue(new).iter().zip(hue(found)) {
+            assert!((a - b).abs() < 1e-5, "the estimate's colour: {new:?}");
+        }
+        assert!((luma(new) - luma(purple)).abs() < 1e-5, "the title's brightness");
+        // No darker than the estimate, and at most `most` times as bright.
+        assert_eq!(raised(found, [0.0; 3], 4.0, false), found);
+        assert_eq!(raised(found, [0.30, 0.05, 0.45], 4.0, false), found, "dimmer: the estimate");
+        let bright = raised(found, [9.0, 1.0, 9.0], 4.0, false);
+        assert!((luma(bright) - 4.0 * luma(found)).abs() < 1e-5);
     }
 
     /// The passes compile with the system's compiler and the host takes them.

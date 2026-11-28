@@ -187,6 +187,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+        // In the console's standard-bandwidth memory (as the title's calls
+        // mark it): not for card memory the CPU maps (`VICTORY_WC_BAR`).
+        if matches!(flags & 0x380, 0x80 | 0x180) {
+            victory_gpu::title_memory_standard_bandwidth(at as usize, size);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -716,8 +721,11 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
-    tracing::debug!(
+    // Info: a few large calls a run, and their flags say which memory only
+    // the CPU reaches, which the GPU side need not copy.
+    tracing::info!(
         n,
+        mb = size >> 20,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
@@ -1325,7 +1333,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    if (side_by_side() > 1 || scatter_wide() > 1) && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1645,6 +1653,36 @@ fn side_by_side() -> usize {
     }
 }
 
+/// (fox-cut) `VICTORY_SCATTER_WIDE=<threads>` (off unless over 1): the title's
+/// own `XMemMapPhysicalPagesScatter` calls are done by that many threads side
+/// by side even where [`side_by_side`] is 1 (`VICTORY_MAP_THREADS=1`, or
+/// `VICTORY_SOFT_VIEWS=copies`, whose page-mapping copies stay with one thread
+/// and in the books: [`map_aliases`] does not look at this). At scene cuts the
+/// title's one streaming thread spent 4 to 4.7 s of every 5 s in these calls,
+/// a page at a time, 0.3 to 0.45 ms each (runs cutD1, cutAoff: 20,000 unmaps
+/// and 12,000 maps in 15 s of the opening's beach montage), while the models it
+/// streams waited: low-detail stand-ins on screen.
+/// `VICTORY_MAP_SAME_SKIP=1`: see [`change`].
+fn map_same_skip() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_MAP_SAME_SKIP").is_ok_and(|v| v.trim() == "1"));
+    *ON
+}
+
+fn scatter_wide() -> usize {
+    static N: LazyLock<usize> = LazyLock::new(|| {
+        let n = std::env::var("VICTORY_SCATTER_WIDE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(32);
+        if n > 1 && soft_views() & SOFT_POOL != 0 {
+            tracing::warn!("VICTORY_SCATTER_WIDE is not used with the title's views in the books (VICTORY_SOFT_VIEWS=1 or pool)");
+            return 0;
+        }
+        if n > 1 {
+            tracing::info!(threads = n, "the title's scatter mapping calls are done side by side (VICTORY_SCATTER_WIDE)");
+        }
+        n
+    });
+    *N
+}
+
 /// Threads while the title streams fast: they stand in the host's queue side
 /// by side, each for a millisecond or two a page in the world's first seconds.
 const WIDE: usize = 16;
@@ -1753,6 +1791,28 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // VICTORY_MAP_SAME_SKIP=1: a page mapped again at the address that
+    // already shows it changes nothing (the console's mapping over a mapped
+    // range is a plain replace, here of the page by itself), so it costs no
+    // unmap and map of the host (streaming notes 2026-11-28: at cuts each
+    // costs the title's streaming thread about 0.2 ms).
+    if map_same_skip() {
+        let before = ops.len();
+        ops.retain(|op| {
+            let Some(new) = &op.slice else { return true };
+            !matches!(physical.views.get(&op.at), Some((PAGE, old))
+                if Arc::ptr_eq(&old.section, &new.section) && old.index == new.index)
+        });
+        let skipped = (before - ops.len()) as u64;
+        if skipped > 0 {
+            static SKIPPED: AtomicU64 = AtomicU64::new(0);
+            let was = SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+            // At the first and each time the count passes a power of two.
+            if was == 0 || (was + skipped).ilog2() > was.ilog2() {
+                tracing::info!(so_far = was + skipped, "pages mapped again where they already were: left as they are");
+            }
+        }
+    }
     for op in &mut ops {
         let there = physical
             .views
@@ -1822,7 +1882,7 @@ mod pool {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-    use super::{Op, side_by_side};
+    use super::{Op, scatter_wide, side_by_side};
 
     struct Batch {
         ops: Vec<(Op, AtomicBool)>,
@@ -1859,7 +1919,7 @@ mod pool {
         static STARTED: std::sync::Once = std::sync::Once::new();
         let pool = POOL.get_or_init(|| Pool { batches: Mutex::default(), more: Condvar::new() });
         STARTED.call_once(|| {
-            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()))
+            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()).max(super::scatter_wide()))
                 .filter(|i| std::thread::Builder::new().name(format!("mapping {i}")).spawn(|| serve(pool)).is_ok())
                 .count();
             tracing::info!(started, "threads that map pages side by side (VICTORY_MAP_THREADS=1: none)");
@@ -1913,7 +1973,7 @@ mod pool {
         });
         let pool = pool();
         pool.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch.clone());
-        if n > side_by_side() {
+        if n > side_by_side().max(scatter_wide()) {
             pool.more.notify_all();
         } else {
             (1..n).for_each(|_| pool.more.notify_one());

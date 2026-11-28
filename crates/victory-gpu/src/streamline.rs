@@ -289,6 +289,61 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
+/// Since the last frame-rate line: presents frame generation's state was
+/// read for, failed reads, failed presents (its error callback).
+static FG_ASKED: AtomicU64 = AtomicU64::new(0);
+static FG_ASK_FAILED: AtomicU64 = AtomicU64::new(0);
+static FG_PRESENT_ERRORS: AtomicU64 = AtomicU64::new(0);
+/// Frame generation's own estimate of the card memory it takes, MB (asked
+/// at its first present and then every [`VRAM_ESTIMATE_EVERY`] presents).
+static FG_VRAM_MB: AtomicU64 = AtomicU64::new(0);
+const VRAM_ESTIMATE_EVERY: u64 = 600;
+/// The back buffer size frame generation was last switched on for (width << 32 | height).
+static FG_SIZE: AtomicU64 = AtomicU64::new(0);
+/// The last frame-rate line's window, for the stats overlay and the
+/// five-second frame line.
+static FG_WINDOW: Mutex<Option<FgWindow>> = Mutex::new(None);
+
+/// Frame generation over the last frame-rate line's window (about a second).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FgWindow {
+    /// Presents (frames we rendered) per second, all and with frame
+    /// generation on.
+    pub rendered_fps: f64,
+    pub on_fps: f64,
+    /// Frames shown per second, as frame generation reports them
+    /// (`numFramesActuallyPresented`).
+    pub shown_fps: f64,
+    /// Frames shown per present with it on (2 for 2x when it works).
+    pub per_present: f64,
+    /// `sl::DLSSGStatus` (0: ok).
+    pub status: u32,
+    /// Its estimate of the card memory it takes, MB (0: not known yet).
+    pub vram_mb: u64,
+    /// The device and swap chain are Streamline's (frame generation can run).
+    pub running: bool,
+}
+
+/// Frame generation over the last frame-rate line's window; none when it
+/// was not asked for (`VICTORY_FRAMEGEN`).
+pub(crate) fn framegen_window() -> Option<FgWindow> {
+    *lock(&FG_WINDOW)
+}
+
+impl FgWindow {
+    /// The stats overlay's row value, e.g. "2x, 34 fps shown (17 rendered)".
+    pub(crate) fn overlay_text(&self) -> String {
+        let rate = |r: f64| if r < 10.0 { format!("{r:.1}") } else { format!("{r:.0}") };
+        if !self.running {
+            "asked, not running".into()
+        } else if self.on_fps <= 0.0 {
+            format!("waiting ({} rendered)", rate(self.rendered_fps))
+        } else {
+            let status = if self.status != 0 { format!(", status {:#x}", self.status) } else { String::new() };
+            format!("{:.0}x, {} fps shown ({} rendered){status}", self.per_present.round().max(1.0), rate(self.shown_fps), rate(self.rendered_fps))
+        }
+    }
+}
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
@@ -1457,6 +1512,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
+        FG_SIZE.store(u64::from(planes.size[0]) << 32 | u64::from(planes.size[1]), Relaxed);
         // SAFETY: filled options for viewport 0, on the presenting thread.
         let code = unsafe { set_options(&viewport, &options) };
         tracing::info!(frame, on, code, result = abi::result_name(code), "DLSS Frame Generation switched");
@@ -1526,6 +1582,7 @@ pub(crate) fn present_returned(called: Option<std::time::Instant>) {
 unsafe extern "C" fn present_error(error: *const i32) {
     // SAFETY: the error for the call.
     let code = unsafe { error.as_ref() }.copied().unwrap_or(0);
+    FG_PRESENT_ERRORS.fetch_add(1, Relaxed);
     once!(warn, hresult = format_args!("{:#x}", code as u32), "DLSS Frame Generation: a present failed");
 }
 
@@ -1549,9 +1606,37 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let asked = std::time::Instant::now();
-        // SAFETY: a structure to fill, no options (no estimate asked).
-        let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+        // The memory estimate at the first present with it on and every
+        // VRAM_ESTIMATE_EVERY presents after (the options it is on with).
+        let estimate = (FG_ON_ALL.load(Relaxed) % VRAM_ESTIMATE_EVERY == 1).then(|| {
+            let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
+            options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF | abi::DLSSG_REQUEST_VRAM_ESTIMATE;
+            options.num_back_buffers = 2;
+            let size = FG_SIZE.load(Relaxed);
+            (options.color_width, options.color_height) = ((size >> 32) as u32, size as u32);
+            options
+        });
+        // SAFETY: a structure to fill; options (when given) only for the estimate.
+        let code = unsafe { get_state(&viewport, &mut state, estimate.as_ref().map_or(std::ptr::null(), |o| o as *const _)) };
         spent(T_STATE, asked);
+        FG_ASKED.fetch_add(1, Relaxed);
+        if code != 0 {
+            FG_ASK_FAILED.fetch_add(1, Relaxed);
+            once!(warn, "DLSS Frame Generation: slDLSSGGetState: {} ({code})", abi::result_name(code));
+        }
+        if code == 0 && estimate.is_some() {
+            let mb = state.estimated_vram_usage_in_bytes >> 20;
+            let before = FG_VRAM_MB.swap(mb, Relaxed);
+            if before.abs_diff(mb) >= 16 || before == 0 {
+                tracing::info!(
+                    estimated_mb = mb,
+                    min_width_or_height = state.min_width_or_height,
+                    frames_to_generate_max = state.num_frames_to_generate_max,
+                    vsync_support = state.is_vsync_support_available,
+                    "DLSS Frame Generation: its estimate of the card memory it takes"
+                );
+            }
+        }
         if code == 0 {
             FG_SHOWN.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
             FG_SHOWN_ALL.fetch_add(u64::from(state.num_frames_actually_presented), Relaxed);
@@ -1835,7 +1920,7 @@ fn texture(
 }
 
 /// For the frame-rate line.
-pub(crate) fn line(frames: f64) {
+pub(crate) fn line(frames: f64, secs: f64) {
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
@@ -1849,10 +1934,26 @@ pub(crate) fn line(frames: f64) {
         );
     }
     if plan.framegen {
+        let running = FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed);
+        let [asked, ask_failed, errors] = [&FG_ASKED, &FG_ASK_FAILED, &FG_PRESENT_ERRORS].map(|c| c.swap(0, Relaxed));
+        let secs = secs.max(1e-3);
+        let window = FgWindow {
+            rendered_fps: frames / secs,
+            on_fps: on as f64 / secs,
+            shown_fps: shown as f64 / secs,
+            per_present: if on > 0 { shown as f64 / on as f64 } else { 0.0 },
+            status: FG_STATUS.load(Relaxed),
+            vram_mb: FG_VRAM_MB.load(Relaxed),
+            running,
+        };
+        *lock(&FG_WINDOW) = Some(window);
         tracing::info!(
-            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}",
-            FG_STATUS.load(Relaxed),
-            if FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed) { "" } else { "; not running (see above)" }
+            "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it ({:.1} fps shown, {:.1} rendered; status {:#x}; state read {asked}x, {ask_failed} failed; {errors} failed presents; its memory estimate {} MB){}",
+            window.shown_fps,
+            window.rendered_fps,
+            window.status,
+            window.vram_mb,
+            if running { "" } else { "; not running (see above)" }
         );
         // Where the time of a frame goes in Streamline's calls.
         let t: Vec<u64> = TIMES.iter().map(|t| t.swap(0, Relaxed)).collect();

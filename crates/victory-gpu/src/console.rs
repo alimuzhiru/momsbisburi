@@ -14,14 +14,18 @@ pub enum Console {
 
 impl Console {
     /// Title memory in bytes: (GPU-optimal, standard). Series X in the
-    /// advanced configuration; Series S has one range, counted as standard
-    /// (7,776 MiB, the published console-mode figure).
+    /// advanced configuration (the title's MicrosoftGame.config asks for
+    /// it). It was 512 MiB more standard memory than this, and the title
+    /// sizes itself from the figure it is told (asked once at start).
+    /// Series S has
+    /// one range, counted as standard (7,776 MiB, the published
+    /// console-mode figure).
     // shortcut: later system updates gave Series S titles more (amount not
     // published here); the title sizes nothing from this figure
     // (it goes by the device type), so update it if a title does.
     pub const fn title_memory(self) -> (usize, usize) {
         match self {
-            Console::SeriesX => (10 * GIB, 7 * GIB / 2),
+            Console::SeriesX => (10 * GIB, 3 * GIB),
             Console::SeriesS => (0, 7_776 << 20),
         }
     }
@@ -46,5 +50,17 @@ pub fn current() -> Console {
         Console::SeriesS
     } else {
         Console::SeriesX
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn series_x_gives_the_advanced_title_memory() {
+        let (gpu_optimal, standard) = Console::SeriesX.title_memory();
+        assert_eq!(gpu_optimal >> 20, 10_240);
+        assert_eq!((gpu_optimal + standard) >> 20, 13_312);
     }
 }

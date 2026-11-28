@@ -138,6 +138,49 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     Ok(())
 }
 
+/// The title's screen size selection (`cmp byte [settings+0x13c], 0;
+/// cmove rax, r15; cmove rsi, r14`): with the flag clear, the screen size
+/// (0x92d7924, the interface's canvas) is the output size; with it set, the
+/// display size of the settings (3840x2160 on Series X).
+const SCREEN_SIZE_SELECTION: u32 = 0x01de_4118;
+const STOCK_SCREEN_SIZE_SELECTION: [u8; 7] = [0x80, 0x3d, 0xd5, 0xf7, 0xb5, 0x08, 0x00];
+
+/// The interface at the console's proportions on the 1440p output
+/// (`VICTORY_UI_FOLLOWS_OUTPUT=1`). The title draws its interface into a
+/// 3840x2160 target of its own and sizes every element in pixels of a 4K
+/// display; only the canvas it lays them out on follows the output. At
+/// 2560x1440 the canvas shrank and the elements did not, so the HUD,
+/// prompts and subtitles were 1.5 times too big. The screen size is taken
+/// from the display size (3840x2160) instead: the interface is laid out on
+/// the whole 4K target, as on the console, and the title's composite scales
+/// it to the output. The scene, its size and the output are unchanged.
+/// The selection is checked against the stock bytes; nothing is written if
+/// they differ.
+pub(super) fn ui_follows_output(image: &mut PreparedImage) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "the interface size is only known for the retail build {RETAIL_BUILD}"
+    );
+    let at = field::<7>(image, SCREEN_SIZE_SELECTION)?;
+    ensure!(*at == STOCK_SCREEN_SIZE_SELECTION, "unexpected screen size selection");
+    // `test esp, esp` (never zero: the cmoves keep the display size), then a
+    // five-byte nop.
+    *at = [0x85, 0xe4, 0x0f, 0x1f, 0x44, 0x00, 0x00];
+    // Settings' preview viewport goes back to the stock load of the display
+    // size: the canvas it lays out on is the display size again (`prepare`
+    // pointed it at the 1440p SDR mode for the 1440p canvas).
+    let viewport = field::<8>(image, UI_VIEWPORT_LOAD)?;
+    let displacement = (SDR_MODE as i32) - (UI_VIEWPORT_LOAD as i32 + 8);
+    if viewport[4..] == displacement.to_le_bytes() {
+        viewport[4..].copy_from_slice(&[0x10, 0xf0, 0x13, 0x05]);
+    }
+    ensure!(
+        *field::<8>(image, UI_VIEWPORT_LOAD)? == [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05],
+        "unexpected Settings viewport size load"
+    );
+    Ok(())
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
     image
@@ -175,6 +218,22 @@ mod tests {
             // Patched once, the image is no longer the stock one: refused.
             assert!(prepare(&mut image, render_1080p).is_err());
         }
+    }
+
+    /// With the retail executable (as above): the screen size selection keeps
+    /// the display size, and a second patch is refused.
+    #[test]
+    fn patches_the_interface_size() {
+        let Some(path) = std::env::var_os("VICTORY_DISPLAY_PROFILE_TEST_IMAGE") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let mut image = victory_loader::prepare(&bytes).unwrap();
+        prepare(&mut image, false).unwrap();
+        ui_follows_output(&mut image).unwrap();
+        assert_eq!(*field::<7>(&mut image, SCREEN_SIZE_SELECTION).unwrap(), [0x85, 0xe4, 0x0f, 0x1f, 0x44, 0x00, 0x00]);
+        assert_eq!(*field::<8>(&mut image, UI_VIEWPORT_LOAD).unwrap(), [0xc5, 0xfb, 0x10, 0x0d, 0x10, 0xf0, 0x13, 0x05]);
+        assert!(ui_follows_output(&mut image).is_err());
     }
 
     /// With the retail executable (as above): the upscaler path at each
