@@ -122,6 +122,14 @@ pub fn switched(switch: &str) -> Option<bool> {
     ab::pick(switch)
 }
 
+/// With `VICTORY_SUBMIT_CORE` 1 or 3: keeps the chosen cores out of the
+/// process's default processor sets; to be called early, before the title's
+/// threads start.
+#[cfg(windows)]
+pub fn reserve_cores() {
+    cores::reserve_cores();
+}
+
 /// Something that gives the process's allocator's free memory back to the
 /// system, called when the PC's memory runs low (the app's, with mimalloc).
 #[cfg(windows)]
