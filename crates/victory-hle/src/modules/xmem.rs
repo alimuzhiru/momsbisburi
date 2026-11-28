@@ -716,8 +716,12 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         unsafe { count.write(0) };
         return 0;
     }
-    tracing::debug!(
+    // Info: a few large calls a run, and their flags say which memory only
+    // the CPU reaches (XMem class bits: 0x1 CPU, 0x3 graphics; 0x80-0x380
+    // standard or GPU-optimal bandwidth), which the GPU side need not copy.
+    tracing::info!(
         n,
+        mb = size >> 20,
         flags = format_args!("{flags:#x}"),
         "XMemAllocatePhysicalPages"
     );
