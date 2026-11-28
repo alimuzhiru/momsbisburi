@@ -443,11 +443,13 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
-        let clocks = crate::host::prep::on().then(|| (Instant::now(), thread_cycles()));
+        let clocks = (crate::host::prep::on() || crate::waits::on()).then(|| (Instant::now(), thread_cycles()));
         entry.what.go(forced);
         if let Some((began, cycles)) = clocks {
-            SERVE[SERVE_BUSY].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-            SERVE[SERVE_CYCLES].fetch_add(thread_cycles().saturating_sub(cycles), Relaxed);
+            let (ns, ran) = (began.elapsed().as_nanos() as u64, thread_cycles().saturating_sub(cycles));
+            SERVE[SERVE_BUSY].fetch_add(ns, Relaxed);
+            SERVE[SERVE_CYCLES].fetch_add(ran, Relaxed);
+            crate::waits::worked(ns, ran);
         }
         {
             let mut state = self.lock();
@@ -838,6 +840,8 @@ fn started() -> bool {
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_submitting_thread("victory-submit");
             OURS.set(true);
+            // (`VICTORY_SUBMIT_WAITS=1`: this thread's waits are counted.)
+            crate::waits::mark();
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
                 // Nothing would ever be sent again, and the title's thread

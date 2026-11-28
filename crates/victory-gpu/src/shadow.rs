@@ -1657,6 +1657,7 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    let _others = crate::waits::begin(crate::waits::WIDE_HELPERS);
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
@@ -2213,6 +2214,37 @@ fn is_write_combined(start: u64, len: u64) -> bool {
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+/// Whether a copy in the card's memory whose shader writes [`wc_no_back`]
+/// leaves on the card sends up, from its first such write on, only the
+/// dwords the title changed ([`Shadow::keep_stores`], as `send_changed` does
+/// for one copy) and no longer whole 64 KiB pages (`VICTORY_WC_KEEP_STORES=1`;
+/// off by default).
+///
+/// Why: the copy-back of a write-combined copy is not for the title's CPU,
+/// which never reads write-combined memory (the GDK's rule: written by the
+/// CPU, read by the GPU; results the CPU reads go to cacheable memory), but
+/// for the next refresh: with whole pages sent up, title memory has to hold
+/// what shaders wrote or the page goes up with older bytes over it. That is
+/// what made the picture dark with every size left on the card (runs
+/// xd-wcnoback, rambar1: a small result such as exposure in a page the CPU
+/// writes each frame) and why `VICTORY_WC_NO_BACK_MIN_KB` keeps copies under
+/// 1 MiB coming back. The CPU's side of a two-sided copy is what was last
+/// sent; compared with title memory dword by dword, only the title's own
+/// changes go up and the shaders' bytes stay, the way the mirror keeps them
+/// in card memory the CPU maps (`VICTORY_BAR_MIRROR`). With it the smaller
+/// copies can be left on the card too (`VICTORY_WC_NO_BACK_MIN_KB=0`): no
+/// compare, fetch or merge for them, and their ranges do not hold the
+/// submitting thread's refreshes under flights' writes.
+///
+/// What it cannot know, as the mirror: the title writing a dword with the
+/// value it wrote before, over a value a shader made since, is not sent.
+/// And another host copy of the same bytes (a texture placed in
+/// write-combined memory) still does not see what shaders wrote there.
+fn wc_keep_stores() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WC_KEEP_STORES"))
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
@@ -3392,10 +3424,20 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            crate::waits::declared(crate::waits::BACK_LEFT, len.min(self.left(address)));
+            // From here on its refreshes send only the dwords the title
+            // changed, not whole pages over what the shaders left there.
+            if self.card.is_some() && wc_keep_stores() {
+                self.keep_stores();
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if crate::waits::on() {
+            let kind = if self.write_combined() { crate::waits::BACK_WC } else { crate::waits::BACK_CACHED };
+            crate::waits::declared(kind, len);
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
