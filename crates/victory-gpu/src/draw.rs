@@ -560,6 +560,8 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// The structure builder's runs (`VICTORY_BVH_REFIT_EVERY`).
+    refit: crate::refit::Throttle,
 }
 
 impl Drop for State {
@@ -1865,6 +1867,7 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.refit.bind(list, crate::pipeline::is_builder(self.pipeline as This));
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
@@ -3766,8 +3769,17 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        // A run of the builder's that repeats may be left out
+        // (`crate::refit`).
+        let predicated = crate::refit::every() > 1 && crate::pipeline::is_builder(self.pipeline as This) && {
+            let (key, must) = self.refit_key(threads);
+            self.refit.dispatch(list, key, must)
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        if predicated {
+            crate::refit::Throttle::after(list);
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3777,6 +3789,32 @@ impl State {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
         }
+    }
+
+    /// A dispatch of the structure builder's (title counts `threads`): its key
+    /// for `crate::refit`, and whether it must run (the builder's program of
+    /// a structure's size, as `crate::memory` knows it, whose result the
+    /// title reads).
+    fn refit_key(&self, threads: [u32; 3]) -> (u64, bool) {
+        let roots = self.roots_ref(true);
+        let (mut words, mut views, mut constants) = (Vec::new(), Vec::new(), Vec::new());
+        for root in roots {
+            match root {
+                Root::None => words.push(0),
+                Root::Table(t) => words.extend([1, *t]),
+                Root::View(v) => {
+                    words.extend([2, *v]);
+                    views.push(*v);
+                }
+                Root::Constants(c) => {
+                    words.extend([3, c.len() as u64]);
+                    words.extend(c.iter().map(|&c| u64::from(c)));
+                    constants.extend_from_slice(c);
+                }
+            }
+        }
+        let size = threads == [1, 1, 1] && matches!(constants.as_slice(), [_, hi, 1..=3, ..] if (1..0x20).contains(hi));
+        (crate::refit::key(self.pipeline, threads, self.heaps, &words, &views), size)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`

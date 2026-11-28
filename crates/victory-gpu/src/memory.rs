@@ -106,6 +106,63 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// `VICTORY_BVH_FAULTS=<a frame>[,<in all>[,<ahead>]]` (off: 128 and 2,048,
+/// none ahead): how many pages are taken from the faults ([`FAULTS`],
+/// [`FAULTS_ALL`]; "in all" left out is [`MOST`]), and how many pages after
+/// each that are the title's come with it. With the builder on, run
+/// ct-bvh-a had taken its 2,048 twenty seconds in; from then on the 100 to
+/// 500 pages a frame that shaders found without a copy (streamed
+/// structures, built ones bigger than [`BUILT`]) stayed so for the rest of
+/// the run, and the structures with them. The pages held stay under
+/// [`MOST`] whatever this says.
+fn faults_taken() -> (usize, usize, u64) {
+    static AT: std::sync::OnceLock<(usize, usize, u64)> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let v = std::env::var("VICTORY_BVH_FAULTS").unwrap_or_default();
+        let mut parts = v.split(',').map(|p| p.trim().parse::<u64>().ok());
+        let frame = parts.next().flatten().map_or(FAULTS, |n| n as usize);
+        let all = parts.next().flatten().map_or(if v.is_empty() { FAULTS_ALL } else { MOST }, |n| n as usize);
+        let ahead = parts.next().flatten().unwrap_or(0).min(64);
+        if !v.is_empty() {
+            tracing::info!(frame, all, ahead, "title memory by address: pages taken from the faults (VICTORY_BVH_FAULTS)");
+        }
+        (frame, all, ahead)
+    })
+}
+
+/// `VICTORY_BVH_CARD_OWNED=1` (off): an arena's pages belong to the card.
+/// What the host takes from title memory goes straight into the CPU side
+/// of the arena's copy and is sent up as it is taken (the dwords that
+/// changed), and no submission asks the write watch about the arenas or
+/// compares them: there is no memory of ours behind them any more, only
+/// address space. Before, every list that came to by-address memory had all
+/// arenas refreshed (22 of 64 MiB in run ct-bvh-a: 1.4 GB asked about at
+/// every submission; asking the write watch went from 4.5 to 21-25 ms a
+/// frame, the lists' refreshes from 10 to 15-21), and each arena page was
+/// kept three times (ours, the CPU side, the card's: 30.4 GB at the peak
+/// against 25.7 without the builder). Nothing the title reads comes from an
+/// arena (what comes back is of title buffers, [`BACK`]), so nothing
+/// changes for it.
+fn card_owned() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_CARD_OWNED").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("title memory by address: the arenas' pages belong to the card (VICTORY_BVH_CARD_OWNED)");
+        }
+        on
+    })
+}
+
+/// Address space for an arena of [`card_owned`]: reserved, never committed,
+/// so that nothing reads or writes it (it only names the arena's pages).
+fn address_space(len: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+    // SAFETY: a fresh reservation.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    (at != 0).then_some(at)
+}
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -394,10 +451,22 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let owned = card_owned();
+        let at = if owned { address_space(ARENA as usize) } else { crate::upload::reserve(ARENA as usize) };
+        let Some(at) = at else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
+            return false;
+        };
+        if owned {
+            // Its CPU side may be a buffer used before, and so may the
+            // card's: zeros on both, as a fresh arena of ours reads.
+            // SAFETY: the mapping of the CPU side, all of it; no list has it.
+            unsafe { std::ptr::write_bytes(shadow.card_data().cast_mut(), 0, ARENA as usize) };
+            shadow.resend(0, ARENA as usize);
+        }
+        let Some(n) = self.number(shadow) else {
             return false;
         };
         self.arenas.push((n, at));
@@ -411,6 +480,18 @@ impl Memory {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+    }
+
+    /// Where the CPU keeps the bytes of an arena's page at `at` (in the arena
+    /// that is `copy`): in the arena's memory, or with [`card_owned`] in the
+    /// CPU side of its copy, which goes to the card as it is written.
+    fn side(&self, copy: usize, at: usize) -> usize {
+        if card_owned() {
+            let shadow = &self.copies[copy];
+            shadow.card_data() as usize + (at - shadow.span().0 as usize)
+        } else {
+            at
+        }
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -531,16 +612,29 @@ impl Memory {
                 continue;
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
-            let base = held.at - shadow.span().0 as usize;
+            let (copy, at) = (held.copy, held.at);
+            let side = self.side(copy, at);
+            let shadow = &self.copies[copy];
+            let base = at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
+            let mut runs = Vec::new();
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
-                // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                // SAFETY: a page of an arena of ours (or of its copy's CPU
+                // side), under the mutex.
+                let ours = unsafe { std::slice::from_raw_parts_mut((side + piece) as *mut u8, PIECE) };
+                runs.clear();
+                self.stats.changed += merge(&title, ours, never, &mut runs) as u64 * 4;
+                // Only the dwords that changed: the card's side holds what
+                // the builder made of the others. (A page taken the first
+                // time goes up whole below.)
+                if card_owned() && !never {
+                    for &(a, b) in &runs {
+                        shadow.resend(base + piece + a, base + piece + b);
+                    }
+                }
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -639,6 +733,7 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
+        let side = self.side(held.copy, held.at);
         let shadow = &self.copies[held.copy];
         let base = held.at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
@@ -646,11 +741,23 @@ impl Memory {
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
-            // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+            // SAFETY: a page of an arena of ours (or of its copy's CPU
+            // side), under the mutex.
+            let ours = unsafe { std::slice::from_raw_parts_mut((side + at) as *mut u8, n) };
             if *ours != title[..n] {
-                ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                if !card_owned() {
+                    ours.copy_from_slice(&title[..n]);
+                    crate::watch::wrote(held.at + at, n);
+                } else if whole {
+                    ours.copy_from_slice(&title[..n]);
+                } else {
+                    // Only the dwords that changed, as [`Memory::bring`].
+                    let mut runs = Vec::new();
+                    changed_runs(&title[..n], ours, &mut runs);
+                    for (a, b) in runs {
+                        shadow.resend(base + at + a, base + at + b);
+                    }
+                }
             }
             at += n;
         }
@@ -678,12 +785,20 @@ impl Memory {
             return;
         }
         pages.sort_unstable();
+        let (most, all, ahead) = faults_taken();
         let mut made = 0;
         for &page in &pages {
-            if made < FAULTS && self.faulted < FAULTS_ALL && self.copy_of(page).is_none() && self.map(page) {
+            if made < most && self.faulted < all && self.copy_of(page).is_none() && self.map(page) {
                 made += 1;
                 self.faulted += 1;
-                self.bring(page, page + 1);
+                // The pages after it that are the title's too: a structure
+                // is read page after page, a frame lost for each.
+                let mut end = page + 1;
+                while end <= page + ahead && made < most && (self.copy_of(end).is_some() || self.map(end)) {
+                    made += 1;
+                    end += 1;
+                }
+                self.bring(page, end);
             }
         }
         self.stats.faults += pages.len() as u64;
@@ -750,7 +865,12 @@ impl Memory {
     fn bring_up(&self, list: &HostList) {
         let (start, len) = self.directory.1.span();
         self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
+        let owned = card_owned();
+        for (n, shadow) in self.copies.iter().enumerate() {
+            // (An arena of the card's goes up as it is written.)
+            if owned && self.arenas.iter().any(|a| a.0 == n) {
+                continue;
+            }
             let (start, len) = shadow.span();
             shadow.refresh(list, start, len);
         }
@@ -873,8 +993,9 @@ fn packed_len(header: u64) -> Option<u64> {
 }
 
 /// Puts what `title` holds into `ours` (what was last taken): the dwords that
-/// differ. How many.
-fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
+/// differ, their runs into `runs` (bytes into the piece; not when `never`).
+/// How many.
+fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool, runs: &mut Vec<(usize, usize)>) -> usize {
     if never {
         ours.copy_from_slice(title);
         return PIECE / 4;
@@ -882,11 +1003,23 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     if ours == title {
         return 0;
     }
+    changed_runs(title, ours, runs)
+}
+
+/// The dwords of `title` that differ from `ours` go into `ours` (a tail of
+/// fewer than four bytes as one), their runs into `runs` (bytes into them,
+/// those that touch as one). How many.
+fn changed_runs(title: &[u8], ours: &mut [u8], runs: &mut Vec<(usize, usize)>) -> usize {
     let mut changed = 0;
-    for (t, o) in title.chunks_exact(4).zip(ours.chunks_exact_mut(4)) {
+    for (i, (t, o)) in title.chunks(4).zip(ours.chunks_mut(4)).enumerate() {
         if t != o {
             o.copy_from_slice(t);
             changed += 1;
+            let (a, b) = (i * 4, i * 4 + t.len());
+            match runs.last_mut() {
+                Some(last) if last.1 == a => last.1 = b,
+                _ => runs.push((a, b)),
+            }
         }
     }
     changed
@@ -1355,12 +1488,17 @@ mod tests {
     fn a_piece_takes_what_changed() {
         let mut title = [7u8; PIECE];
         let mut ours = vec![0u8; PIECE];
-        assert_eq!(merge(&title, &mut ours, true), PIECE / 4);
+        let mut runs = Vec::new();
+        assert_eq!(merge(&title, &mut ours, true, &mut runs), PIECE / 4);
         assert_eq!(ours, title);
-        assert_eq!(merge(&title, &mut ours, false), 0);
-        // A dword of it.
+        assert_eq!(merge(&title, &mut ours, false, &mut runs), 0);
+        // A dword of it, the next one, and one further on: two runs, the
+        // bytes between them not.
         title[41] = 8;
-        assert_eq!(merge(&title, &mut ours, false), 1);
+        title[44] = 8;
+        title[1000] = 9;
+        assert_eq!(merge(&title, &mut ours, false, &mut runs), 3);
+        assert_eq!(runs, [(40, 48), (1000, 1004)]);
         assert_eq!(ours, title);
     }
 
