@@ -49,6 +49,8 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 | r9-A-off | quality -SeriesS | VICTORY_PRELUDE_BESIDE = '0' | 20 / **28** / 29.5 | 35.8 | 26 | 9.3 | foxhound-20261128-052535.log |
 | r10-B | quality -SeriesS | — | 20.9 / **26.6** / 27.7 | 37.5 | 27.9 | 8.9 | foxhound-20261128-053908.log |
 | r10-B2 | quality -SeriesS | — | 19 / **28.2** / 29.5 | 35.4 | 25.4 | 7.3 | foxhound-20261128-054750.log |
+| sc1 | quality -SeriesS | VICTORY_SUBMIT_CORE = '1' | 20.7 / **26.8** / 28.6 | 37.3 | 26.8 | 22.8 | foxhound-20261128-060149.log |
+| sc2 | quality -SeriesS | VICTORY_SUBMIT_CORE = '2' | 19.8 / **27.8** / 29.6 | 36 | 26.1 | 7.9 | foxhound-20261128-061025.log |
 
 ## Decisions and notes
 
@@ -83,3 +85,6 @@ a sparser sampling, so compare dark cells only between runs of the same night se
 - Round 8 (VICTORY_SEND_BESIDE: card-copy sends taken out on their own thread; step lists sized once) on Series S quality: 28.7 fps median, p90 29.5, worked 33.7 ms, frame 35.2 ms (from 27.7 / 34.8 / 36.2); taken out 3.1 -> 0.4 ms; torn pieces 6.9 (normal).
 - Round 9 (VICTORY_PRELUDE_BESIDE: preludes' D3D12 calls on their own thread): B 28.2 fps / worked 33.9 vs A (=0) 28.0 / 34.5 -> marginal, kept on; dark cells equal (9.2 / 9.3).
 - Round 10 (taken lists boxed, merges wait awake): 26.6 fps in one run, 28.2 / worked 34.0 in a repeat -> neutral (run-to-run spread up to ~1.5 fps); kept.
+- VICTORY_SUBMIT_CORE=1 (submit thread alone on physical P-core 14, title kept off): 26.8 fps, worked 35.5 ms, dark cells 22.8 -> worse.
+- VICTORY_SUBMIT_CORE=2 (only our threads keep off the core): 27.8 fps, worked 34.4 -> neutral. Hyperthread sharing is not the limit; switch stays off.
+- End of night: best settings = current launcher defaults + -SeriesS -Dlss quality: ~28.2-28.7 fps median, p10 ~20-21, frame ~35.2-35.4 ms, submitting thread ~33.7-34 ms. Series X + DLSS performance on the same code: 25.2 fps. Remaining ~2 ms per frame needs deeper changes (stale-under-flights merge ~3 ms, forced refreshes ~2.3 ms, prelude planning ~0.6 ms).
