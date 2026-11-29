@@ -48,7 +48,42 @@ pub(crate) struct Pending {
     scene_input: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Its draws and dispatches run every so many frames ([`every`]; 1: all).
+    every: u64,
 }
+
+/// `VICTORY_EVERY=<16 hex digits>:<n>[,..]` (off): the draws and dispatches of
+/// pipelines with that shader run in one frame of every `n`, and are left
+/// out in the others (what they wrote last stays). For the ray-tracing passes
+/// that cost most at native resolution (timing run rtgx-h-timing-a, Series X,
+/// house, of 75 ms of card time a frame): the screen probes' ray trace
+/// (`CS_ScreenProbes_TraceRays_RayBinning_BVH_Mixed`, f22a76fcb967ee59) 15 ms
+/// with frames up to 175, the visibility buffer's (`CS_RaytraceVBuffer_RayBinning`,
+/// 6d7fe7745ab9c6d8) 6.3. The passes after them read what is there: last
+/// trace's results, as the title's own temporal filters already blend.
+fn every(shaders: &[Arc<Shader>]) -> u64 {
+    static LIST: OnceLock<Vec<(String, u64)>> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        let list: Vec<(String, u64)> = std::env::var("VICTORY_EVERY")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|e| {
+                let (h, n) = e.trim().split_once(':')?;
+                let h = h.trim().to_ascii_lowercase();
+                let n = n.trim().parse::<u64>().ok()?;
+                (h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) && n > 1).then_some((h, n))
+            })
+            .collect();
+        if !list.is_empty() {
+            tracing::info!(?list, "pipelines that run every so many frames (VICTORY_EVERY)");
+        }
+        list
+    });
+    shaders.iter().find_map(|s| list.iter().find(|(h, _)| *h == s.hash).map(|e| e.1)).unwrap_or(1)
+}
+
+/// Draws and dispatches left out by [`every`] since the start.
+static EVERY_OUT: AtomicU64 = AtomicU64::new(0);
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
     shaders
@@ -140,10 +175,12 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let every = every(&shaders);
         Pending {
             screen,
             scene_input,
             left_out,
+            every,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -307,6 +344,13 @@ pub(crate) fn waiting() -> u64 {
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if p.every > 1 && !crate::frame::current().is_multiple_of(p.every) {
+        let n = EVERY_OUT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_power_of_two() {
+            tracing::info!(n, every = p.every, "draws and dispatches left out in this frame (VICTORY_EVERY), since the start");
+        }
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
