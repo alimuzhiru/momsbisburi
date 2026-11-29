@@ -3893,11 +3893,41 @@ impl State {
             let desc = unsafe { host.GetDesc() };
             Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
+        // The alpha layer's sky-probe fallback (VICTORY_REFL_ALPHA_FALLBACK=1):
+        // its rays' image takes the light around, as the miss program's
+        // without a depth does.
+        if role == Role::AlphaFallback {
+            let image = entry(ResourceType::Uav, crate::ambient::ALPHA_FALLBACK_LIGHT).or_else(|| {
+                t.used
+                    .iter()
+                    .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                    .filter_map(|u| entry(ResourceType::Uav, (u.slot, u.table_offset_dwords)))
+                    .find(|(d, _)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26)
+            });
+            let Some((of, image)) = image.filter(|(d, _)| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Format.0 == 26
+            }) else {
+                once!("alpha layer's reflections: the sky-probe fallback's image was not found");
+                return false;
+            };
+            let ran = crate::ambient::after(list, Role::Miss, &Views {
+                image,
+                depth: image,
+                size: [of.Width as u32, of.Height],
+                slices: 1,
+                depth_size: [of.Width as u32 * 2, of.Height * 2],
+                flat: true,
+            });
+            if ran {
+                crate::ambient::note_miss(MissNote::RanFlat(crate::ambient::MISS_ALPHA));
+            }
+            return ran;
+        }
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
-            Role::Miss => MISS_LIGHT,
+            Role::Miss | Role::AlphaFallback => MISS_LIGHT,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4005,7 +4035,7 @@ impl State {
                         })
                 })
             }),
-            Role::Radiance | Role::Air => image,
+            Role::Radiance | Role::Air | Role::AlphaFallback => image,
         };
         // The miss program's indoor variant holds no depth of the picture
         // (a 1x1 texture at its usual place): its reflections take the

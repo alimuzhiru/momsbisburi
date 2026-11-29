@@ -113,6 +113,13 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                 };
                 found_here += 1;
                 t.containers += 1;
+                // `VICTORY_DISASM_NAME=<text>`: only containers whose bytes
+                // hold that text (a program's name) are listed.
+                if let Ok(want) = std::env::var("VICTORY_DISASM_NAME")
+                    && !bytes.windows(want.len()).any(|w| w == want.as_bytes())
+                {
+                    continue;
+                }
                 let dxil = container.part(FourCC::DXIL).or(container.part(FourCC::ACCC));
                 t.with_dxil_part += usize::from(dxil.is_some());
                 let program = dxil.and_then(|p| DxilProgram::parse(p.data).ok());

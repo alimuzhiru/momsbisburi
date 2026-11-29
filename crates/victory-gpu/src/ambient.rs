@@ -77,7 +77,31 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Gives the reflection rays of the alpha layer (eyes, glasses, glass)
+    /// the sky probe's light (`CS_DeferredFallbacksAlpha_SkyProbe`), with
+    /// `VICTORY_REFL_ALPHA_FALLBACK=1` ([`alpha_fallback`]).
+    AlphaFallback,
 }
+
+/// `VICTORY_REFL_ALPHA_FALLBACK=1` (off by default; needs
+/// `VICTORY_AMBIENT_SPECULAR`): the alpha layer's reflections take the light
+/// around (`flat_light`) after the title's sky-probe fallback for them.
+///
+/// Without ray-tracing structures every reflection ray misses. In the cabin
+/// (capture refl-cap1, frame 2600) the opaque layer's rays go to `CS_RayMiss`
+/// (which the stand-in follows), but the alpha layer's go to
+/// `CS_DeferredFallbacksAlpha_SkyProbe`, which no stand-in followed: its
+/// image (640x360 R11G11B10, root table 1 at 48) held the sky probe's light,
+/// up to 590 against at most 20 for anything seen in the room. The eyes,
+/// whose reflections are of the alpha layer, glowed white whatever the
+/// stand-in's settings (user tests 2026-11-29).
+pub(crate) fn alpha_fallback() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFL_ALPHA_FALLBACK").is_some_and(|v| v == "1"))
+}
+
+/// Where the alpha layer's sky-probe fallback writes its rays' light.
+pub(crate) const ALPHA_FALLBACK_LIGHT: (u8, u32) = (1, 48);
 
 /// The program's part in this, by its name in the container.
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
@@ -90,6 +114,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if alpha_fallback() && has(b"CS_DeferredFallbacksAlpha_SkyProbe") {
+        Some(Role::AlphaFallback)
     } else {
         None
     }
@@ -180,6 +206,30 @@ fn specular_cap() -> f32 {
     })
 }
 
+/// `VICTORY_REFL_SKY_CAP=<x>` (unset or 0: off): reflections of the opaque
+/// layer whose point the stand-in cannot place (its depth is far) keep the
+/// title's sky light only up to `x` times the room's slow mean.
+///
+/// Without ray-tracing structures every reflection ray misses and
+/// `CS_RayMiss` gives it the sky's light (10 to 280 in the cabin, against at
+/// most 20-60 for anything seen in the room, refl-cap1/refl-cap2). The
+/// stand-in that should replace it reads the depth at its usual place
+/// (`MISS_DEPTH`), which in the cabin is the water's depth (written by
+/// `PS_RasterizeWaterIndirectHW_*` and `PS_draw_screen_space`): far
+/// everywhere but on water, so `reflect_light` left every texel as the
+/// title had it and the floors, counters, TV, toaster and eyes reflected
+/// the sky (white frost and sparkles through the title's denoiser).
+fn sky_cap() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_REFL_SKY_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 fn specular() -> Option<Specular> {
     static SET: OnceLock<Option<Specular>> = OnceLock::new();
     *SET.get_or_init(|| parse_specular(&std::env::var("VICTORY_AMBIENT_SPECULAR").unwrap_or_default()))
@@ -257,7 +307,7 @@ fn title_colour() -> bool {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -267,7 +317,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float title_colour; float reflect_cap;
+    float title_colour; float reflect_cap; float sky_cap;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -407,8 +457,21 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
     float3 c = seen(p, size);
-    // Nothing is reflected by the sky.
-    if (c.z >= 999.0) return;
+    // Nothing is reflected by the sky. Where the depth read is far
+    // everywhere (the place the stand-in reads holds the water's depth:
+    // indoors all of it is far), VICTORY_REFL_SKY_CAP bounds the title's
+    // sky light instead: no brighter than `sky_cap` times the room's slow
+    // mean, so a room's floors and eyes do not reflect the sky at full
+    // strength (the frost and glowing eyes in the cabin, refl-cap2).
+    if (c.z >= 999.0) {
+        if (sky_cap <= 0.0) return;
+        float3 sky = reflected[at.xy];
+        sky = any(isnan(sky)) || any(isinf(sky)) ? 0.0 : max(sky, 0.0);
+        float most_sky = sky_cap * dot(cells[CELLS].rgb, LUMA);
+        float has_sky = dot(sky, LUMA);
+        if (has_sky > most_sky) reflected[at.xy] = sky * (most_sky / max(has_sky, 1e-6));
+        return;
+    }
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
@@ -810,7 +873,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 14];
+    let mut words = [0u32; 15];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -822,6 +885,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = if title_colour() { 1.0f32 } else { 0.0 }.to_bits();
     words[13] = specular_cap().to_bits();
+    words[14] = sky_cap().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -853,6 +917,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            // (The alpha layer's fallback is passed here as Role::Miss.)
+            Role::AlphaFallback => {}
             Role::Miss if views.flat => run(&pass.flat, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse

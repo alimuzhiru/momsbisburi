@@ -462,6 +462,23 @@ fn dump_one(
             };
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
+        // `VICTORY_DUMP_RAW=1`: the texels as they are too (every channel,
+        // alpha included), as `<name>.raw`: a 16-byte header (width,
+        // height, row pitch, format; u32 little-endian) and the rows.
+        if crate::switch::on("VICTORY_DUMP_RAW")
+            && let Some(dir) = folder()
+        {
+            let name = format!(
+                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}.raw",
+                d.Width, d.Height, d.Format.0
+            );
+            let mut bytes = Vec::with_capacity(16 + rows.len());
+            for v in [f.Width, f.Height, f.RowPitch, f.Format.0 as u32] {
+                bytes.extend(v.to_le_bytes());
+            }
+            bytes.extend_from_slice(rows);
+            let _ = std::fs::write(dir.join(name), bytes);
+        }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
             let name = format!(
                 "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
