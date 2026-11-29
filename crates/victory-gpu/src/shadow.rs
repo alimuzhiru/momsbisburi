@@ -104,6 +104,9 @@ pub(crate) struct Shadow {
     /// ([`by_address_on_card`]); and 4: the side shaders read is in the
     /// PC's memory.
     by_address: u8,
+    /// Of [`by_address_twinless`]: `data` is a reservation of ours (released
+    /// with the copy), committed piece by piece by `crate::memory`.
+    twinless: bool,
     /// Of a copy in card memory the CPU maps, with [`bar_mirror`]: what our
     /// refreshes last wrote into it.
     mirror: Option<Mirror>,
@@ -120,8 +123,11 @@ pub(crate) struct Shadow {
 struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    /// the card's side before the next submission. None for an arena whose
+    /// CPU side is plain memory of ours, committed piece by piece
+    /// ([`by_address_twinless`]): its sends always go through a submission's
+    /// own memory (`host::send`), never straight out of the CPU side.
+    staging: Option<ID3D12Resource>,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -2900,6 +2906,12 @@ impl Drop for Shadow {
         if self.by_address != 0 {
             BY_ADDRESS_BYTES[usize::from(self.by_address & 4 != 0)].fetch_sub(self.len, Ordering::Relaxed);
         }
+        if self.twinless {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: our reservation (`reserve_twin`), which nothing reads
+            // once the copy is gone.
+            unsafe { VirtualFree(self.data.cast(), 0, MEM_RELEASE) };
+        }
         if let Some(card) = &mut self.card {
             if window && self.by_address & 2 != 0 {
                 // (Counted apart, `by_address`.)
@@ -3402,6 +3414,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             by_address: 0,
+            twinless: false,
             mirror: None,
             place: None,
         }
@@ -4724,7 +4737,7 @@ impl Shadow {
     pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.as_ref()?, before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -4956,7 +4969,7 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: Some(none()),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5173,7 +5186,7 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: Some(buffer),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
@@ -5624,7 +5637,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
-                    staging: buffer,
+                    staging: Some(buffer),
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
@@ -5819,6 +5832,20 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_with(start, len, false).map(|(shadow, _)| shadow)
+}
+
+/// [`by_address`] for an arena whose pages belong to the card
+/// (`crate::memory`, `VICTORY_BVH_SPARSE_TWIN`): if the side shaders read
+/// is a fresh buffer on the card (zeros), the CPU's side is not a buffer the
+/// card can read but address space of ours, `len` bytes reserved and
+/// nothing committed; the caller commits the pieces it writes and sends up
+/// only from those. Whether it is so (else: as [`by_address`]).
+pub(crate) fn by_address_twinless(start: u64, len: u64) -> Option<(Arc<Shadow>, bool)> {
+    by_address_with(start, len, true)
+}
+
+fn by_address_with(start: u64, len: u64, twinless: bool) -> Option<(Arc<Shadow>, bool)> {
     let _census = crate::vram::tag_outer(crate::vram::Kind::ByAddress);
     let host = host()?;
     if !cards() || !host.card_ready() {
@@ -5836,11 +5863,21 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         mb.unwrap_or(4096) << 20
     });
     let room = apart || host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
-    let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
         None
+    };
+    // (A buffer of the card's own is made fresh, so it holds zeros; one in
+    // the PC's memory may be one used before, and is zeroed through its CPU
+    // side, which it then needs.)
+    let reserved = if twinless && on_card.is_some() { reserve_twin(len as usize) } else { None };
+    let (staging, data) = match reserved {
+        Some(at) => (None, at as *mut u8),
+        None => {
+            let (staging, data) = host.shared_buffer(len)?;
+            (Some(staging), data)
+        }
     };
     let carded_now = on_card.is_some();
     let buffer = match on_card {
@@ -5866,7 +5903,9 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
             );
         }
     }
-    crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    if let Some(staging) = &staging {
+        crate::host::name(staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
+    }
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes; with
     // `VICTORY_BVH_ON_CARD` apart from them, so that 3 GB of arenas do not
@@ -5879,6 +5918,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.by_address = (if apart { 2 } else { 1 }) | if carded_now { 0 } else { 4 };
+    shadow.twinless = reserved.is_some();
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -5891,7 +5931,26 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let shadow = Arc::new(shadow);
     carded(&shadow);
-    Some(shadow)
+    Some((shadow, reserved.is_some()))
+}
+
+/// `len` bytes of address space for a CPU side of [`by_address_twinless`]:
+/// reserved, nothing committed.
+pub(crate) fn reserve_twin(len: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: a fresh reservation.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_READWRITE) } as usize;
+    (at != 0).then_some(at)
+}
+
+/// Commits `len` bytes at `at`, inside a CPU side of
+/// [`by_address_twinless`] (whole OS pages): they read zeros the first time.
+/// Whether they are committed.
+pub(crate) fn commit_twin(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: inside a reservation of ours; committing what is committed
+    // already keeps its bytes.
+    !unsafe { VirtualAlloc(at as *const std::ffi::c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
 }
 
 /// Whether the copies of title memory found by address ([`by_address`]:
@@ -6015,7 +6074,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging: Some(buffer),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),

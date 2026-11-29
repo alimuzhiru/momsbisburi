@@ -155,6 +155,64 @@ fn card_owned() -> bool {
     })
 }
 
+/// `VICTORY_BVH_SPARSE_TWIN=1` (off; needs [`card_owned`]): an arena's CPU
+/// side holds only the 4 KiB pieces where title memory had other bytes than
+/// zeros. Before, each arena had a 64 MiB buffer in the PC's memory the card
+/// can read beside its 64 MiB on the card, for the rest of the run: run
+/// ng-rt-soak-a (Series S house, 15 min) held 28 arenas, 1.8 GB on the card
+/// and 1.8 GB more of the PC's memory, counted as private and as memory
+/// shared with the card. The CPU side is only the reference of what was last
+/// taken (so that only the dwords the title changed go up) and the source of
+/// the sends, which go through a submission's own memory anyway
+/// (`host::send`). So it is address space of ours, a piece committed the
+/// first time title memory has a byte other than zero there; a piece never
+/// committed stands for zeros on both sides (the card side is a fresh buffer,
+/// all zeros, and nothing reaches an arena's place before it is held). A
+/// place given back and held again is zeroed and sent up whole, as a fresh
+/// arena was. Not done (as before) when the card side could not be made on
+/// the card, or the sends do not all go through a submission's own memory.
+fn sparse_twin() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_BVH_SPARSE_TWIN").is_some_and(|v| v == "1");
+        let on = asked && card_owned() && crate::host::sends_from_own_memory();
+        if on {
+            tracing::info!("title memory by address: arenas keep on the CPU's side only the pieces title memory filled (VICTORY_BVH_SPARSE_TWIN)");
+        } else if asked {
+            tracing::warn!("VICTORY_BVH_SPARSE_TWIN needs VICTORY_BVH_CARD_OWNED=1, VICTORY_SEND_OWN on and VICTORY_UPCOPY_CHECK off; off");
+        }
+        on
+    })
+}
+
+/// Pieces of an arena (bits of [`Twin`]).
+const PIECES: usize = (ARENA as usize) / PIECE;
+
+/// Of an arena of [`sparse_twin`]: which pieces of its CPU side are
+/// committed.
+struct Twin(Box<[u64; PIECES / 64]>);
+
+impl Twin {
+    fn new() -> Twin {
+        Twin(Box::new([0; PIECES / 64]))
+    }
+    fn there(&self, piece: usize) -> bool {
+        self.0[piece / 64] & (1 << (piece % 64)) != 0
+    }
+    fn set(&mut self, piece: usize) -> bool {
+        let was = self.there(piece);
+        self.0[piece / 64] |= 1 << (piece % 64);
+        !was
+    }
+}
+
+/// Whether all of `bytes` are zero.
+fn zeros(bytes: &[u8]) -> bool {
+    // SAFETY: any eight bytes are a u64.
+    let (head, words, tail) = unsafe { bytes.align_to::<u64>() };
+    head.iter().all(|&b| b == 0) && words.iter().all(|&w| w == 0) && tail.iter().all(|&b| b == 0)
+}
+
 /// Address space for an arena of [`card_owned`]: reserved, never committed,
 /// so that nothing reads or writes it (it only names the arena's pages).
 fn address_space(len: usize) -> Option<usize> {
@@ -244,6 +302,13 @@ struct Memory {
     packed_sweep: usize,
     /// Places of pages that are free: the copy, the address in the arena.
     free: Vec<(usize, usize)>,
+    /// Arenas of [`sparse_twin`], by their place in `copies`: the pieces of
+    /// their CPU side that are committed; and places given back, whose
+    /// sides hold another page's bytes.
+    twins: HashMap<usize, Twin>,
+    stale: std::collections::HashSet<usize>,
+    /// Bytes of those CPU sides committed.
+    twin_bytes: u64,
     /// Copies of title buffers the builder may store in.
     open: std::collections::HashSet<usize>,
     /// Pages taken from faults.
@@ -328,6 +393,9 @@ impl Memory {
             packed_order: Vec::new(),
             packed_sweep: 0,
             free: Vec::new(),
+            twins: HashMap::new(),
+            stale: Default::default(),
+            twin_bytes: 0,
             open: Default::default(),
             faulted: 0,
             heaps: HashMap::new(),
@@ -476,9 +544,25 @@ impl Memory {
         let Some(at) = at else {
             return false;
         };
-        let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
+        let made = if owned && sparse_twin() {
+            crate::shadow::by_address_twinless(at as u64, ARENA)
+        } else {
+            crate::shadow::by_address(at as u64, ARENA).map(|shadow| (shadow, false))
+        };
+        let Some((shadow, twinless)) = made else {
             return false;
         };
+        if twinless {
+            // Zeros on both sides already: nothing committed, the card's a
+            // fresh buffer.
+            let Some(n) = self.number(shadow) else {
+                return false;
+            };
+            self.twins.insert(n, Twin::new());
+            self.arenas.push((n, at));
+            self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+            return true;
+        }
         if owned {
             // Its CPU side may be a buffer used before, and so may the
             // card's: zeros on both, as a fresh arena of ours reads.
@@ -497,9 +581,75 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
+        if self.twins.contains_key(&copy) && self.stale.remove(&at) {
+            // Another page's bytes on both sides: zeros, sent up whole, as
+            // a fresh arena's.
+            let offset = at - self.copies[copy].span().0 as usize;
+            if (offset / PIECE..(offset + PAGE as usize) / PIECE).all(|piece| self.commit(copy, piece)) {
+                let side = self.side(copy, at);
+                // SAFETY: a page of the arena's CPU side, committed just
+                // now, under the mutex.
+                unsafe { std::ptr::write_bytes(side as *mut u8, 0, PAGE as usize) };
+                self.copies[copy].resend(offset, offset + PAGE as usize);
+            }
+        }
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
         fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+    }
+
+    /// Of an arena of [`sparse_twin`] (`copy`): its CPU side's `piece` is
+    /// committed (reads zeros the first time). Whether it is (always, unless
+    /// the system has no memory left: then it is not touched and stands for
+    /// zeros).
+    fn commit(&mut self, copy: usize, piece: usize) -> bool {
+        let Some(twin) = self.twins.get_mut(&copy) else {
+            return true;
+        };
+        if twin.there(piece) {
+            return true;
+        }
+        let data = self.copies[copy].card_data() as usize;
+        if !crate::shadow::commit_twin(data + piece * PIECE, PIECE) {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("title memory by address: a piece of an arena's CPU side could not be committed; it stays zeros"));
+            return false;
+        }
+        twin.set(piece);
+        self.twin_bytes += PIECE as u64;
+        true
+    }
+
+    /// Whether `piece` of the arena that is `copy` is to be read and written
+    /// for title bytes `title` (all of an arena's are, without
+    /// [`sparse_twin`]): committed, or committed now because they are not all
+    /// zeros or `whole` (they go up whatever the card has).
+    fn piece_for(&mut self, copy: usize, piece: usize, title: &[u8], whole: bool) -> bool {
+        match self.twins.get(&copy) {
+            None => true,
+            Some(twin) if twin.there(piece) => true,
+            Some(_) if !whole && zeros(title) => false,
+            Some(_) => self.commit(copy, piece),
+        }
+    }
+
+    /// The runs `[from, to)` of offsets in the arena that is `copy` go up,
+    /// but for pieces never committed (zeros on both sides).
+    fn resend_held(&self, copy: usize, from: usize, to: usize) {
+        let shadow = &self.copies[copy];
+        let Some(twin) = self.twins.get(&copy) else {
+            shadow.resend(from, to);
+            return;
+        };
+        let mut at = from;
+        while at < to {
+            let piece = at / PIECE;
+            let end = ((piece + 1) * PIECE).min(to);
+            if twin.there(piece) {
+                shadow.resend(at, end);
+            }
+            at = end;
+        }
     }
 
     /// Where the CPU keeps the bytes of an arena's page at `at` (in the arena
@@ -522,6 +672,9 @@ impl Memory {
             let Some(held) = self.pages.get_mut(&page) else { continue };
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
+                if self.twins.contains_key(&held.copy) {
+                    self.stale.insert(held.at);
+                }
                 self.free.push((held.copy, held.at));
                 self.pages.remove(&page);
                 // SAFETY: an entry of the directory, under the mutex.
@@ -634,7 +787,7 @@ impl Memory {
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let (copy, at) = (held.copy, held.at);
             let side = self.side(copy, at);
-            let shadow = &self.copies[copy];
+            let shadow = self.copies[copy].clone();
             let base = at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
             let mut runs = Vec::new();
@@ -642,6 +795,10 @@ impl Memory {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                // (Zeros where the CPU side has none: nothing changed.)
+                if !self.piece_for(copy, (base + piece) / PIECE, &title, false) {
+                    continue;
+                }
                 // SAFETY: a page of an arena of ours (or of its copy's CPU
                 // side), under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((side + piece) as *mut u8, PIECE) };
@@ -657,7 +814,7 @@ impl Memory {
                 }
             }
             if never {
-                shadow.resend(base, base + PAGE as usize);
+                self.resend_held(copy, base, base + PAGE as usize);
             }
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
@@ -744,7 +901,11 @@ impl Memory {
         };
         self.hold(page, at, copy);
         crate::watch::wrote(self.entry(page) as usize, 8);
-        self.take(page, 0, PAGE as usize, true);
+        // (With a sparse CPU side the place holds zeros on both sides now,
+        // fresh or zeroed by `hold`: what differs from them is all there is
+        // to send, and pieces of zeros stay uncommitted.)
+        let whole = !self.twins.contains_key(&copy);
+        self.take(page, 0, PAGE as usize, whole);
         true
     }
 
@@ -753,21 +914,28 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
-        let side = self.side(held.copy, held.at);
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
+        let (copy, held_at) = (held.copy, held.at);
+        let side = self.side(copy, held_at);
+        let shadow = self.copies[copy].clone();
+        let base = held_at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
+            // (Zeros where a sparse CPU side has none, and not `whole`:
+            // nothing changed.)
+            if !self.piece_for(copy, (base + at) / PIECE, &title[..n], whole) {
+                at += n;
+                continue;
+            }
             // SAFETY: a page of an arena of ours (or of its copy's CPU
             // side), under the mutex.
             let ours = unsafe { std::slice::from_raw_parts_mut((side + at) as *mut u8, n) };
             if *ours != title[..n] {
                 if !card_owned() {
                     ours.copy_from_slice(&title[..n]);
-                    crate::watch::wrote(held.at + at, n);
+                    crate::watch::wrote(held_at + at, n);
                 } else if whole {
                     ours.copy_from_slice(&title[..n]);
                 } else {
@@ -782,7 +950,7 @@ impl Memory {
             at += n;
         }
         if whole {
-            shadow.resend(base + from, base + to);
+            self.resend_held(copy, base + from, base + to);
         }
     }
 
@@ -933,6 +1101,17 @@ impl Memory {
             s.came[3],
             self.faulted
         );
+        if !self.twins.is_empty() {
+            let held: u64 = self.pages.values().filter(|h| self.twins.contains_key(&h.copy)).count() as u64 * PAGE;
+            tracing::info!(
+                "title memory by address, arenas' CPU sides (VICTORY_BVH_SPARSE_TWIN): {} MB committed for {} MB of pages held in {} arenas ({:.0} %), {} places given back to be zeroed",
+                self.twin_bytes >> 20,
+                held >> 20,
+                self.twins.len(),
+                self.twin_bytes as f64 * 100.0 / held.max(1) as f64,
+                self.stale.len()
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -1520,6 +1699,39 @@ mod tests {
         assert_eq!(merge(&title, &mut ours, false, &mut runs), 3);
         assert_eq!(runs, [(40, 48), (1000, 1004)]);
         assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn a_sparse_twin_commits_only_the_pieces_it_is_told() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let state = |at: usize| {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: a query of our own address space.
+            unsafe { VirtualQuery(at as *const _, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+            info.State
+        };
+        let at = crate::shadow::reserve_twin(ARENA as usize).expect("a reservation");
+        assert_eq!(state(at), MEM_RESERVE);
+        assert!(crate::shadow::commit_twin(at + 5 * PIECE, PIECE));
+        assert_eq!(state(at + 5 * PIECE), MEM_COMMIT);
+        assert_eq!(state(at + 4 * PIECE), MEM_RESERVE);
+        assert_eq!(state(at + 6 * PIECE), MEM_RESERVE);
+        // Zeros the first time; committed again, its bytes stay.
+        // SAFETY: the piece just committed.
+        let piece = unsafe { std::slice::from_raw_parts_mut((at + 5 * PIECE) as *mut u8, PIECE) };
+        assert!(zeros(piece));
+        piece[100] = 7;
+        assert!(crate::shadow::commit_twin(at + 5 * PIECE, PIECE));
+        assert_eq!(piece[100], 7);
+        assert!(!zeros(piece));
+        let mut twin = Twin::new();
+        assert!(!twin.there(5) && twin.set(5) && twin.there(5) && !twin.set(5));
+        assert!(!twin.there(4) && !twin.there(69) && twin.set(PIECES - 1) && twin.there(PIECES - 1));
+        // An odd start and length: the bytes, not the words, are looked at.
+        let mut bytes = [0u8; 37];
+        assert!(zeros(&bytes[3..]));
+        bytes[36] = 1;
+        assert!(!zeros(&bytes[3..]) && zeros(&bytes[..36]));
     }
 
     #[test]
