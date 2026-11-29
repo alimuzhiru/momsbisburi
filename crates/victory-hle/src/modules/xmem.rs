@@ -528,8 +528,10 @@ struct Physical {
     /// Mapped views by address: their length and what they show.
     views: BTreeMap<usize, (usize, Slice)>,
     /// Placeholders that are some view's own, left by its unmapping: address
-    /// and length. The title may have joined one with others since.
-    holes: HashMap<usize, usize>,
+    /// and length. The title may have joined one with others since. By
+    /// address, so that the hole holding an address can be found
+    /// ([`change_runs`]).
+    holes: BTreeMap<usize, usize>,
 }
 
 impl Physical {
@@ -1044,6 +1046,7 @@ pub(crate) fn map_costs() -> Option<String> {
     let mapping: [u64; 17] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
     let mut soft = soft_since(&mut BEFORE.lock().unwrap_or_else(|e| e.into_inner())).to_vec();
     soft[Soft::ReadBytes as usize] >>= 10;
+    soft[Soft::WriteBytes as usize] >>= 10;
     soft.push(LAZY_N.load(Ordering::Relaxed) as u64);
     let books = lazy_views() || soft_views() != 0;
     let n: Vec<u64> = mapping.iter().chain(if books { &soft[..] } else { &[] }).copied().collect();
@@ -1068,9 +1071,128 @@ enum Call {
     Commit = 13,
 }
 
+/// Whether mapping costs are counted: for the streaming log, or for the
+/// log's line a second (`VICTORY_MAP_STATS=1`, [`map_stats`]).
+fn costs_on() -> bool {
+    super::dstorage::stream_log::on() || map_stats()
+}
+
+/// (fox-stream) `VICTORY_MAP_STATS=1` (off by default): a line in the log
+/// every second with what the title's mapping calls cost in it ([`MAPPING`],
+/// [`STATS`]): its scatter calls (entries, unmaps, wall time), how many of
+/// their entries continue a run of consecutive addresses and section pages
+/// (what one view could show with the entry before), the host's unmaps,
+/// maps, splits and commits (how many, their summed milliseconds), and with
+/// `VICTORY_SCATTER_RUNS=1` the views made of runs. With the streaming log
+/// on (`VICTORY_DSTORAGE_LOG`) that log takes the counts and this line is
+/// not written.
+fn map_stats() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_MAP_STATS").is_ok_and(|v| v.trim() == "1");
+        if on && std::env::var_os("VICTORY_DSTORAGE_LOG").is_none() {
+            let _ = std::thread::Builder::new().name("victory-map-stats".into()).spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    if let Some(line) = stats_line() {
+                        tracing::info!("{line}");
+                    }
+                }
+            });
+        }
+        on
+    });
+    *ON
+}
+
+/// What [`map_stats`] counts beside [`MAPPING`], by [`Stat`].
+static STATS: [AtomicU64; STAT_FIELDS] = [const { AtomicU64::new(0) }; STAT_FIELDS];
+
+#[derive(Clone, Copy)]
+enum Stat {
+    /// The title's `XMemMapPhysicalPagesScatter` calls.
+    ScatterCalls = 0,
+    /// Their entries.
+    Entries = 1,
+    /// Of those, unmaps (page number 0, or no pages).
+    Unmaps = 2,
+    /// Nanoseconds in those calls (the title's thread).
+    ScatterNs = 3,
+    /// Map entries that continue a run: the address 64 KiB after the entry
+    /// before's, the next page of the same section.
+    MapsInRun = 4,
+    /// Unmap entries at the address 64 KiB after an unmap entry's.
+    UnmapsInRun = 5,
+    /// Views of more than one page made of runs ([`change_runs`]).
+    RunViews = 6,
+    /// Their pages.
+    RunPages = 7,
+    /// Views reaching past what the title changed, unmapped and mapped
+    /// again around it ([`unmap`]).
+    Partial = 8,
+    /// Placeholders joined for a run's view.
+    Joins = 9,
+    /// Their nanoseconds.
+    JoinNs = 10,
+    /// Joins the host refused (the run mapped as its pieces).
+    JoinsRefused = 11,
+    /// Splits of placeholders the books knew nothing of, for a run.
+    GapSplits = 12,
+    /// The title's `XMemMapPhysicalPages` calls.
+    MapCalls = 13,
+}
+
+const STAT_FIELDS: usize = 14;
+
+fn stat(what: Stat, n: u64) {
+    if costs_on() {
+        STATS[what as usize].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// The [`map_stats`] line for the last second, `None` if nothing was mapped.
+fn stats_line() -> Option<String> {
+    let m: [u64; 17] = std::array::from_fn(|i| MAPPING[i].swap(0, Ordering::Relaxed));
+    let s: [u64; STAT_FIELDS] = std::array::from_fn(|i| STATS[i].swap(0, Ordering::Relaxed));
+    let st = |w: Stat| s[w as usize];
+    let ms = |ns: u64| ns as f64 / 1e6;
+    if m[0] + m[5] + m[7] + m[11] + st(Stat::ScatterCalls) + st(Stat::MapCalls) == 0 {
+        return None;
+    }
+    Some(format!(
+        "map stats 1 s: title scatter calls {} ({} entries, {} unmaps) {:.0} ms; maps in a run {}, unmaps in a run {};          XMemMapPhysicalPages calls {}; groups {} longest {:.1} ms waited {:.0} ms; copies {} {:.0} ms;          host unmaps {} {:.0} ms, splits {} {:.0} ms, maps {} {:.0} ms, commits {} {:.0} ms;          run views {} of {} pages, partial {}, joins {} {:.0} ms, refused {}, gap splits {}",
+        st(Stat::ScatterCalls),
+        st(Stat::Entries),
+        st(Stat::Unmaps),
+        ms(st(Stat::ScatterNs)),
+        st(Stat::MapsInRun),
+        st(Stat::UnmapsInRun),
+        st(Stat::MapCalls),
+        m[0],
+        ms(m[3]),
+        ms(m[4]),
+        m[5],
+        ms(m[6]),
+        m[7],
+        ms(m[8]),
+        m[9],
+        ms(m[10]),
+        m[11],
+        ms(m[12]),
+        m[13],
+        ms(m[14]),
+        st(Stat::RunViews),
+        st(Stat::RunPages),
+        st(Stat::Partial),
+        st(Stat::Joins),
+        ms(st(Stat::JoinNs)),
+        st(Stat::JoinsRefused),
+        st(Stat::GapSplits),
+    ))
+}
+
 /// Runs `f`, a system call, and counts it while the streaming log is on.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
-    if !super::dstorage::stream_log::on() {
+    if !costs_on() {
         return f();
     }
     let started = std::time::Instant::now();
@@ -1090,7 +1212,7 @@ struct Costed {
 
 impl Costed {
     fn begin(pages: Option<usize>) -> Option<Costed> {
-        super::dstorage::stream_log::on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
+        costs_on().then(|| Costed { started: std::time::Instant::now(), pages, waited: 0 })
     }
 }
 
@@ -1261,6 +1383,7 @@ pub extern "system" fn XMemMapPhysicalPages(
     n: usize,
     pages: *const usize,
 ) -> *mut c_void {
+    stat(Stat::MapCalls, 1);
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
 }
 
@@ -1334,6 +1457,66 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
+    let started = costs_on().then(std::time::Instant::now);
+    if let Some(started) = started {
+        scatter_counts(addresses, n, pages);
+        let done = scatter_call(addresses, n, pages);
+        stat(Stat::ScatterNs, started.elapsed().as_nanos() as u64);
+        return done;
+    }
+    scatter_call(addresses, n, pages)
+}
+
+/// For [`map_stats`]: the call's entries, its unmaps, and how many of each
+/// continue a run (see [`Stat::MapsInRun`]).
+fn scatter_counts(addresses: *const *mut c_void, n: usize, pages: *const usize) {
+    // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
+    let entry = |i: usize| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) };
+    let table = page_table();
+    let (mut unmaps, mut maps_in, mut unmaps_in) = (0, 0, 0);
+    let mut before: Option<(usize, usize, Option<(usize, usize)>)> = None;
+    for i in 0..n {
+        let (at, page) = entry(i);
+        let slice = (page != 0)
+            .then(|| table.pages.get(&page).map(|s| (Arc::as_ptr(&s.section) as usize, s.index)))
+            .flatten();
+        if page == 0 {
+            unmaps += 1;
+        }
+        if let Some((was_at, was_page, was_slice)) = before
+            && at == was_at + PAGE
+        {
+            match (page, was_page, slice, was_slice) {
+                (0, 0, ..) => unmaps_in += 1,
+                (_, _, Some((section, index)), Some((was_section, was_index)))
+                    if section == was_section && index == was_index + 1 =>
+                {
+                    maps_in += 1
+                }
+                _ => {}
+            }
+        }
+        before = Some((at, page, slice));
+    }
+    drop(table);
+    stat(Stat::ScatterCalls, 1);
+    stat(Stat::Entries, n as u64);
+    stat(Stat::Unmaps, unmaps);
+    stat(Stat::MapsInRun, maps_in);
+    stat(Stat::UnmapsInRun, unmaps_in);
+}
+
+/// [`XMemMapPhysicalPagesScatter`], not counted.
+fn scatter_call(addresses: *const *mut c_void, n: usize, pages: *const usize) -> BOOL {
+    if scatter_runs() && n > 1 {
+        // SAFETY: as below.
+        let wanted: Vec<(usize, usize)> = (0..n)
+            .map(|i| unsafe { (*addresses.add(i) as usize, if pages.is_null() { 0 } else { *pages.add(i) }) })
+            .collect();
+        if wanted.iter().all(|w| w.0 % PAGE == 0) {
+            return scatter_in_runs(&wanted).into();
+        }
+    }
     if (side_by_side() > 1 || scatter_wide() > 1) && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
@@ -1420,7 +1603,7 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
         }
     }
     let runs = runs_of(&slices);
-    if super::dstorage::stream_log::on() {
+    if costs_on() {
         MAPPING[15].fetch_add(slices.len() as u64, Ordering::Relaxed);
         MAPPING[16].fetch_add((slices.len() - runs.len()) as u64, Ordering::Relaxed);
     }
@@ -1750,9 +1933,11 @@ impl Drop for Busy {
     }
 }
 
-/// A page of address space to unmap and, with a slice, map anew.
+/// A page of address space to unmap and, with a slice, map anew (a run of
+/// pages, `len` bytes, in [`change_runs`]).
 struct Op {
     at: usize,
+    len: usize,
     slice: Option<Slice>,
     /// A view of this page alone is there, to be unmapped.
     had: bool,
@@ -1762,7 +1947,7 @@ struct Op {
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op { at, len: PAGE, slice, had: false, own: false }
     }
 
     /// The system calls; whether the host did as asked.
@@ -1783,7 +1968,7 @@ impl Op {
         let Some(slice) = &self.slice else {
             return true;
         };
-        show(self.at, PAGE, slice, self.own)
+        show(self.at, self.len, slice, self.own)
     }
 }
 
@@ -1848,7 +2033,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         if op.had {
             continue;
         }
-        op.own = physical.holes.remove(&op.at) == Some(PAGE) && lean();
+        op.own = take_hole(physical, op.at, PAGE) && lean();
         if op.slice.is_some() && !op.own {
             // Cut out of a larger placeholder here, not side by side: a
             // thread that maps a piece while others cut the same one can
@@ -1875,6 +2060,314 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         }
     }
     ok
+}
+
+/// (fox-stream) `VICTORY_SCATTER_RUNS=1` (off by default): the title's
+/// `XMemMapPhysicalPagesScatter` calls show each run of entries at
+/// consecutive addresses with consecutive pages of one section through one
+/// view of the host's, not a view a page, and unmap such a view with one
+/// call when the title unmaps all of it ([`change_runs`]).
+///
+/// Why (streaming-mapping.md, idea D): at the cuts of the opening's montage
+/// the title's one streaming thread maps and unmaps 1,500 to 4,000 pages a
+/// second for 10 to 40 s, and each host map or unmap costs 1.2 to 2 ms there
+/// (it waits for the process's address-space lock behind the TLB flushes of
+/// the others), 29 s of a 43 s montage. The console defers that work per
+/// group of pages; the host cannot, but a view of n pages is one call where
+/// n were. With `VICTORY_SOFT_VIEWS=1` or `pool` the runs are kept in the
+/// books alone, one each.
+///
+/// What it costs: placeholders are joined for a run's view (one call, no
+/// TLB flush), and a later change of part of such a view unmaps all of it
+/// and maps the rest again ([`unmap`]): the log's line says how often
+/// (`VICTORY_MAP_STATS=1`, "partial").
+fn scatter_runs() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let on = std::env::var("VICTORY_SCATTER_RUNS").is_ok_and(|v| v.trim() == "1") && lean();
+        if on {
+            tracing::info!(
+                threads = side_by_side().max(scatter_wide()),
+                books = soft_views() & SOFT_POOL != 0,
+                "the title's scatter mapping calls show runs of consecutive pages through one view (VICTORY_SCATTER_RUNS)"
+            );
+        }
+        on
+    });
+    *ON
+}
+
+/// [`scatter`] by runs ([`scatter_runs`]): each group of up to [`GROUP`]
+/// entries at distinct addresses, in address order, cut into runs.
+fn scatter_in_runs(wanted: &[(usize, usize)]) -> bool {
+    let mut ok = true;
+    let mut at = 0;
+    while at < wanted.len() {
+        let _busy = Busy::begin();
+        let mut costed = Costed::begin(None);
+        let _changing = victory_gpu::title_memory_remapping();
+        let mut physical = physical();
+        if let Some(costed) = &mut costed {
+            costed.waited = costed.started.elapsed().as_nanos() as u64;
+        }
+        let mut group: Vec<(usize, Option<Slice>)> = Vec::new();
+        {
+            let table = page_table();
+            let mut touched = std::collections::HashSet::new();
+            for &(to, page) in &wanted[at..] {
+                if group.len() == GROUP || !touched.insert(to) {
+                    break;
+                }
+                let slice = table.pages.get(&page).cloned();
+                if page != 0 && slice.is_none() {
+                    tracing::warn!(page, "XMemMapPhysicalPagesScatter: unknown page");
+                    ok = false;
+                }
+                group.push((to, slice));
+                at += 1;
+            }
+        }
+        if let Some(costed) = &mut costed {
+            costed.pages = Some(group.len());
+        }
+        group.sort_by_key(|entry| entry.0);
+        ok &= change_runs(&mut physical, runs_in(group));
+    }
+    ok
+}
+
+/// `group`, in address order, as runs: (address, bytes, the first page
+/// shown or `None` to unmap); a run's pages are consecutive pages of one
+/// section, or all unmapped.
+fn runs_in(group: Vec<(usize, Option<Slice>)>) -> Vec<(usize, usize, Option<Slice>)> {
+    let mut runs: Vec<(usize, usize, Option<Slice>)> = Vec::new();
+    for (at, slice) in group {
+        if let Some((base, len, first)) = runs.last_mut()
+            && *base + *len == at
+            && match (&*first, &slice) {
+                (None, None) => true,
+                (Some(first), Some(slice)) => {
+                    Arc::ptr_eq(&first.section, &slice.section) && slice.index == first.index + *len / PAGE
+                }
+                _ => false,
+            }
+        {
+            *len += PAGE;
+            continue;
+        }
+        runs.push((at, PAGE, slice));
+    }
+    runs
+}
+
+/// Does `runs` ([`runs_in`]): first the views there go (from the books,
+/// then the host's unmaps side by side), then each run to map is made one
+/// placeholder ([`one_placeholder_for`]), then the maps side by side, then
+/// what is there now is noted. With [`PHYSICAL`] and the change of mapping
+/// held, as [`change`].
+fn change_runs(physical: &mut Physical, runs: Vec<(usize, usize, Option<Slice>)>) -> bool {
+    let mut ok = true;
+    let mut unmaps: Vec<Op> = Vec::new();
+    for (base, len, _) in &runs {
+        let (base, end) = (*base, *base + *len);
+        let first = physical
+            .views
+            .range(..=base)
+            .next_back()
+            .filter(|(at, (size, _))| *at + size > base)
+            .map(|(at, _)| *at);
+        let hit: Vec<(usize, usize)> = first
+            .into_iter()
+            .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
+            .filter_map(|at| physical.views.get(&at).map(|view| (at, view.0)))
+            .collect();
+        if hit.iter().any(|&(at, size)| at < base || at + size > end) {
+            // A view reaching past the run: unmapped, and what lies outside
+            // the run mapped again, here (three calls where one was).
+            stat(Stat::Partial, 1);
+            unmap(physical, base, end - base);
+            continue;
+        }
+        for (at, _) in hit {
+            let Some((size, slice)) = physical.views.remove(&at) else {
+                continue;
+            };
+            shown_mut().forget(at, size, &slice);
+            victory_gpu::title_memory_unmapping(at, size);
+            physical.holes.remove(&at);
+            if unlazy(at) {
+                // Only in our books: its own placeholder is there.
+                count(Soft::Gone, 1);
+                physical.holes.insert(at, size);
+                continue;
+            }
+            unmaps.push(Op { at, len: size, slice: None, had: true, own: false });
+        }
+    }
+    for (op, done) in pool::all(unmaps) {
+        if done {
+            physical.holes.insert(op.at, op.len);
+        } else {
+            ok = false;
+        }
+    }
+    let lazy = soft_views() & SOFT_POOL != 0;
+    let mut maps: Vec<Op> = Vec::new();
+    for (base, len, slice) in runs {
+        let Some(slice) = slice else { continue };
+        for (at, n) in one_placeholder_for(physical, base, len) {
+            let slice = Slice {
+                index: slice.index + (at - base) / PAGE,
+                section: slice.section.clone(),
+            };
+            if lazy && slice.section.window(slice.index, n / PAGE).is_some() {
+                // Its own placeholder is there: in the books alone.
+                physical.holes.remove(&at);
+                ok &= note_lazy(physical, at, n, slice, Some(Soft::NotedPool));
+                continue;
+            }
+            physical.holes.remove(&at);
+            maps.push(Op { at, len: n, slice: Some(slice), had: false, own: true });
+        }
+    }
+    for (op, done) in pool::all(maps) {
+        match op.slice {
+            Some(slice) if done => {
+                if op.len > PAGE {
+                    stat(Stat::RunViews, 1);
+                    stat(Stat::RunPages, (op.len / PAGE) as u64);
+                }
+                // As in `map`.
+                shown_mut().note(op.at, op.len, &slice);
+                victory_gpu::title_memory_remapped(op.at, op.len);
+                victory_gpu::title_memory_view(op.at, op.len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                physical.views.insert(op.at, (op.len, slice));
+            }
+            _ => ok &= done,
+        }
+    }
+    ok
+}
+
+/// Whether `[base, base + len)` is a hole of exactly that length in the
+/// books, which it no longer is; else it is about to be cut out of whatever
+/// placeholder holds it. With `VICTORY_SCATTER_RUNS=1` (whose holes are of
+/// many pages) a hole it lies in is then cut in the books too: the parts
+/// outside stay holes (the host's cut leaves them so), so the books never
+/// keep a hole the host no longer has (off: only the exact hole, as before).
+fn take_hole(physical: &mut Physical, base: usize, len: usize) -> bool {
+    // (In the unit tests always, so that the old paths are checked with it.)
+    if !scatter_runs() && !cfg!(test) {
+        return physical.holes.remove(&base) == Some(len);
+    }
+    if physical.holes.get(&base) == Some(&len) {
+        physical.holes.remove(&base);
+        return true;
+    }
+    let end = base + len;
+    let over: Vec<(usize, usize)> =
+        physical.holes.range(..end).rev().take_while(|(at, n)| **at + **n > base).map(|(at, n)| (*at, *n)).collect();
+    for (at, n) in over {
+        physical.holes.remove(&at);
+        if at < base {
+            physical.holes.insert(at, base - at);
+        }
+        if at + n > end {
+            physical.holes.insert(end, at + n - end);
+        }
+    }
+    false
+}
+
+/// Makes `[base, base + len)`, where no view is, one placeholder of its own
+/// if it can, as the books know it ([`Physical::holes`]) and as the host
+/// lets: holes reaching past it are cut at its edges, what the books know
+/// nothing of (the title's reservation as it made it) is cut out of it, and
+/// the pieces are joined. Returns the placeholders that then cover it, in
+/// order: one, or (where the host would not join them) several, each of
+/// which a view can take. All of them are holes in the books.
+fn one_placeholder_for(physical: &mut Physical, base: usize, len: usize) -> Vec<(usize, usize)> {
+    // (`VirtualFree`'s flag to join placeholders; not in windows-sys.)
+    const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
+    let end = base + len;
+    let cut = |at: usize, n: usize| -> bool {
+        // SAFETY: acts only on a placeholder (and fails on anything else).
+        counted(Call::Split, || unsafe {
+            VirtualFree(at as *mut c_void, n, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+        }) != 0
+    };
+    // Holes reaching past the range: cut at its edges.
+    let over: Vec<(usize, usize)> = physical
+        .holes
+        .range(..end)
+        .rev()
+        .take_while(|(at, n)| **at + **n > base)
+        .map(|(at, n)| (*at, *n))
+        .filter(|&(at, n)| at < base || at + n > end)
+        .collect();
+    for (at, n) in over {
+        physical.holes.remove(&at);
+        let (from, to) = (at.max(base), (at + n).min(end));
+        if !cut(from, to - from) {
+            // Not what the books said: forgotten, and its pages are cut
+            // out one by one below.
+            continue;
+        }
+        if at < base {
+            physical.holes.insert(at, base - at);
+        }
+        if at + n > end {
+            physical.holes.insert(end, at + n - end);
+        }
+        physical.holes.insert(from, to - from);
+    }
+    // The pieces: holes, and what lies between them cut out of whatever
+    // placeholder holds it (page by page where one cut will not do).
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
+    let mut at = base;
+    while at < end {
+        if let Some(&n) = physical.holes.get(&at)
+            && at + n <= end
+        {
+            pieces.push((at, n));
+            at += n;
+            continue;
+        }
+        let gap_end = physical.holes.range(at + 1..end).next().map_or(end, |(next, _)| *next);
+        stat(Stat::GapSplits, 1);
+        let from = pieces.len();
+        // (A cut of a whole placeholder fails: the host says whether it is
+        // one.)
+        if cut(at, gap_end - at) || one_placeholder_there(at, gap_end - at) {
+            pieces.push((at, gap_end - at));
+        } else {
+            for page in (at..gap_end).step_by(PAGE) {
+                // (Fails, harmlessly, where the page is a placeholder already.)
+                cut(page, PAGE);
+                pieces.push((page, PAGE));
+            }
+        }
+        for &(piece, n) in &pieces[from..] {
+            physical.holes.insert(piece, n);
+        }
+        at = gap_end;
+    }
+    if pieces.len() < 2 {
+        return pieces;
+    }
+    let started = std::time::Instant::now();
+    // SAFETY: acts only on placeholders, which cover the range exactly.
+    let joined = unsafe { VirtualFree(base as *mut c_void, len, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) } != 0;
+    stat(Stat::Joins, 1);
+    stat(Stat::JoinNs, started.elapsed().as_nanos() as u64);
+    if !joined {
+        stat(Stat::JoinsRefused, 1);
+        return pieces;
+    }
+    for (piece, _) in pieces {
+        physical.holes.remove(&piece);
+    }
+    physical.holes.insert(base, len);
+    vec![(base, len)]
 }
 
 /// The threads that do the system calls of [`change`].
@@ -1990,7 +2483,7 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op { at: op.at, len: op.len, slice: op.slice.clone(), had: op.had, own: op.own };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -2005,7 +2498,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
 
 /// [`map`]; `quiet`: a failure is not said (the caller tries another way).
 fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet: bool) -> bool {
-    let own = physical.holes.remove(&base) == Some(len) && lean();
+    let own = take_hole(physical, base, len) && lean();
     if !show_as(base, len, &slice, own, quiet) {
         return false;
     }
@@ -2349,6 +2842,7 @@ fn use_soft_views() {
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         runs: soft_runs,
+        write: soft_write,
     });
 }
 
@@ -2419,9 +2913,13 @@ enum Soft {
     Reads = 9,
     /// Their bytes.
     ReadBytes = 10,
+    /// Writes of the GPU side into the pages (`VICTORY_SOFT_WRITE=1`).
+    Writes = 11,
+    /// Their bytes.
+    WriteBytes = 12,
 }
 
-const SOFT_FIELDS: usize = 11;
+const SOFT_FIELDS: usize = 13;
 
 static SOFT_N: [AtomicU64; SOFT_FIELDS] = [const { AtomicU64::new(0) }; SOFT_FIELDS];
 
@@ -2455,6 +2953,7 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
         return None;
     }
     let of = |what: Soft| n[what as usize];
+    let asked = victory_gpu::materialized_by();
     let image = crate::runtime::main_image().unwrap_or(0);
     let last = |i: usize| {
         let (at, code) = (LAST_FAULT[i].load(Ordering::Relaxed), LAST_FAULT[i + 1].load(Ordering::Relaxed));
@@ -2468,7 +2967,7 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
         "title views kept in the books alone (VICTORY_SOFT_VIEWS), last {seconds} s: {} noted with no view of the host's ({} by the title's mapping calls, {} by page-mapping copies), \
          {} let go untouched (no map, no unmap); {} made views of the host's: {} by a fault of the title's code{}, {} by a fault of other code{}, \
          {} asked for by the GPU side, {} by a call of the title's; {} reads of the GPU side served from the pages ({} MB); \
-         guarded in the books: {} blocks, {} more as other views of guarded pages; {now} such views now",
+         guarded in the books: {} blocks, {} more as other views of guarded pages; {now} such views now;          {} writes of the GPU side into the pages ({} MB); made real by the GPU side since the start, by who asks:          other {}, copy destination {}, read {}, write back {}, committed {}, guard {}, kernel write {}",
         of(Soft::Noted),
         of(Soft::NotedPool),
         of(Soft::NotedCopies),
@@ -2484,6 +2983,15 @@ fn soft_line(before: &mut ([u64; SOFT_FIELDS], [u64; 2]), seconds: u64) -> Optio
         of(Soft::ReadBytes) >> 20,
         guarded[0],
         guarded[1],
+        of(Soft::Writes),
+        of(Soft::WriteBytes) >> 20,
+        asked[0],
+        asked[1],
+        asked[2],
+        asked[3],
+        asked[4],
+        asked[5],
+        asked[6],
     ))
 }
 
@@ -2516,13 +3024,19 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     if slice.section.window(slice.index, len / PAGE).is_none() {
         return map(physical, base, len, slice);
     }
-    let own = physical.holes.remove(&base) == Some(len);
+    let own = take_hole(physical, base, len);
     if !own {
         split(base, len);
         if !one_placeholder_there(base, len) {
             return map(physical, base, len, slice);
         }
     }
+    note_lazy(physical, base, len, slice, who)
+}
+
+/// [`map_lazy`] where `[base, base + len)` is one placeholder of its own
+/// and the section's view holds the pages committed: noted and told of.
+fn note_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who: Option<Soft>) -> bool {
     // Known as in the books alone before the GPU side is told of the view:
     // a refresh that guards it in between would find a placeholder of the
     // host's, take the block for not there, and leave it out of its copies
@@ -2589,6 +3103,43 @@ fn soft_read(at: usize, to: *mut u8, len: usize) -> (bool, usize) {
     unsafe { std::ptr::copy_nonoverlapping((window + within) as *const u8, to, n) };
     count(Soft::Reads, 1);
     count(Soft::ReadBytes, n as u64);
+    (true, n)
+}
+
+/// For the GPU side (`victory_gpu::SoftViews::write`): [`soft_read`] the
+/// other way: if a view in our books alone holds `at`, `from`'s bytes go
+/// into its pages from there on, to its end or `len` at most, through the
+/// section's view (every other view of the pages shows them, as on the
+/// console): `(true, bytes)`. Else `(false, n)`: the next `n` bytes are in
+/// no such view (a view whose section has none of ours is made a mapping of
+/// the host's, and is answered so).
+fn soft_write(at: usize, from: *const u8, len: usize) -> (bool, usize) {
+    if len == 0 || !maybe_lazy(at, len) {
+        return (false, len);
+    }
+    let found = {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        match lazy.range(..=at).next_back().filter(|(base, view)| at < **base + view.0) {
+            Some((&base, (size, slice))) => Ok((base, *size, slice.clone())),
+            None => Err(lazy.range(at..).next().map_or(len, |(&next, _)| (next - at).min(len))),
+        }
+    };
+    let (base, size, slice) = match found {
+        Ok(view) => view,
+        Err(n) => return (false, n),
+    };
+    let n = (base + size - at).min(len);
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    let Some(window) = slice.section.window(slice.index + first, (within + n).div_ceil(PAGE)) else {
+        materialize_for(at, n, Touch::Asked);
+        return (false, n);
+    };
+    // SAFETY: `n` committed bytes of the section's view (held by `slice`);
+    // the caller's `from` holds as many. The title's own use of the pages
+    // races as on the console.
+    unsafe { std::ptr::copy_nonoverlapping(from, (window + within) as *mut u8, n) };
+    count(Soft::Writes, 1);
+    count(Soft::WriteBytes, n as u64);
     (true, n)
 }
 
@@ -3544,6 +4095,116 @@ mod tests {
         assert!((0..2 * N).all(|k| query(at(k)).host.State == MEM_RESERVE));
         assert!(physical().views.range(a..a + 2 * N * PAGE).next().is_none());
         assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    /// The books of `[a, a + n pages)` say what the host has: every hole
+    /// is one placeholder of exactly its length, every view a mapping.
+    fn books_hold(a: usize, n: usize) {
+        let physical = physical();
+        for (&at, &len) in physical.holes.range(a..a + n * PAGE) {
+            assert!(one_placeholder_there(at, len), "hole at page {} of {} pages", (at - a) / PAGE, len / PAGE);
+        }
+        for (&at, (len, _)) in physical.views.range(a..a + n * PAGE) {
+            let info = query(at as *const c_void).host;
+            assert_eq!((info.State, info.BaseAddress as usize, info.RegionSize), (MEM_COMMIT, at, *len), "view at page {}", (at - a) / PAGE);
+        }
+    }
+
+    /// `VICTORY_SCATTER_RUNS` ([`scatter_in_runs`]): runs of consecutive
+    /// pages at consecutive addresses become one view each; a run unmapped
+    /// whole is one unmap; a page mapped inside an old run's hole, a run over
+    /// several holes and views, and a page changed inside a run's view all
+    /// show what the pages hold, and the books stay what the host has.
+    #[test]
+    fn scatter_runs_show_each_run_through_one_view() {
+        const N: usize = 16;
+        let pages = allocate(N);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), N * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        assert_ne!(a, 0);
+        let at = |k: usize| a + k * PAGE;
+        let word = |k: usize| at(k) as *mut u64;
+        // Pages 0-7 at 0-7, 10-11 at 10-11, 15 at 9, given out of order.
+        let mut wanted: Vec<(usize, usize)> = (0..8).map(|k| (at(k), pages[k])).collect();
+        wanted.extend([(at(11), pages[11]), (at(9), pages[15]), (at(10), pages[10])]);
+        wanted.swap(0, 5);
+        assert!(scatter_in_runs(&wanted));
+        books_hold(a, N);
+        {
+            let physical = physical();
+            assert_eq!(physical.views.get(&at(0)).map(|v| v.0), Some(8 * PAGE));
+            assert_eq!(physical.views.get(&at(10)).map(|v| v.0), Some(2 * PAGE));
+            assert_eq!(physical.views.get(&at(9)).map(|v| v.0), Some(PAGE));
+        }
+        let held = |k: usize| 100 + k as u64;
+        for (k, page) in [(0, 0), (1, 1), (2, 2), (3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (9, 15), (10, 10), (11, 11)] {
+            // SAFETY: mapped read-write.
+            unsafe { word(k).write(held(page)) };
+        }
+        // The run unmapped whole: one view goes, one hole stays.
+        let gone: Vec<(usize, usize)> = (0..8).map(|k| (at(k), 0)).collect();
+        assert!(scatter_in_runs(&gone));
+        books_hold(a, N);
+        assert_eq!(physical().holes.get(&at(0)), Some(&(8 * PAGE)));
+        assert!((0..8).all(|k| query(at(k) as *const c_void).host.State == MEM_RESERVE));
+        // A page inside that hole, alone: the hole is cut around it.
+        assert!(scatter_in_runs(&[(at(2), pages[3]), (at(12), pages[12])]));
+        books_hold(a, N);
+        // SAFETY: mapped.
+        assert_eq!(unsafe { word(2).read() }, held(3));
+        // SAFETY: mapped read-write.
+        unsafe { word(12).write(held(12)) };
+        // A run over a hole's piece, a view and the next hole's piece.
+        assert!(scatter_in_runs(&(0..4).map(|k| (at(k), pages[k])).collect::<Vec<_>>()));
+        books_hold(a, N);
+        assert_eq!(physical().views.get(&at(0)).map(|v| v.0), Some(4 * PAGE));
+        for k in 0..4 {
+            // SAFETY: mapped.
+            assert_eq!(unsafe { word(k).read() }, held(k));
+        }
+        // A page changed inside the run's view: the rest stay, with their
+        // bytes; then the old way (a call a page) over what runs left.
+        assert!(scatter_in_runs(&[(at(1), pages[9]), (at(13), 0)]));
+        books_hold(a, N);
+        for (k, page) in [(0, 0), (2, 2), (3, 3), (9, 15), (10, 10), (11, 11), (12, 12)] {
+            // SAFETY: mapped.
+            assert_eq!(unsafe { word(k).read() }, held(page), "page {k}");
+        }
+        for k in [5, 1, 10] {
+            assert_eq!(XMemMapPhysicalPages(at(k) as *mut c_void, 1, pages[k..].as_ptr()), at(k) as *mut c_void);
+        }
+        books_hold(a, N);
+        // SAFETY: mapped.
+        assert_eq!(unsafe { (word(1).read(), word(5).read(), word(10).read()) }, (held(1), held(5), held(10)));
+        // All of it as one run, then all gone.
+        assert!(scatter_in_runs(&(0..N).map(|k| (at(k), pages[k])).collect::<Vec<_>>()));
+        books_hold(a, N);
+        assert_eq!(physical().views.get(&at(0)).map(|v| v.0), Some(N * PAGE));
+        // SAFETY: mapped.
+        assert_eq!(unsafe { word(15).read() }, held(15));
+        assert!(scatter_in_runs(&(0..N).map(|k| (at(k), 0)).collect::<Vec<_>>()));
+        books_hold(a, N);
+        assert!((0..N).all(|k| query(at(k) as *const c_void).host.State == MEM_RESERVE));
+        assert!(physical().views.range(a..a + N * PAGE).next().is_none());
+        assert_eq!(XMemFreePhysicalPages(N, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn runs_are_consecutive_addresses_and_pages() {
+        let pages = allocate(4);
+        let slice = |k: usize| page_table().pages.get(&pages[k]).cloned();
+        let runs = runs_in(vec![
+            (0, slice(0)),
+            (PAGE, slice(1)),
+            (2 * PAGE, slice(3)),
+            (3 * PAGE, None),
+            (4 * PAGE, None),
+            (6 * PAGE, None),
+            (7 * PAGE, slice(2)),
+            (8 * PAGE, slice(3)),
+        ]);
+        let shape: Vec<(usize, usize, bool)> = runs.iter().map(|r| (r.0 / PAGE, r.1 / PAGE, r.2.is_some())).collect();
+        assert_eq!(shape, vec![(0, 2, true), (2, 1, true), (3, 2, false), (6, 1, false), (7, 2, true)]);
+        assert_eq!(XMemFreePhysicalPages(4, pages.as_ptr()), 1);
     }
 
     /// Pages keep what they hold however often they are mapped, moved and

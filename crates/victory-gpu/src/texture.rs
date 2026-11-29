@@ -1951,7 +1951,7 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
     }
     // Memory the runtime mapped lazily is committed as far as the title
     // goes: made real before Windows is asked.
-    crate::watch::materialize(at as usize, len);
+    crate::watch::materialize_by(crate::watch::Asker::Committed, at as usize, len);
     committed_there(at, len)
 }
 
