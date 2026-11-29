@@ -285,6 +285,21 @@ pub fn run(
         let done = unsafe { victory_loader::frame_rate::apply_max_step(image.base(), size, ms) };
         println!("frame rate: longest simulation step {ms} ms asked ({done:?})");
     }
+    // The title's level of detail (VICTORY_LOD_SCALE, off without it): its
+    // setting's getter hands out the scale asked for in place of 1.0, so
+    // detailed models give way to their stand-ins (and stand-ins to
+    // nothing) nearer the camera. VICTORY_DETAIL_LOG=1 logs the scales.
+    #[cfg(windows)]
+    if execute {
+        let size = image.info().size_of_image as usize;
+        if let Some(scale) = victory_loader::detail::asked_lod_scale() {
+            use victory_loader::detail::{LOD_GETTER, LOD_GETTER_AT, apply_lod_scale};
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            let done = unsafe { apply_lod_scale(image.base(), size, LOD_GETTER_AT, &LOD_GETTER, scale) };
+            println!("detail: level-of-detail scale {scale} asked ({done:?})");
+        }
+        victory_loader::detail::log_detail(image.base(), size);
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
