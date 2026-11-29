@@ -8866,6 +8866,7 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        crate::texture::stats::SUBMIT_WALL[1].fetch_add(due.len() as u64, Ordering::Relaxed);
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
@@ -8962,6 +8963,17 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
+        if self.due.is_empty() {
+            return;
+        }
+        let wall = crate::texture::stats::on().then(std::time::Instant::now);
+        self.refresh_textures_now();
+        if let Some(wall) = wall {
+            crate::texture::stats::SUBMIT_WALL[0].fetch_add(wall.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    fn refresh_textures_now(&mut self) {
         if self.due.len() < 2 || !wide_textures() {
             self.due.drain(..).for_each(|staging| staging.refresh());
             return;
@@ -9697,6 +9709,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        crate::texture::stats::line(frames);
         prep::line(frames);
         crate::waits::line(frames);
         crate::ww::line(frames);

@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod stats;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -485,6 +486,16 @@ fn through_copy() -> bool {
 fn with_title<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
     with_read(size, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false);
+        f(read)
+    })
+}
+
+/// [`with_title`], its read counted (`stats`).
+fn with_title_stat<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+    with_read(size, |read| {
+        stats::timed(stats::READ_NS, Some((stats::READ_BYTES, size as u64)), || {
+            crate::host::copy_mapped(read.as_mut_ptr(), memory, size, false)
+        });
         f(read)
     })
 }
@@ -1412,6 +1423,10 @@ impl Staging {
         let started = std::time::Instant::now();
         let _texture = crate::timeline::span("a texture's refresh");
         let read = self.refresh_now();
+        if stats::on() {
+            stats::add(stats::REFRESHES, 1);
+            stats::add(stats::REFRESH_NS, started.elapsed().as_nanos() as u64);
+        }
         let preparing = &crate::host::PREPARING;
         preparing[2].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
         preparing[3].fetch_add(read as u64, Relaxed);
@@ -1457,7 +1472,7 @@ impl Staging {
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
+                crate::texture::stats::timed(crate::texture::stats::READ_NS, Some((crate::texture::stats::READ_BYTES, size as u64)), || crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false));
                 self.detile(read);
             });
             #[cfg(feature = "diagnostics")]
@@ -1553,8 +1568,8 @@ impl Staging {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
-                crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
+                crate::texture::stats::timed(crate::texture::stats::READ_NS, Some((crate::texture::stats::READ_BYTES, size as u64)), || crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false));
+                let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, read.len() as u64)), || digest(read));
                 if last.hash == Some(hash) {
                     return false;
                 }
@@ -1579,8 +1594,8 @@ impl Staging {
         // bytes come from the pages, through the copy. `_mapped` is held: no
         // view becomes one of those before the read in place below is done.)
         if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
-            return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
+            return with_title_stat(self.memory, size, |tiled| {
+                let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, tiled.len() as u64)), || digest(tiled));
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -1597,7 +1612,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = digest(tiled);
+        let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, tiled.len() as u64)), || digest(tiled));
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -1621,10 +1636,10 @@ impl Staging {
     fn refresh_unlocked(&self, last: &mut Last, size: usize) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         let read = with_read(size, |read| {
-            if !crate::host::read_into(self.memory, read) {
+            if !crate::texture::stats::timed(crate::texture::stats::READ_NS, Some((crate::texture::stats::READ_BYTES, size as u64)), || crate::host::read_into(self.memory, read)) {
                 return false;
             }
-            let hash = digest(read);
+            let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, read.len() as u64)), || digest(read));
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
@@ -1654,10 +1669,10 @@ impl Staging {
         use std::sync::atomic::Ordering::Relaxed;
         let mut changed = false;
         let read = with_read(size, |read| {
-            if !crate::host::read_into(self.memory, read) {
+            if !crate::texture::stats::timed(crate::texture::stats::READ_NS, Some((crate::texture::stats::READ_BYTES, size as u64)), || crate::host::read_into(self.memory, read)) {
                 return false;
             }
-            let hash = digest(read);
+            let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, read.len() as u64)), || digest(read));
             if last.hash != Some(hash) {
                 last.hash = Some(hash);
                 self.detile(read);
@@ -1684,7 +1699,7 @@ impl Staging {
         let got = with_read(size, |read| {
             let mut got = 0;
             for _ in 0..4 {
-                got = crate::host::read_there(self.memory, read) as u64;
+                got = crate::texture::stats::timed(crate::texture::stats::READ_NS, Some((crate::texture::stats::READ_BYTES, size as u64)), || crate::host::read_there(self.memory, read)) as u64;
                 there = mapped_bytes(self.memory, size);
                 if got >= there.max(self.expected.load(Relaxed)) {
                     break;
@@ -1692,7 +1707,7 @@ impl Staging {
                 crate::watch::change_over();
             }
             if got != 0 {
-                last.hash = Some(digest(read));
+                last.hash = Some(crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, read.len() as u64)), || digest(read)));
                 self.detile(read);
             }
             got
@@ -1711,6 +1726,17 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        if !stats::on() {
+            return self.detile_now(tiled);
+        }
+        let started = std::time::Instant::now();
+        self.detile_now(tiled);
+        stats::add(stats::DETILE_NS, started.elapsed().as_nanos() as u64);
+        stats::add(stats::DETILE_BYTES, self.bytes);
+        stats::add(stats::DETILES, 1);
+    }
+
+    fn detile_now(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step

@@ -236,6 +236,7 @@ impl Worker {
     }
 
     fn work(self) {
+        super::stats::AHEAD_THREAD.set(true);
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
