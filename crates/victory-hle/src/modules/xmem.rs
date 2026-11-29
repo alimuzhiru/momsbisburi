@@ -3143,6 +3143,33 @@ fn soft_write(at: usize, from: *const u8, len: usize) -> (bool, usize) {
     (true, n)
 }
 
+/// (fox-stream, `VICTORY_SOFT_WRITE=1` with `VICTORY_SOFT_VIEWS`) For a
+/// DirectStorage request whose destination is an address: if one view in
+/// our books alone holds all of `[at, at + len)`, where its bytes can be
+/// written in place through the section's view, and the view stays in the
+/// books (run cutAon/ng-stream-e2: nearly every such view the GPU side made
+/// real was a request's destination, "kernel write"). `None` otherwise.
+pub(crate) fn soft_destination(at: usize, len: usize) -> Option<PageWindow> {
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("VICTORY_SOFT_WRITE").is_ok_and(|v| v.trim() == "1"));
+    if !*ON || len == 0 || !maybe_lazy(at, len) {
+        return None;
+    }
+    let (base, size, slice) = {
+        let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+        let (&base, (size, slice)) = lazy.range(..=at).next_back()?;
+        (base, *size, slice.clone())
+    };
+    if at + len > base + size {
+        return None;
+    }
+    let (first, within) = ((at - base) / PAGE, (at - base) % PAGE);
+    let window = slice.section.window(slice.index + first, (within + len).div_ceil(PAGE))?;
+    count(Soft::Writes, 1);
+    count(Soft::WriteBytes, len as u64);
+    Some(PageWindow { view: Window::Kept(window, slice.section.clone()), within, len })
+}
+
 /// For the GPU side (`victory_gpu::SoftViews::runs`): the parts of
 /// `[at, at + len)` that views in our books alone show, in order, those
 /// that touch as one: (address, bytes).
