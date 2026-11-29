@@ -72,8 +72,9 @@ pub(crate) fn timed<T>(what: usize, bytes_at: Option<(usize, u64)>, f: impl FnOn
 /// and unwritten, 4 guarded and written (or exact), 5 guarded, its hash
 /// turn, 6 guarded and hot, 7 neither watched nor guarded, 8 read through
 /// the kernel (remapping), 9 partly mapped and passed over, 10 partly mapped
-/// and read, 11 through the copy (soft views), 12 read in place.
-static REASONS: [[AtomicU64; 2]; 13] = [const { [const { AtomicU64::new(0) }; 2] }; 13];
+/// and read, 11 through the copy (soft views), 12 read in place, 13 its
+/// fingerprint the same at its turn (`VICTORY_TEXTURE_TURN_PRINT`).
+static REASONS: [[AtomicU64; 2]; 14] = [const { [const { AtomicU64::new(0) }; 2] }; 14];
 
 pub(crate) fn reason(i: usize, bytes: u64) {
     if on() {

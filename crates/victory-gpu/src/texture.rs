@@ -128,6 +128,48 @@ struct Last {
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
     hot_until: u64,
+    /// [`print_of`] the bytes last hashed (`VICTORY_TEXTURE_TURN_PRINT`; 0:
+    /// none).
+    print: u64,
+}
+
+/// Whether a guarded texture the guard saw no write to is first compared
+/// by its fingerprint ([`fingerprint`]: 48 KiB at its start, middle and
+/// end) at its hash turn, and read and hashed whole only if that differs
+/// (`VICTORY_TEXTURE_TURN_PRINT=1`; `=2` also while it is hot; off).
+///
+/// The turn (every eighth frame per texture) is the only look at such a
+/// texture for a change the guard cannot see; whole, it was the largest
+/// texture cost of the submission: 18-20 MB read through the copy and
+/// hashed a frame in steady play, 9-10 ms over the helper threads (run
+/// ng-dt-sbase-a), for textures that had not changed.
+fn turn_print() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_TEXTURE_TURN_PRINT").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// [`fingerprint`] of bytes already read (`bytes` as title memory holds them
+/// from its start).
+fn print_of(bytes: &[u8]) -> u64 {
+    const WINDOW: usize = 16 << 10;
+    let len = bytes.len();
+    let mut print = 0u128;
+    let mut take = |from: usize, n: usize| {
+        print = print.rotate_left(37) ^ digest(&bytes[from..from + n]).0;
+    };
+    if len <= 3 * WINDOW {
+        take(0, len);
+    } else {
+        take(0, WINDOW);
+        take((len / 2) & !0xfff, WINDOW);
+        take(len - WINDOW, WINDOW);
+    }
+    let first = (print as u64 ^ (print >> 64) as u64).to_le_bytes();
+    u64::from_le_bytes(first) | 1
 }
 
 /// Frames a guarded texture is hashed at every check from its first check,
@@ -1589,6 +1631,18 @@ impl Staging {
                 stats::reason(3, 0);
                 return 0;
             }
+            // At its turn (or hot), unwritten: its fingerprint first.
+            let gate = turn_print();
+            // (Every eighth turn, about every 64 frames, it is hashed whole all
+            // the same: a change outside the fingerprint's windows shows then.)
+            let whole_turn = (frame / HASH_EVERY).wrapping_add((start >> 20) as u64).is_multiple_of(8);
+            if gate != 0 && !exact && unwritten && last.print != 0 && (!hot || gate == 2) && !(turn && whole_turn) {
+                let now = stats::timed(stats::READ_NS, None, || fingerprint(start as u64, size as u64));
+                if now == last.print {
+                    stats::reason(13, 0);
+                    return 0;
+                }
+            }
             stats::reason(if !unwritten || exact { 4 } else if hot { 6 } else { 5 }, size as u64);
             blind = unwritten;
         } else {
@@ -1680,6 +1734,9 @@ impl Staging {
             stats::reason(11, size as u64);
             return with_title_stat(self.memory, size, |tiled| {
                 let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, tiled.len() as u64)), || digest(tiled));
+                if turn_print() != 0 {
+                    last.print = print_of(tiled);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
@@ -1698,6 +1755,9 @@ impl Staging {
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         stats::reason(12, size as u64);
         let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, tiled.len() as u64)), || digest(tiled));
+        if turn_print() != 0 {
+            last.print = print_of(tiled);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
@@ -2426,6 +2486,19 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod turn_print_tests {
+    /// The fingerprint of bytes already read is the one of title memory
+    /// holding them, small and large.
+    #[test]
+    fn turn_print_of_read_bytes_is_the_memory_fingerprint() {
+        for len in [1usize, 4096, 48 << 10, (48 << 10) + 1, 1 << 20, (3 << 20) + 123] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 31 + i / 7) as u8).collect();
+            assert_eq!(super::print_of(&bytes), super::fingerprint(bytes.as_ptr() as u64, len as u64), "{len}");
+        }
+    }
 }
 
 #[cfg(test)]
