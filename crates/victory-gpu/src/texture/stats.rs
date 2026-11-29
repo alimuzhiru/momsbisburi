@@ -67,6 +67,21 @@ pub(crate) fn timed<T>(what: usize, bytes_at: Option<(usize, u64)>, f: impl FnOn
     out
 }
 
+/// Why refreshes went where they did (count, bytes): 0 once and filled, 1
+/// watched and unwritten, 2 watched and written (read, detiled), 3 guarded
+/// and unwritten, 4 guarded and written (or exact), 5 guarded, its hash
+/// turn, 6 guarded and hot, 7 neither watched nor guarded, 8 read through
+/// the kernel (remapping), 9 partly mapped and passed over, 10 partly mapped
+/// and read, 11 through the copy (soft views), 12 read in place.
+static REASONS: [[AtomicU64; 2]; 13] = [const { [const { AtomicU64::new(0) }; 2] }; 13];
+
+pub(crate) fn reason(i: usize, bytes: u64) {
+    if on() {
+        REASONS[i][0].fetch_add(1, Relaxed);
+        REASONS[i][1].fetch_add(bytes, Relaxed);
+    }
+}
+
 /// The line, per frame over `frames`.
 pub(crate) fn line(frames: f64) {
     if !on() {
@@ -98,5 +113,14 @@ pub(crate) fn line(frames: f64) {
     }
     let wall = SUBMIT_WALL[0].swap(0, Relaxed) as f64 / 1e6 / frames;
     let front = SUBMIT_WALL[1].swap(0, Relaxed) as f64 / frames;
+    use std::fmt::Write;
+    for (i, r) in REASONS.iter().enumerate() {
+        let _ = write!(
+            text,
+            "r{i}={:.1} r{i}mb={:.1} ",
+            r[0].swap(0, Relaxed) as f64 / frames,
+            r[1].swap(0, Relaxed) as f64 / 1e6 / frames
+        );
+    }
     tracing::info!("detile stats per frame: {text}subwall={wall:.2} frontdue={front:.1} (VICTORY_DETILE_STATS=1)");
 }

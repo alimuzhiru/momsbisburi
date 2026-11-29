@@ -1516,12 +1516,15 @@ impl Staging {
         let _force = Force(FORCE_CPU.replace(exact || BAKING.get()));
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && !exact && last.hash.is_some() {
+            stats::reason(0, 0);
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
             if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+                stats::reason(1, 0);
                 return 0;
             }
+            stats::reason(2, size as u64);
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
@@ -1564,9 +1567,13 @@ impl Staging {
             }
             let hot = hot_textures() && frame < last.hot_until;
             if !exact && unwritten && !turn && !hot {
+                stats::reason(3, 0);
                 return 0;
             }
+            stats::reason(if !unwritten || exact { 4 } else if hot { 6 } else { 5 }, size as u64);
             blind = unwritten;
+        } else {
+            stats::reason(7, size as u64);
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
@@ -1587,6 +1594,7 @@ impl Staging {
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
             let Some(mapped) = crate::watch::title_memory_reading_now() else {
+                stats::reason(8, size as u64);
                 return self.refresh_unlocked(last, size);
             };
             mapped
@@ -1616,8 +1624,10 @@ impl Staging {
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
             if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+                stats::reason(9, 0);
                 return 0;
             }
+            stats::reason(10, size as u64);
             last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
@@ -1648,6 +1658,7 @@ impl Staging {
         // bytes come from the pages, through the copy. `_mapped` is held: no
         // view becomes one of those before the read in place below is done.)
         if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
+            stats::reason(11, size as u64);
             return with_title_stat(self.memory, size, |tiled| {
                 let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, tiled.len() as u64)), || digest(tiled));
                 #[cfg(feature = "diagnostics")]
@@ -1666,6 +1677,7 @@ impl Staging {
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
+        stats::reason(12, size as u64);
         let hash = crate::texture::stats::timed(crate::texture::stats::HASH_NS, Some((crate::texture::stats::HASH_BYTES, tiled.len() as u64)), || digest(tiled));
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
