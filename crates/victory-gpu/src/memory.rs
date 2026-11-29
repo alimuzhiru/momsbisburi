@@ -305,6 +305,9 @@ struct Memory {
     /// The CPU's entries (number, offset), and the copy shaders read.
     directory: (*mut u32, Arc<Shadow>),
     faults: (ID3D12Resource, *mut u32, u64),
+    /// The faults of the structure builder's own dispatches, apart (to tell
+    /// what the builder read without a copy from what the walkers did).
+    faults_built: (ID3D12Resource, *mut u32, u64),
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
@@ -365,6 +368,10 @@ struct Stats {
     uses: [u64; 2],
     faults: u64,
     unknown: u64,
+    /// Of `faults`, pages the builder's dispatches touched, and of those the
+    /// ones still without a copy after the faults were taken.
+    faults_built: u64,
+    built_left: u64,
     /// Pages given the page of zeros ([`zero_refused`]).
     zeroed: u64,
     back: u64,
@@ -408,10 +415,17 @@ impl Memory {
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
+        let (built, built_data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        crate::host::name(&built, || "title memory by address: faults of the builder".into());
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(built_data, 0, MEMORY_FAULTS as usize * 4) };
+        // SAFETY: a live buffer.
+        let built_gpu = unsafe { built.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         Some(Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
+            faults_built: (built, built_data.cast::<u32>(), built_gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
@@ -1043,22 +1057,28 @@ impl Memory {
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
-        for i in 1..MEMORY_FAULTS as usize {
-            // SAFETY: inside the faults' mapping; the GPU may be writing,
-            // a number missed now is written again next frame.
-            let at = unsafe { self.faults.1.add(i) };
-            // SAFETY: as above.
-            let page = unsafe { at.read_volatile() };
-            if page != 0 {
-                pages.push(u64::from(page));
+        let mut built = Vec::new();
+        for (buffer, into) in [(self.faults.1, &mut pages), (self.faults_built.1, &mut built)] {
+            for i in 1..MEMORY_FAULTS as usize {
+                // SAFETY: inside the faults' mapping; the GPU may be writing,
+                // a number missed now is written again next frame.
+                let at = unsafe { buffer.add(i) };
                 // SAFETY: as above.
-                unsafe { at.write_volatile(0) };
+                let page = unsafe { at.read_volatile() };
+                if page != 0 {
+                    into.push(u64::from(page));
+                    // SAFETY: as above.
+                    unsafe { at.write_volatile(0) };
+                }
             }
         }
+        self.stats.faults_built += built.len() as u64;
+        pages.extend_from_slice(&built);
         if pages.is_empty() {
             return;
         }
         pages.sort_unstable();
+        pages.dedup();
         let (most, all, ahead) = faults_taken();
         let mut made = 0;
         for &page in &pages {
@@ -1083,6 +1103,21 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        self.stats.built_left += built.iter().filter(|&&p| self.copy_of(p).is_none_or(|_| self.is_zeroed(p))).count() as u64;
+        if !built.is_empty() {
+            static SAID_BUILT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let said = SAID_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if said < 40 || said.is_multiple_of(100) {
+                let some: Vec<String> = built.iter().step_by(built.len().div_ceil(12)).map(|&p| format!("{:#x}", p * PAGE)).collect();
+                tracing::warn!(
+                    frame = self.frame,
+                    pages = built.len(),
+                    left = built.iter().filter(|&&p| self.copy_of(p).is_none_or(|_| self.is_zeroed(p))).count(),
+                    ?some,
+                    "title memory by address: the structure builder's dispatches touched pages that had no copy (what they read was 0, what they stored dropped)"
+                );
+            }
+        }
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let said = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1168,7 +1203,7 @@ impl Memory {
         let s = std::mem::take(&mut self.stats);
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
-             {:.1} pages that had no copy, {:.1} pages turned down ({:.1} given zeros, {} reading them), {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
+             {:.1} pages that had no copy ({:.1} of them the builder's, {:.1} of those left without one), {:.1} pages turned down ({:.1} given zeros, {} reading them), {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
@@ -1178,6 +1213,8 @@ impl Memory {
             s.uses[0] as f64 / frames,
             s.uses[1] as f64 / frames,
             s.faults as f64 / frames,
+            s.faults_built as f64 / frames,
+            s.built_left as f64 / frames,
             s.unknown as f64 / frames,
             s.zeroed as f64 / frames,
             self.zeroed.len(),
@@ -1487,6 +1524,7 @@ pub(crate) fn ready(
     }
     if first_read {
         list.keep(&m.faults.0);
+        list.keep(&m.faults_built.0);
         #[cfg(feature = "diagnostics")]
         m.dump(list, addresses);
     }
@@ -1497,7 +1535,7 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     Some(Ready {
         directory: directory.gpu(directory.span().0),
-        faults: m.faults.2,
+        faults: if builds { m.faults_built.2 } else { m.faults.2 },
         base,
     })
 }
