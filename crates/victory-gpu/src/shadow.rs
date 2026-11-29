@@ -1575,6 +1575,12 @@ fn spin(there: impl Fn() -> bool) {
 
 /// How many threads are kept for [`wide`].
 fn wide_threads() -> usize {
+    // `VICTORY_WIDE_HELPERS=<n>` (2..=20): that many instead of a quarter of
+    // the logical processors, at most 6 (2026-11-29: Series S gameplay spent
+    // ~35 ms a frame in "copies" with 6 of 24 processors helping).
+    if let Some(n) = std::env::var("VICTORY_WIDE_HELPERS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(2, 20);
+    }
     std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
 }
 
