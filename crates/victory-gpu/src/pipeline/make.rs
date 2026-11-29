@@ -82,6 +82,27 @@ fn every(shaders: &[Arc<Shader>]) -> u64 {
     shaders.iter().find_map(|s| list.iter().find(|(h, _)| *h == s.hash).map(|e| e.1)).unwrap_or(1)
 }
 
+/// `VICTORY_EVERY_TOGGLE=<seconds>` (off): [`every`] holds only in every
+/// other window of so many seconds (off first), to compare the picture with
+/// and without it in one run, in the same view. Each change is logged.
+fn every_now() -> bool {
+    static AT: OnceLock<(std::time::Instant, u64)> = OnceLock::new();
+    static WAS: AtomicU64 = AtomicU64::new(u64::MAX);
+    let (start, secs) = *AT.get_or_init(|| {
+        let secs = std::env::var("VICTORY_EVERY_TOGGLE").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        (std::time::Instant::now(), secs)
+    });
+    if secs == 0 {
+        return true;
+    }
+    let window = start.elapsed().as_secs() / secs;
+    let on = window % 2 == 1;
+    if WAS.swap(window, Ordering::Relaxed) != window {
+        tracing::info!(on, window, "VICTORY_EVERY now (VICTORY_EVERY_TOGGLE)");
+    }
+    on
+}
+
 /// Draws and dispatches left out by [`every`] since the start.
 static EVERY_OUT: AtomicU64 = AtomicU64::new(0);
 
@@ -346,7 +367,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
     }
-    if p.every > 1 && !crate::frame::current().is_multiple_of(p.every) {
+    if p.every > 1 && every_now() && !crate::frame::current().is_multiple_of(p.every) {
         let n = EVERY_OUT.fetch_add(1, Ordering::Relaxed) + 1;
         if n.is_power_of_two() {
             tracing::info!(n, every = p.every, "draws and dispatches left out in this frame (VICTORY_EVERY), since the start");
