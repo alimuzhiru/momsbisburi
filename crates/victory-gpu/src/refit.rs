@@ -8,8 +8,8 @@
 //! positions), 360 to 543 dispatches a frame in the city (run ct-bvh-a),
 //! with 50 to 80 ms on the card against 6 to 20 without it. A refit keeps a
 //! structure's shape, so one that is left out leaves last frame's structure:
-//! whole, only a frame older (the GDK's model: structures built offline,
-//! then only the top level and the updates of the dynamic ones at runtime).
+//! whole, only a frame older (the usual model for ray tracing: static structures
+//! built once, then only the top level and the dynamic ones updated each frame).
 //!
 //! A **run** is the builder's dispatches one after another in a list with
 //! no other draw or dispatch between them (one or more of the title's build

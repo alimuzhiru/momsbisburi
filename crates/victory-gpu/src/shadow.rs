@@ -2138,7 +2138,7 @@ static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
-/// console, the GDK's read-back memory is cacheable).
+/// console; memory a CPU reads back is the cacheable kind).
 pub fn title_memory_write_combined(at: usize, len: usize) {
     if len == 0 {
         return;
@@ -2153,8 +2153,8 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
 static STANDARD: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
 
 /// The title asked for `[at, at + len)` in standard-bandwidth memory, the
-/// console's slower 3 GB (the GDK: titles put there what the CPU uses and
-/// what is seldom sampled; GPU-optimal is 0x280 and 0x380). [`wc_bar`] keeps
+/// console's slower 3 GB (what the CPU uses and the GPU seldom samples; the
+/// title's GPU-heavy regions come with 0x280 or 0x380, as seen in its calls). [`wc_bar`] keeps
 /// copies of such memory out of card memory the CPU maps: room on a 12 GB
 /// card goes to what the card reads most. (Grand Theft Auto VI asks for no
 /// write-combined memory there: its 0x2404 regions are 0x283, or mapped
@@ -2234,8 +2234,8 @@ fn wc_no_back() -> bool {
 /// off by default).
 ///
 /// Why: the copy-back of a write-combined copy is not for the title's CPU,
-/// which never reads write-combined memory (the GDK's rule: written by the
-/// CPU, read by the GPU; results the CPU reads go to cacheable memory), but
+/// which does not read write-combined memory back (reading it is very slow on any
+/// CPU, so such memory is written by the CPU and read by the GPU), but
 /// for the next refresh: with whole pages sent up, title memory has to hold
 /// what shaders wrote or the page goes up with older bytes over it. That is
 /// what made the picture dark with every size left on the card (runs
