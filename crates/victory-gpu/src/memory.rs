@@ -241,6 +241,14 @@ fn most_pages() -> usize {
     })
 }
 
+/// Fault areas of the builder's dispatches, one per pipeline.
+const AREAS: usize = 64;
+
+/// Whether a dispatch's arguments are noted again for its fault area.
+fn frame_is_said(frame: u64) -> bool {
+    frame.is_multiple_of(64)
+}
+
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -308,6 +316,13 @@ struct Memory {
     /// The faults of the structure builder's own dispatches, apart (to tell
     /// what the builder read without a copy from what the walkers did).
     faults_built: (ID3D12Resource, *mut u32, u64),
+    /// The builder's fault areas by pipeline (diagnostics names them; area 0:
+    /// unnamed or past [`AREAS`]), with the last dispatch's root addresses
+    /// and constants, and per area since the last line pages touched and
+    /// pages left without a copy.
+    areas: HashMap<String, usize>,
+    area_last: Vec<String>,
+    area_pages: Vec<(u64, u64)>,
     /// Copy `n` is `copies[n - 1]`.
     copies: Vec<Arc<Shadow>>,
     /// Places of title buffers' copies among `copies`.
@@ -415,10 +430,10 @@ impl Memory {
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
-        let (built, built_data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        let (built, built_data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4 * AREAS as u64)?;
         crate::host::name(&built, || "title memory by address: faults of the builder".into());
         // SAFETY: as above.
-        unsafe { std::ptr::write_bytes(built_data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(built_data, 0, MEMORY_FAULTS as usize * 4 * AREAS) };
         // SAFETY: a live buffer.
         let built_gpu = unsafe { built.GetGPUVirtualAddress() };
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
@@ -426,6 +441,9 @@ impl Memory {
             directory: (entries as *mut u32, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             faults_built: (built, built_data.cast::<u32>(), built_gpu),
+            areas: HashMap::new(),
+            area_last: vec![String::new(); AREAS],
+            area_pages: vec![(0, 0); AREAS],
             copies: Vec::new(),
             numbers: HashMap::new(),
             arenas: Vec::new(),
@@ -1058,7 +1076,14 @@ impl Memory {
     fn take_faults(&mut self) {
         let mut pages = Vec::new();
         let mut built = Vec::new();
-        for (buffer, into) in [(self.faults.1, &mut pages), (self.faults_built.1, &mut built)] {
+        let mut by_area: Vec<(usize, u64)> = Vec::new();
+        for area in 0..=AREAS {
+            let (buffer, into) = if area == 0 {
+                (self.faults.1, &mut pages)
+            } else {
+                // SAFETY: inside the builder's faults' mapping.
+                (unsafe { self.faults_built.1.add((area - 1) * MEMORY_FAULTS as usize) }, &mut built)
+            };
             for i in 1..MEMORY_FAULTS as usize {
                 // SAFETY: inside the faults' mapping; the GPU may be writing,
                 // a number missed now is written again next frame.
@@ -1067,6 +1092,9 @@ impl Memory {
                 let page = unsafe { at.read_volatile() };
                 if page != 0 {
                     into.push(u64::from(page));
+                    if area > 0 {
+                        by_area.push((area - 1, u64::from(page)));
+                    }
                     // SAFETY: as above.
                     unsafe { at.write_volatile(0) };
                 }
@@ -1103,6 +1131,12 @@ impl Memory {
             }
         }
         self.stats.faults += pages.len() as u64;
+        for &(area, page) in &by_area {
+            let left = self.copy_of(page).is_none_or(|_| self.is_zeroed(page));
+            let e = &mut self.area_pages[area];
+            e.0 += 1;
+            e.1 += u64::from(left);
+        }
         self.stats.built_left += built.iter().filter(|&&p| self.copy_of(p).is_none_or(|_| self.is_zeroed(p))).count() as u64;
         if !built.is_empty() {
             static SAID_BUILT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1244,6 +1278,17 @@ impl Memory {
                 self.stale.len()
             );
         }
+        let mut areas: Vec<(usize, (u64, u64))> = self.area_pages.iter().copied().enumerate().filter(|a| a.1.0 > 0).collect();
+        areas.sort_by_key(|a| std::cmp::Reverse(a.1.1));
+        for (area, (n, left)) in areas.into_iter().take(8) {
+            tracing::info!(
+                "title memory by address: the builder's pages without a copy by pipeline, per frame: {:.1} touched, {:.1} left without one: {}",
+                n as f64 / frames,
+                left as f64 / frames,
+                if self.area_last[area].is_empty() { "(unnamed)" } else { &self.area_last[area] }
+            );
+        }
+        self.area_pages.iter_mut().for_each(|a| *a = (0, 0));
         self.stats.from = Some((now, self.frame));
     }
 }
@@ -1370,12 +1415,25 @@ pub(crate) fn ready(
     constants: &[u32],
     use_: Use,
     threads: Option<[u32; 3]>,
+    who: &str,
 ) -> Option<Ready> {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    // The builder's dispatch's fault area (by pipeline, named in diagnostics).
+    let area = if use_ != Use::Reads && !who.is_empty() {
+        let next = m.areas.len() + 1;
+        let area = *m.areas.entry(who.to_owned()).or_insert(if next < AREAS { next } else { 0 });
+        if m.area_last[area].is_empty() || frame_is_said(m.frame) {
+            let some: Vec<String> = addresses.iter().take(6).map(|a| format!("{a:#x}")).collect();
+            m.area_last[area] = format!("{who} threads {threads:?} views {some:?} constants {:x?}", &constants[..constants.len().min(12)]);
+        }
+        area
+    } else {
+        0
+    };
     let frame = crate::frame::current();
     if m.frame != frame {
         m.frame = frame;
@@ -1535,7 +1593,7 @@ pub(crate) fn ready(
     let directory = &m.directory.1;
     Some(Ready {
         directory: directory.gpu(directory.span().0),
-        faults: if builds { m.faults_built.2 } else { m.faults.2 },
+        faults: if builds { m.faults_built.2 + area as u64 * u64::from(MEMORY_FAULTS) * 4 } else { m.faults.2 },
         base,
     })
 }

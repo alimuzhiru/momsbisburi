@@ -1752,7 +1752,12 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        // Diagnostics: the builder's faults by pipeline.
+        #[cfg(feature = "diagnostics")]
+        let who = crate::pipeline::host_pipeline(self.pipeline as This).map(|p| p.name.to_string()).unwrap_or_default();
+        #[cfg(not(feature = "diagnostics"))]
+        let who = String::new();
+        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads, &who)
     }
 
     /// The bound heap holding `handle`.
