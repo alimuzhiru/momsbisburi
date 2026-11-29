@@ -184,6 +184,11 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    // A reservation of ours with write watching: a submission's one asking
+    // joins ranges inside it, never across its ends (`VICTORY_WW_BATCH`).
+    if !at.is_null() && constrained && kind & MEM_WRITE_WATCH != 0 {
+        victory_gpu::title_memory_watched(at as usize, size);
+    }
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);

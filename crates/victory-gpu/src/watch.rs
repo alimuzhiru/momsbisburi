@@ -259,56 +259,104 @@ thread_local! {
 /// last asked, in order, each once, with their written parts; `None` if the range is not write-watched
 /// memory of one reservation. The caller holds the range ([`Asking`]).
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
+    kernel_written_in(first, last, crate::ww::room())
+}
+
+/// [`kernel_written`] with answer room for `room` pages a call (0: all of
+/// the range's).
+fn kernel_written_in(first: usize, last: usize, room: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
-    FOUND.with(|found| {
-        let mut found = found.borrow_mut();
-        let mut count = (last - first) * PAGE / KERNEL_PAGE;
-        if found.len() < count {
-            found.resize(count, 0);
-        }
-        let mut granularity = 0;
-        #[cfg(feature = "diagnostics")]
-        let started = std::time::Instant::now();
-        // SAFETY: the answer buffer holds `count` entries.
-        let _kernel = crate::waits::begin(crate::waits::GET_WRITE_WATCH);
-        let failed = unsafe {
-            GetWriteWatch(
-                WRITE_WATCH_FLAG_RESET,
-                (first * PAGE) as *const _,
-                (last - first) * PAGE,
-                found.as_mut_ptr().cast(),
-                &mut count,
-                &mut granularity,
-            )
-        } != 0;
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(10, u64::from(failed));
-            tally(11, started.elapsed().as_nanos() as u64);
-        }
-        if failed {
-            return None;
-        }
-        #[cfg(feature = "diagnostics")]
-        {
-            tally(12, count as u64);
-            use crate::copystat::{C, add};
-            add(C::Watches, 1);
-            add(C::WatchUs, started.elapsed().as_micros() as u64);
-            slow(started.elapsed().as_micros() as u64);
-            tally(0, 1);
-            tally(1, ((last - first) * (PAGE >> 10)) as u64);
-        }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
-        for &at in &found[..count] {
+    let pages_of = |found: &[usize], pages: &mut Vec<(usize, u16)>| {
+        for &at in found {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
             match pages.last_mut() {
                 Some((last, parts)) if *last == page => *parts |= part,
                 _ => pages.push((page, part)),
             }
         }
-        Some(pages)
+    };
+    FOUND.with(|found| {
+        let mut found = found.borrow_mut();
+        let whole = (last - first) * PAGE / KERNEL_PAGE;
+        // The answer room (`VICTORY_WW_BUF`): the kernel's cost grows with
+        // it, found or not (crate::ww).
+        let room = match room {
+            0 => whole,
+            n => n.min(whole).max(1),
+        };
+        if found.len() < room {
+            found.resize(room, 0);
+        }
+        let mut pages: Vec<(usize, u16)> = Vec::new();
+        let mut from = first * PAGE;
+        let end = last * PAGE;
+        let mut more = false;
+        loop {
+            let mut count = room;
+            let mut granularity = 0;
+            #[cfg(feature = "diagnostics")]
+            let started = std::time::Instant::now();
+            let timer = crate::ww::counting().then(std::time::Instant::now);
+            // SAFETY: the answer buffer holds `count` entries.
+            let _kernel = crate::waits::begin(crate::waits::GET_WRITE_WATCH);
+            let failed = unsafe {
+                GetWriteWatch(
+                    WRITE_WATCH_FLAG_RESET,
+                    from as *const _,
+                    end - from,
+                    found.as_mut_ptr().cast(),
+                    &mut count,
+                    &mut granularity,
+                )
+            } != 0;
+            drop(_kernel);
+            if let Some(t) = timer {
+                crate::ww::called((end - from) / PAGE, if failed { 0 } else { count }, t.elapsed().as_nanos() as u64, failed, more);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(10, u64::from(failed));
+                tally(11, started.elapsed().as_nanos() as u64);
+            }
+            if failed {
+                if !more {
+                    return None;
+                }
+                // Refused after an earlier part of the same asking reset
+                // its pages (the memory went meanwhile): what was not asked
+                // counts as written whole, nothing is lost.
+                for page in from / PAGE..last {
+                    match pages.last_mut() {
+                        Some((p, parts)) if *p == page => *parts = WHOLE,
+                        _ => pages.push((page, WHOLE)),
+                    }
+                }
+                return Some(pages);
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(12, count as u64);
+                use crate::copystat::{C, add};
+                add(C::Watches, 1);
+                add(C::WatchUs, started.elapsed().as_micros() as u64);
+                slow(started.elapsed().as_micros() as u64);
+                tally(0, 1);
+                tally(1, ((end - from) >> 10) as u64);
+            }
+            pages_of(&found[..count], &mut pages);
+            // The room filled: the kernel reset only what it reported (in
+            // address order); the rest is asked from the page after.
+            if count < room || count == 0 {
+                return Some(pages);
+            }
+            let next = (found[count - 1] / KERNEL_PAGE + 1) * KERNEL_PAGE;
+            if next >= end {
+                return Some(pages);
+            }
+            from = next;
+            more = true;
+        }
     })
 }
 
@@ -364,6 +412,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     if pieces.len() < 2 {
         return;
     }
+    let _site = (crate::ww::site() == crate::ww::WRITES).then(|| crate::ww::Site::set(crate::ww::FLUSH_AHEAD));
     pieces.sort_unstable();
     // The submission's one asking stands ([`ask_once`]): what it does not
     // hold is left to `writes`.
@@ -573,8 +622,115 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
+    crate::ww::event(crate::ww::ONCE);
+    if crate::ww::batch() {
+        let _site = crate::ww::Site::set(crate::ww::BATCH);
+        ask_batch(ranges);
+        return;
+    }
+    {
+        let _site = crate::ww::Site::set(crate::ww::ONCE_AHEAD);
+        ask_ahead(ranges);
+    }
+    let _site = crate::ww::Site::set(crate::ww::ONCE_REST);
     ask_rest(ranges);
+}
+
+/// [`ask_once`] with `VICTORY_WW_BATCH=1`: the same askings in one pass and
+/// one hold. The ranges (page ranges, in order, overlapping ones joined)
+/// are joined while the walk between them is at most
+/// [`crate::ww::gap_pages`], the run stays within [`AHEAD_MAX`], and both
+/// lie in the same write-watched reservation the runtime told of
+/// ([`crate::ww::reservation`]; ranges in none join only with ranges in
+/// none, as before). A range alone is asked in the same pass (as
+/// [`ask_rest`] did). A run the kernel refuses is asked by halves, down to
+/// ranges alone; a range refused alone, or view memory read-only by our
+/// hand (which the kernel would refuse), is left to [`writes`], which
+/// guards it as before. Everything asked is noted under one number, which
+/// stands until [`ask_once_end`].
+fn ask_batch(ranges: &[(usize, usize)]) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    if pieces.is_empty() {
+        return;
+    }
+    pieces.sort_unstable();
+    // Overlapping ranges are one (touching ones may be memory of two kinds:
+    // they are joined below, within a reservation).
+    let mut joined: Vec<(usize, usize)> = Vec::with_capacity(pieces.len());
+    for (a, b) in pieces {
+        match joined.last_mut() {
+            Some((_, last)) if a < *last => *last = (*last).max(b),
+            _ => joined.push((a, b)),
+        }
+    }
+    // View memory read-only by our hand: the kernel would refuse.
+    joined.retain(|&(a, b)| {
+        let guarded = light() && PROTECTED.any(a, b);
+        if guarded {
+            crate::ww::event(crate::ww::SKIPPED);
+        }
+        !guarded
+    });
+    if joined.is_empty() {
+        return;
+    }
+    let reservation = |page: usize| crate::ww::reservation(page * PAGE);
+    let gap = crate::ww::gap_pages();
+    let _all = Asking::hold_all();
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let mut i = 0;
+    while i < joined.len() {
+        let first = joined[i].0;
+        let mut last = joined[i].1;
+        let home = reservation(first);
+        let mut k = i + 1;
+        while k < joined.len() && joined[k].0 <= last + gap && joined[k].1.max(last) - first <= AHEAD_MAX {
+            let there = reservation(joined[k].0);
+            if there != home || home.is_some_and(|(_, end)| joined[k].1 * PAGE > end) {
+                crate::ww::event(crate::ww::CUT);
+                break;
+            }
+            last = last.max(joined[k].1);
+            k += 1;
+        }
+        ask_pieces(&joined[i..k], &mut asked, &mut written);
+        i = k;
+    }
+    note_hot(&written);
+    asked.sort_unstable();
+    let mut j = journal_mut();
+    let now = next_asking();
+    j.ahead_asked = now;
+    for (page, parts) in written {
+        j.note(page, parts, now);
+    }
+    j.kept = !asked.is_empty();
+    j.ahead = asked;
+}
+
+/// One kernel asking for `pieces` (page ranges in order, apart), by halves
+/// if refused, down to a piece alone; a piece refused alone is not added
+/// to `asked`.
+fn ask_pieces(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    let Some(&(first, _)) = pieces.first() else {
+        return;
+    };
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if let Some(pages) = kernel_written(first, last) {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_pieces(a, asked, written);
+    ask_pieces(b, asked, written);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
@@ -623,6 +779,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
 pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
+        crate::ww::event(crate::ww::ENDED);
         j.kept = false;
         j.ahead.clear();
     }
@@ -711,10 +868,12 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
+        crate::ww::event(crate::ww::W_AHEAD);
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
+        crate::ww::event(crate::ww::W_BITS);
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -727,18 +886,24 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // about any of it in between.
     let _range = Asking::hold(first, last);
     if let Some(known) = ahead(&journal()) {
+        crate::ww::event(crate::ww::W_AHEAD);
         return Some(known);
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse.)
     let refused = guarded && light() && PROTECTED.any(first, last);
     let pages = match if refused { None } else { kernel_written(first, last) } {
-        Some(pages) => pages,
+        Some(pages) => {
+            crate::ww::event(crate::ww::W_KERNEL);
+            pages
+        }
         None => {
             guards_asked = true;
             if !guarded {
+                crate::ww::event(crate::ww::W_NONE);
                 return None;
             }
+            crate::ww::event(crate::ww::W_GUARDS);
             #[cfg(feature = "diagnostics")]
             let guarding = std::time::Instant::now();
             let written = guard(first * PAGE, last * PAGE).map(|pages| pages.into_iter().map(|p| (p, WHOLE)).collect::<Vec<_>>());
@@ -2881,6 +3046,7 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    crate::ww::freed(at, len);
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -3752,6 +3918,120 @@ mod tests {
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_WW_BUF`: an asking whose answer room fills asks on from the
+    /// page after its last answer, and finds every written page once.
+    #[test]
+    fn ww_a_small_answer_room_finds_every_written_page() {
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 64 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let (first, last) = (p / PAGE, p / PAGE + 64);
+        let _ = kernel_written_in(first, last, 0);
+        // 37 pages and parts, some in the same page, some at its end.
+        let mut wrote = std::collections::BTreeMap::<usize, u16>::new();
+        for k in 0..37usize {
+            let page = (k * 7) % 64;
+            let part = (k * 5) % PARTS;
+            // SAFETY: committed pages of ours.
+            unsafe { ((p + page * PAGE + part * KERNEL_PAGE) as *mut u8).write_volatile(1) };
+            *wrote.entry(first + page).or_default() |= 1 << part;
+        }
+        for room in [1, 3, 16] {
+            let found = kernel_written_in(first, last, room).expect("watched");
+            assert_eq!(found.iter().copied().collect::<std::collections::BTreeMap<_, _>>(), wrote, "room {room}");
+            assert!(found.windows(2).all(|w| w[0].0 < w[1].0), "in order, each page once");
+            // Asked and reset: nothing left.
+            assert_eq!(kernel_written_in(first, last, 0).expect("watched"), Vec::new());
+            for (&page, &parts) in &wrote {
+                for part in 0..PARTS {
+                    if parts >> part & 1 != 0 {
+                        // SAFETY: as above.
+                        unsafe { ((page * PAGE + part * KERNEL_PAGE) as *mut u8).write_volatile(2) };
+                    }
+                }
+            }
+        }
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// `VICTORY_WW_BATCH`: the one asking in one pass notes what was written
+    /// in ranges of two reservations side by side (never one call across
+    /// both) and alone, the rest is answered from the journal, and a write
+    /// after it is found by the next asking.
+    #[test]
+    fn ww_one_pass_asking_misses_nothing() {
+        // Two reservations, end to end if the system lets us.
+        // SAFETY: fresh write-watched allocations, freed at the end.
+        let a = unsafe {
+            VirtualAlloc(std::ptr::null(), 64 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(a, 0);
+        // SAFETY: as above.
+        let b = unsafe {
+            VirtualAlloc((a + 64 * PAGE) as *const _, 64 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        // SAFETY: as above.
+        let b = if b != 0 {
+            b
+        } else {
+            unsafe { VirtualAlloc(std::ptr::null(), 64 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize }
+        };
+        // SAFETY: as above.
+        let far = unsafe {
+            VirtualAlloc(std::ptr::null(), 16 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert!(b != 0 && far != 0);
+        crate::ww::title_memory_watched(a, 64 * PAGE);
+        crate::ww::title_memory_watched(b, 64 * PAGE);
+        crate::ww::title_memory_watched(far, 16 * PAGE);
+        let ranges = [
+            (a + 2 * PAGE, a + 10 * PAGE),
+            (a + 8 * PAGE, a + 12 * PAGE),
+            (a + 60 * PAGE, a + 64 * PAGE),
+            (b, b + 3 * PAGE),
+            (b + 40 * PAGE, b + 41 * PAGE),
+            (far + PAGE, far + 2 * PAGE),
+        ];
+        // What was written before is taken first.
+        for &(s, e) in &ranges {
+            let _ = writes(s, e, false);
+        }
+        let hits = [a + 3 * PAGE + 5, a + 11 * PAGE, a + 63 * PAGE + 4096, b + 2 * PAGE, b + 40 * PAGE + 9000, far + PAGE + 1];
+        for &h in &hits {
+            // SAFETY: committed pages of ours.
+            unsafe { (h as *mut u8).write_volatile(1) };
+        }
+        let before = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+        ask_batch(&ranges);
+        for &(s, e) in &ranges {
+            let (_, pages) = asked(s, e).expect("asked in the one pass");
+            for &h in hits.iter().filter(|&&h| s <= h && h < e) {
+                assert!(pages.iter().any(|&(p, w)| p == h / PAGE && w > before), "{h:#x} in {s:#x}..{e:#x}");
+            }
+        }
+        ask_once_end();
+        // A write after the asking: the next one finds it.
+        // SAFETY: as above.
+        unsafe { ((b + 40 * PAGE) as *mut u8).write_volatile(3) };
+        let mid = ASKED.load(std::sync::atomic::Ordering::Relaxed);
+        ask_batch(&ranges);
+        let (_, pages) = asked(b + 40 * PAGE, b + 41 * PAGE).expect("asked");
+        assert!(pages.iter().any(|&(p, w)| p == b / PAGE + 40 && w > mid));
+        ask_once_end();
+        crate::ww::freed(a, 0);
+        crate::ww::freed(b, 0);
+        crate::ww::freed(far, 0);
+        // SAFETY: our allocations.
+        unsafe {
+            VirtualFree(a as *mut _, 0, MEM_RELEASE);
+            VirtualFree(b as *mut _, 0, MEM_RELEASE);
+            VirtualFree(far as *mut _, 0, MEM_RELEASE);
+        }
     }
 
     /// The runtime maps a view and then tells us; a copy's refresh on another
