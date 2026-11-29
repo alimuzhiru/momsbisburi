@@ -1058,32 +1058,10 @@ impl PreludeUpload {
 
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
+    /// Records the copy of the staging buffer into the host texture (see
+    /// [`record_prelude_uploads`] for several, with the card's detiling).
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
-        // `VICTORY_GPU_DETILE=1`: new tiled bytes are detiled by the card
-        // first, in the buffer, and the copies read them from there.
-        let detiled = match &self.staging.gpu {
-            Some(plan) if self.staging.gpu_fresh.swap(false, std::sync::atomic::Ordering::Relaxed) => {
-                // SAFETY: an open prelude list (its compute state is ours);
-                // the buffer lives with the list's steps and is in the common
-                // state between lists.
-                let recorded = unsafe { plan.record(list, &self.staging.buffer) };
-                if recorded {
-                    // SAFETY: as above.
-                    unsafe { list.ResourceBarrier(&[gpu::to_copy(&self.staging.buffer)]) };
-                    stats::add(stats::GPU_DISPATCHES, plan.dispatches() as u64);
-                } else {
-                    self.staging.gpu_fresh.store(true, std::sync::atomic::Ordering::Relaxed);
-                    self.staging.linear_ready();
-                }
-                recorded
-            }
-            _ => false,
-        };
-        self.record_copies(list);
-        if detiled {
-            // SAFETY: as above.
-            unsafe { list.ResourceBarrier(&[gpu::to_common(&self.staging.buffer)]) };
-        }
+        record_prelude_uploads(list, std::iter::once(self));
     }
 
     fn record_copies(&self, list: &ID3D12GraphicsCommandList) {
@@ -1113,6 +1091,47 @@ impl PreludeUpload {
             // SAFETY: an open list; both locations name live resources.
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
+    }
+}
+
+/// Records the uploads of a prelude: with `VICTORY_GPU_DETILE=1` first the
+/// card's detiling of every staging buffer that took new tiled bytes (all
+/// dispatches, then one barrier per buffer), then every copy, then the
+/// buffers back to the common state.
+pub(crate) fn record_prelude_uploads<'a>(list: &ID3D12GraphicsCommandList, uploads: impl Iterator<Item = &'a PreludeUpload> + Clone) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut written: Vec<ID3D12Resource> = Vec::new();
+    for upload in uploads.clone() {
+        let staging = &upload.staging;
+        let Some(plan) = &staging.gpu else { continue };
+        if !staging.gpu_fresh.swap(false, Relaxed) {
+            continue;
+        }
+        // SAFETY: an open prelude list (its compute state is ours); the
+        // buffer lives with the list's steps and is in the common state.
+        if unsafe { plan.record(list, &staging.buffer, staging.base) } {
+            stats::add(stats::GPU_DISPATCHES, plan.dispatches() as u64);
+            use windows::core::Interface;
+            if !written.iter().any(|b| b.as_raw() == staging.buffer.as_raw()) {
+                written.push(staging.buffer.clone());
+            }
+        } else {
+            staging.gpu_fresh.store(true, Relaxed);
+            staging.linear_ready();
+        }
+    }
+    if !written.is_empty() {
+        let barriers: Vec<_> = written.iter().map(gpu::to_copy).collect();
+        // SAFETY: an open list; live buffers.
+        unsafe { list.ResourceBarrier(&barriers) };
+    }
+    for upload in uploads {
+        upload.record_copies(list);
+    }
+    if !written.is_empty() {
+        let barriers: Vec<_> = written.iter().map(gpu::to_common).collect();
+        // SAFETY: as above.
+        unsafe { list.ResourceBarrier(&barriers) };
     }
 }
 
@@ -2325,27 +2344,27 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         })
         .flatten()
         .map(Box::new);
-    let shared = if let Some(plan) = &plan {
-        let made = {
+    // (Pieces of write-back blocks; a buffer of its own past a block.)
+    let shared_of = |size: u64| {
+        crate::pool::staging_shared(host, size).map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)).or_else(|| {
             let _census = crate::vram::tag(crate::vram::Kind::Staging);
-            host.shared_buffer(plan.size)
-        };
-        made.map(|(buffer, data)| {
-            // SAFETY: a mapping of `plan.size` bytes.
-            unsafe { plan.write_tables(data) };
-            (buffer, data)
+            host.shared_buffer(size).map(|(buffer, data)| (None, buffer, 0, data))
+        })
+    };
+    let shared = if let Some(plan) = &plan {
+        shared_of(plan.size).inspect(|(_, _, _, data)| {
+            // SAFETY: a mapping of `plan.size` bytes from `data`.
+            unsafe { plan.write_tables(*data) };
         })
     } else if mode == 2 && !on_demand {
-        let _census = crate::vram::tag(crate::vram::Kind::Staging);
-        host.shared_buffer(total)
+        shared_of(total)
     } else {
         None
     };
     let plan = if shared.is_some() { plan } else { None };
-    let pooled = if shared.is_some() { None } else { crate::pool::staging(host, total) };
     let found = match shared {
-        Some((buffer, data)) => Some((None, buffer, 0, data)),
-        None => pooled.map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
+        Some(found) => Some(found),
+        None => crate::pool::staging(host, total).map(|(piece, buffer, base, data)| (Some(piece), buffer, base, data)),
     };
     let (piece, buffer, base, data) = match found {
         Some(found) => found,

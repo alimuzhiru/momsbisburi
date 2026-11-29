@@ -7310,9 +7310,7 @@ impl HostList {
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
+                crate::texture::record_prelude_uploads(list, uploads.iter().map(|(upload, _)| upload));
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
@@ -7346,9 +7344,7 @@ impl HostList {
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
                 }
-                for (upload, _) in uploads {
-                    upload.record(list);
-                }
+                crate::texture::record_prelude_uploads(list, uploads.iter().map(|(upload, _)| upload));
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }

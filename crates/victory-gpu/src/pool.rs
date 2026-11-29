@@ -361,6 +361,9 @@ unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+/// Staging buffers in write-back memory shaders may write
+/// (`VICTORY_GPU_DETILE`, `crate::texture::gpu`).
+static STAGING_SHARED: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -382,12 +385,39 @@ pub(crate) fn memory() -> [u64; 2] {
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
-pub(crate) struct StagingPiece(Piece);
+pub(crate) struct StagingPiece(Piece, bool);
 
 impl Drop for StagingPiece {
     fn drop(&mut self) {
-        lock(&STAGING).give(self.0, now());
+        lock(if self.1 { &STAGING_SHARED } else { &STAGING }).give(self.0, now());
     }
+}
+
+/// As [`staging`], in write-back memory that shaders may write (blocks of
+/// [`crate::host::Host::shared_buffer`]).
+pub(crate) fn staging_shared(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    let _census = crate::vram::tag(crate::vram::Kind::Staging);
+    if !on() || bytes > BLOCK {
+        return None;
+    }
+    let bytes = bytes.next_multiple_of(512);
+    let (piece, memory, again) = lock(&STAGING_SHARED).take(bytes, 512, now(), || {
+        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+        if speculative && !crate::residency::allow_staging_growth(false) {
+            return None;
+        }
+        let (buffer, data) = host.shared_buffer(BLOCK)?;
+        crate::host::name(&buffer, || "write-back staging of textures (a block)".into());
+        Some(Upload(buffer, data))
+    })?;
+    let owned = StagingPiece(piece, true);
+    // SAFETY: the piece lies in the block's mapping.
+    let data = unsafe { memory.1.add(piece.start as usize) };
+    if again {
+        // SAFETY: the piece is ours alone.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+    }
+    Some((owned, memory.0, piece.start, data))
 }
 
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
@@ -411,7 +441,7 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
-    let owned = StagingPiece(piece);
+    let owned = StagingPiece(piece, false);
     // SAFETY: the piece lies in the block's mapping.
     let data = unsafe { memory.1.add(piece.start as usize) };
     if again {

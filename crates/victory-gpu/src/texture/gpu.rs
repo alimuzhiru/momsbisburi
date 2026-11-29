@@ -244,7 +244,7 @@ impl Plan {
     /// # Safety
     /// An open direct or compute list whose compute state may be replaced;
     /// `buffer` lives until it has run and is in the common state.
-    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource) -> bool {
+    pub(crate) unsafe fn record(&self, list: &ID3D12GraphicsCommandList, buffer: &ID3D12Resource, base: u64) -> bool {
         let Some(pass) = pass() else {
             return false;
         };
@@ -252,7 +252,7 @@ impl Plan {
         unsafe {
             list.SetComputeRootSignature(&pass.root);
             list.SetPipelineState(&pass.pso);
-            list.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(1, buffer.GetGPUVirtualAddress() + base);
             for (c, [x, y, z]) in &self.dispatches {
                 if *x == 0 || *y == 0 || *z == 0 {
                     continue;
@@ -399,7 +399,7 @@ mod tests {
             }
             crate::host::run_and_wait(host, |list| {
                 // SAFETY: an open list; the buffer is waited for.
-                unsafe { assert!(plan.record(list, &buffer), "no pipeline") };
+                unsafe { assert!(plan.record(list, &buffer, 0), "no pipeline") };
             })
             .expect("ran");
             // SAFETY: the card has run.
