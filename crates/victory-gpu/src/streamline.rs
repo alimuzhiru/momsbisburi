@@ -1389,6 +1389,22 @@ pub(crate) struct Presenting {
     frame: u32,
 }
 
+/// `VICTORY_FRAMEGEN_FRAMES=<1..3>`: frames DLSS Frame Generation makes
+/// between two rendered ones (1 = 2x, as before; 2 = 3x and 3 = 4x, DLSS 4
+/// multi frame generation on cards that offer it). More than the card's
+/// most (`slDLSSGGetState`'s numFramesToGenerateMax, logged with the memory
+/// estimate) falls back to what Streamline accepts.
+fn frames_to_generate() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_FRAMEGEN_FRAMES").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, 3);
+        if n > 1 {
+            tracing::info!(frames = n, "DLSS Frame Generation asked for {} frames per rendered one ({}x, VICTORY_FRAMEGEN_FRAMES)", n, n + 1);
+        }
+        n
+    })
+}
+
 /// Before our swap chain's Present of title frame `frame`: with frame
 /// generation, the frame's latency markers, constants and tags, and whether
 /// frame generation runs on it (it does when an upscaling was submitted
@@ -1509,6 +1525,7 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
         let mut options = abi::DlssgOptions::new(if on { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
         options.num_back_buffers = 2;
+        options.num_frames_to_generate = frames_to_generate();
         options.color_width = planes.size[0];
         options.color_height = planes.size[1];
         options.on_error_callback = Some(present_error);
@@ -1612,6 +1629,7 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
             let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
             options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF | abi::DLSSG_REQUEST_VRAM_ESTIMATE;
             options.num_back_buffers = 2;
+            options.num_frames_to_generate = frames_to_generate();
             let size = FG_SIZE.load(Relaxed);
             (options.color_width, options.color_height) = ((size >> 32) as u32, size as u32);
             options
