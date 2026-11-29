@@ -206,6 +206,11 @@ fn specular_cap() -> f32 {
     })
 }
 
+/// `VICTORY_REFL_SKY_LOCAL=1` (off; `VICTORY_AB` can name it): the sky cap is
+/// `VICTORY_REFL_SKY_CAP` times the light of the 5x5 cells around the point
+/// (the frame before), not of the room's mean: a dark corner or face keeps
+/// dark reflections in a room whose windows make the mean bright.
+///
 /// `VICTORY_REFL_SKY_CAP=<x>` (unset or 0: off): reflections of the opaque
 /// layer whose point the stand-in cannot place (its depth is far) keep the
 /// title's sky light only up to `x` times the room's slow mean.
@@ -307,7 +312,7 @@ fn title_colour() -> bool {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -317,7 +322,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float title_colour; float reflect_cap; float sky_cap;
+    float title_colour; float reflect_cap; float sky_cap; float sky_local;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -467,7 +472,23 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
         if (sky_cap <= 0.0) return;
         float3 sky = reflected[at.xy];
         sky = any(isnan(sky)) || any(isinf(sky)) ? 0.0 : max(sky, 0.0);
-        float most_sky = sky_cap * dot(cells[CELLS].rgb, LUMA);
+        // VICTORY_REFL_SKY_LOCAL: the light the 5x5 cells around the point
+        // send out instead of the room's mean, so that dark corners, faces and
+        // eyes keep dark reflections while a bright room's windows do not
+        // raise them (outdoors the cells around hold the sky itself).
+        float base = dot(cells[CELLS].rgb, LUMA);
+        if (sky_local > 0.0) {
+            uint cw, ch;
+            reflected.GetDimensions(cw, ch);
+            int2 q = int2((float2(at.xy) + 0.5) / float2(cw, ch) * float2(CX, CY));
+            float3 near_by = 0;
+            for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {
+                int2 cq = clamp(q + int2(x, y), int2(0, 0), int2(CX, CY) - 1);
+                near_by += cells[cq.y * CX + cq.x].rgb;
+            }
+            base = dot(near_by / 25.0, LUMA);
+        }
+        float most_sky = sky_cap * base;
         float has_sky = dot(sky, LUMA);
         if (has_sky > most_sky) reflected[at.xy] = sky * (most_sky / max(has_sky, 1e-6));
         return;
@@ -873,7 +894,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 15];
+    let mut words = [0u32; 16];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -889,6 +910,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // naming it (diagnostics builds), on and off while the title runs.
     let sky = if crate::toggled!("VICTORY_REFL_SKY_CAP_ON") { sky_cap() } else { 0.0 };
     words[14] = sky.to_bits();
+    words[15] = if crate::asked_for!("VICTORY_REFL_SKY_LOCAL") { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
