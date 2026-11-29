@@ -885,7 +885,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = if title_colour() { 1.0f32 } else { 0.0 }.to_bits();
     words[13] = specular_cap().to_bits();
-    words[14] = sky_cap().to_bits();
+    // `VICTORY_REFL_SKY_CAP_ON=0` turns the cap off; with `VICTORY_AB`
+    // naming it (diagnostics builds), on and off while the title runs.
+    let sky = if crate::toggled!("VICTORY_REFL_SKY_CAP_ON") { sky_cap() } else { 0.0 };
+    words[14] = sky.to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
