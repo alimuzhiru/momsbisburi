@@ -224,9 +224,117 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
         .collect()
 }
 
+/// The simulation's longest step (`VICTORY_MAX_STEP_MS=<ms>`, off without
+/// it). +0x2226040 makes each timer's step `min(dt, 1/15 s)`: a frame slower
+/// than 66.7 ms (under 15 fps) still moves game time only 66.7 ms, so the
+/// game plays in slow motion (10 fps: two thirds of its speed). The bound is
+/// loaded at +0x2226045, `vmovss xmm3, [rip+...]`, from a float of 1/15 in
+/// `.rdata` (+0x6159ec0) that other code may read too, so that constant is
+/// left alone: the load's displacement is pointed at another float of
+/// `.rdata` holding the bound asked for (100, 125, 150 and 200 ms exist
+/// there; a value with no such float is not patched, said so). From 67 to
+/// 500 ms; the title's own 66.7 ms with the switch unset.
+pub fn asked_max_step_ms() -> Option<u32> {
+    let spec = std::env::var("VICTORY_MAX_STEP_MS").ok()?;
+    let ms = spec.trim().parse::<u32>().ok().filter(|ms| (67..=500).contains(ms));
+    if ms.is_none() {
+        eprintln!("VIctory: VICTORY_MAX_STEP_MS={spec}: expected milliseconds from 67 to 500");
+    }
+    ms
+}
+
+/// `vmovss xmm3, dword [rip+0x3f33e73]` at +0x2226045 (the 1/15 s bound).
+pub const MAX_STEP_SITE: Site = Site { at: 0x2226045, kind: Kind::Load, bytes: &[0xc5, 0xfa, 0x10, 0x1d, 0x73, 0x3e, 0xf3, 0x03] };
+/// The title's `.rdata` (image offset, size), searched for the bound's float.
+pub const RDATA: (usize, usize) = (0x5f41000, 0x8a0c0c);
+
+/// The bound in seconds as the title's float.
+pub fn max_step_bits(ms: u32) -> [u8; 4] {
+    (ms as f32 / 1000.0).to_le_bytes()
+}
+
+/// The displacement that makes the load at `site` (8 bytes) read `target`
+/// (both image offsets), if it fits in 32 bits.
+pub fn load_disp(site: usize, target: usize) -> Option<i32> {
+    i32::try_from(target as i64 - (site as i64 + 8)).ok()
+}
+
+/// The first 4-byte aligned float equal to `bits` in `data`, as an offset.
+pub fn find_float(data: &[u8], bits: [u8; 4]) -> Option<usize> {
+    (0..data.len().saturating_sub(3)).step_by(4).find(|&i| data[i..i + 4] == bits)
+}
+
+/// Points the bound's load at a float of `ms` milliseconds (see
+/// [`asked_max_step_ms`]).
+///
+/// # Safety
+/// The image stays mapped and no thread runs its code yet.
+#[cfg(windows)]
+pub unsafe fn apply_max_step(base: usize, size: usize, ms: u32) -> Patched {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let site = &MAX_STEP_SITE;
+    let done = (|| {
+        if site.at + site.bytes.len() > size || RDATA.0 + RDATA.1 > size {
+            return Patched::Failed("outside the image");
+        }
+        // SAFETY: inside the mapped image (checked above).
+        let there = unsafe { std::slice::from_raw_parts((base + site.at) as *const u8, site.bytes.len()) };
+        if there != site.bytes {
+            return Patched::Differs;
+        }
+        // SAFETY: the title's .rdata, mapped and readable (checked above).
+        let rdata = unsafe { std::slice::from_raw_parts((base + RDATA.0) as *const u8, RDATA.1) };
+        let Some(found) = find_float(rdata, max_step_bits(ms)) else {
+            return Patched::Failed("no float of that value in the title's .rdata (try 100, 125, 150 or 200)");
+        };
+        let Some(disp) = load_disp(site.at, RDATA.0 + found) else {
+            return Patched::Failed("the float is out of reach");
+        };
+        let at = base + site.at + 4;
+        let mut old = 0;
+        // SAFETY: the load's 4 displacement bytes, made writable for this and
+        // put back; nothing runs them yet.
+        unsafe {
+            if VirtualProtect(at as *const _, 4, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return Patched::Failed("Windows would not make it writable");
+            }
+            std::ptr::copy_nonoverlapping(disp.to_le_bytes().as_ptr(), at as *mut u8, 4);
+            VirtualProtect(at as *const _, 4, old, &mut old);
+            FlushInstructionCache(GetCurrentProcess(), at as *const _, 4);
+        }
+        Patched::Done
+    })();
+    match done {
+        Patched::Done => tracing::info!(ms, "frame rate: the simulation's longest step raised from 66.7 ms (VICTORY_MAX_STEP_MS): real game speed down to {:.1} fps", 1000.0 / ms as f32),
+        Patched::Differs => tracing::warn!("frame rate: longest step not patched, the title's bytes there are not the ones expected (another build?)"),
+        Patched::Failed(why) => tracing::warn!(why, "frame rate: longest step not patched"),
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The load as the title has it reads +0x6159ec0 (1/15 s); the bounds
+    /// asked for get displacements that land on their floats.
+    #[test]
+    fn the_longest_step() {
+        let disp = i32::from_le_bytes([0x73, 0x3e, 0xf3, 0x03]);
+        assert_eq!(MAX_STEP_SITE.at as i64 + 8 + disp as i64, 0x6159ec0);
+        assert_eq!(load_disp(MAX_STEP_SITE.at, 0x6159ec0), Some(disp));
+        assert_eq!(max_step_bits(125), [0x00, 0x00, 0x00, 0x3e]);
+        assert_eq!(max_step_bits(100), [0xcd, 0xcc, 0xcc, 0x3d]);
+        let data = [0, 0, 0, 0, 0xcd, 0xcc, 0xcc, 0x3d, 0, 0, 0, 0x3e, 0, 0, 0, 0];
+        assert_eq!(find_float(&data, max_step_bits(100)), Some(4));
+        assert_eq!(find_float(&data, max_step_bits(125)), Some(8));
+        // Only aligned floats count: 0.1 starting at offset 1 is not one.
+        let unaligned = [0, 0xcd, 0xcc, 0xcc, 0x3d, 0, 0, 0];
+        assert_eq!(find_float(&unaligned, max_step_bits(100)), None);
+        assert_eq!(load_disp(0, 1 << 40), None);
+    }
 
     #[test]
     fn intervals_and_rates() {

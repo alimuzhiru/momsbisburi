@@ -276,6 +276,15 @@ pub fn run(
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
     }
+    // The simulation's longest step (VICTORY_MAX_STEP_MS, off without it):
+    // frames slower than the title's 1/15 s no longer play in slow motion.
+    #[cfg(windows)]
+    if execute && let Some(ms) = victory_loader::frame_rate::asked_max_step_ms() {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { victory_loader::frame_rate::apply_max_step(image.base(), size, ms) };
+        println!("frame rate: longest simulation step {ms} ms asked ({done:?})");
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
