@@ -537,8 +537,22 @@ impl Layout {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
     }
 
+    /// The byte offsets inside a block per axis (x, y, z) that
+    /// [`Layout::offset`] adds; `None` for linear and unaddressable layouts.
+    /// For copies done elsewhere (a compute shader on the host GPU).
+    pub fn block_offsets(&self) -> Option<[&[u32]; 3]> {
+        if self.pattern[0].is_empty() {
+            return None;
+        }
+        Some([&self.pattern[0], &self.pattern[1], &self.pattern[2]])
+    }
+
     /// The slice and the depth inside it for `z` (an array slice or a 3D
     /// depth slice).
+    pub fn split_slice(&self, z: u32) -> (u32, u32) {
+        self.split(z)
+    }
+
     fn split(&self, z: u32) -> (u32, u32) {
         if self.thick {
             (z / self.block[2], z % self.block[2])

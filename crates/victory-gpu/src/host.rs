@@ -11036,6 +11036,30 @@ pub(crate) fn transition(
     }
 }
 
+/// Sends a list of our own (recorded by `f`) on the direct queue and waits
+/// for it (tests and one-off work).
+#[cfg(test)]
+pub(crate) fn run_and_wait(host: &Host, f: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<()> {
+    use windows::Win32::Foundation::CloseHandle;
+    let (allocator, list) = host.make_prelude()?;
+    // SAFETY: objects of our own, waited for before they go.
+    unsafe {
+        allocator.Reset().ok()?;
+        list.Reset(&allocator, None).ok()?;
+        f(&list);
+        list.Close().ok()?;
+        let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+        let event = CreateEventW(None, false, false, None).ok()?;
+        host.queue.ExecuteCommandLists(&[Some(list.cast().ok()?)]);
+        let done = host.queue.Signal(&fence, 1).and_then(|()| fence.SetEventOnCompletion(1, event));
+        if done.is_ok() {
+            WaitForSingleObject(event, INFINITE);
+        }
+        let _ = CloseHandle(event);
+        done.ok()
+    }
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();

@@ -28,7 +28,8 @@ pub(crate) const DETILES: usize = 8;
 pub(crate) const ZERO_NS: usize = 9;
 pub(crate) const GPU_DETILES: usize = 10;
 pub(crate) const GPU_BYTES: usize = 11;
-const N: usize = 12;
+pub(crate) const GPU_DISPATCHES: usize = 12;
+const N: usize = 13;
 
 static STATS: [[AtomicU64; N]; 2] = [const { [const { AtomicU64::new(0) }; N] }; 2];
 /// The submitting thread's wall ns in texture refreshes (`refresh_textures`),
@@ -79,7 +80,7 @@ pub(crate) fn line(frames: f64) {
         let _ = write!(
             text,
             "{name}_n={:.1} {name}_ms={:.2} {name}_read={:.2} {name}_readmb={:.1} {name}_hash={:.2} {name}_hashmb={:.1} \
-             {name}_detile={:.2} {name}_detmb={:.1} {name}_dets={:.1} {name}_zero={:.2} {name}_gpun={:.1} {name}_gpumb={:.1} ",
+             {name}_detile={:.2} {name}_detmb={:.1} {name}_dets={:.1} {name}_zero={:.2} {name}_gpun={:.1} {name}_gpumb={:.1} {name}_disp={:.1} ",
             v[REFRESHES],
             v[REFRESH_NS] / 1e6,
             v[READ_NS] / 1e6,
@@ -92,6 +93,7 @@ pub(crate) fn line(frames: f64) {
             v[ZERO_NS] / 1e6,
             v[GPU_DETILES],
             v[GPU_BYTES] / 1e6,
+            v[GPU_DISPATCHES],
         );
     }
     let wall = SUBMIT_WALL[0].swap(0, Relaxed) as f64 / 1e6 / frames;
