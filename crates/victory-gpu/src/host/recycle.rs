@@ -238,6 +238,30 @@ pub(crate) fn take(kind: Kind, width: u64) -> Option<(ID3D12Resource, *mut u8)> 
     Some((buffer, data as *mut u8))
 }
 
+/// Releases every let-go buffer waiting for a request (not those still
+/// settling: a late reader may name them); their bytes
+/// (`VICTORY_MEM_GOVERNOR`).
+pub(crate) fn trim() -> u64 {
+    if !on() {
+        return 0;
+    }
+    let mut bytes = 0;
+    for pool in &POOLS {
+        let gone: Vec<Entry> = {
+            let mut pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(pool) = pool.as_mut() else { continue };
+            let gone: Vec<Entry> = pool.free.drain().flat_map(|(_, q)| q).collect();
+            pool.order.clear();
+            let w: u64 = gone.iter().map(|e| e.width).sum();
+            pool.free_bytes -= w.min(pool.free_bytes);
+            gone
+        };
+        bytes += gone.iter().map(|e| e.width).sum::<u64>();
+        drop(gone);
+    }
+    bytes
+}
+
 /// A buffer just made is kept, to be used again when let go.
 pub(crate) fn lend(kind: Kind, buffer: &ID3D12Resource, data: *mut u8, width: u64) {
     if !on() || !kind_on(kind) {

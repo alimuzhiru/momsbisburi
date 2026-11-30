@@ -317,6 +317,30 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Idle host lists past `keep` let go, the newest first; how many
+/// (`VICTORY_MEM_GOVERNOR`).
+#[cfg(windows)]
+pub(crate) fn trim_idle(keep: usize) -> usize {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut gone = Vec::new();
+        while idle.0.len() > keep
+            && let Some(i) = idle.0.pop()
+        {
+            idle.1 -= i.1.min(idle.1);
+            gone.push(i);
+        }
+        gone
+    };
+    let n = gone.len();
+    for Idle(list, _) in gone {
+        // Idle: reset, and every submission that named it has run.
+        list.give_prelude();
+        drop(list);
+    }
+    n
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]

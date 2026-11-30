@@ -461,6 +461,7 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
+    crate::governor::tick();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
@@ -2433,6 +2434,25 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 }
 
 /// Drops spare scratch chunks kept idle when host memory is pressured.
+/// The buffers kept to be used again let go (`VICTORY_MEM_GOVERNOR`).
+pub(crate) fn recycle_trim() -> u64 {
+    recycle::trim()
+}
+
+/// The preludes no list holds let go; how many (`VICTORY_MEM_GOVERNOR`).
+pub(crate) fn trim_preludes() -> usize {
+    let gone = std::mem::take(&mut *PRELUDES.lock().unwrap_or_else(|e| e.into_inner()));
+    PRELUDES_ALIVE.fetch_sub(gone.len() as u64, Ordering::Relaxed);
+    gone.len()
+}
+
+/// [`trim_spare_chunks`], with the bytes it let go (`VICTORY_MEM_GOVERNOR`).
+pub(crate) fn trim_spare_chunks_bytes() -> u64 {
+    let before = ALIVE[4].load(Ordering::Relaxed);
+    trim_spare_chunks();
+    before.saturating_sub(ALIVE[4].load(Ordering::Relaxed))
+}
+
 fn trim_spare_chunks() {
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());

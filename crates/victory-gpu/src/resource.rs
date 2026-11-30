@@ -2410,6 +2410,9 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Short of the PC's commit (`VICTORY_MEM_GOVERNOR`, level 2): every
+    // idle one goes after 1.5 s, whatever room the card has.
+    let (idle_ms, most) = if crate::governor::level() >= 2 { (idle_ms.min(1_500), u64::MAX) } else { (idle_ms, most) };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
