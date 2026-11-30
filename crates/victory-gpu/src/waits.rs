@@ -127,6 +127,11 @@ pub(crate) fn mark() {
     MINE.set(true);
 }
 
+/// Whether the calling thread is the submitting thread (marked or not counted).
+pub(crate) fn submitting_thread() -> bool {
+    MINE.get()
+}
+
 fn counted() -> bool {
     on() && MINE.get()
 }

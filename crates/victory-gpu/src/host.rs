@@ -11157,6 +11157,7 @@ impl Meter {
         submit_split_line(frames);
         prep::line(frames);
         crate::waits::line(frames);
+        crate::ww::line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
