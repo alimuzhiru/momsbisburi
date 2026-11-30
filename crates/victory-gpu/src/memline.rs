@@ -96,7 +96,7 @@ pub(crate) fn tick() {
         "memory (VICTORY_MEM_LINE, every {period} s): RAM private {} MB, working set {} MB, commit {} of {} MB, free {} MB, mirrors by pages {} MB (VICTORY_MIRROR_PACK); \
          card budget {} MB, in use {} MB (over the budget by {} MB), the PC's shared with the card in use {} MB; \
          texture blocks {} MB in {}: textures {} MB, holes {} MB free + {} MB resting (longest {} MB), {} blocks under a quarter used \
-         holding {} MB, {} draining; render targets hold {} MB (the most {} MB), room kept for them {} MB; \
+         holding {} MB, {} draining; render targets hold {} MB (the most {} MB), room kept for them {} MB (VICTORY_TARGETS_BY_PEAK={}); \
          room kept for card copies of title buffers {} MB; headroom {} MB; governor: free-RAM steps freed {} MB (VICTORY_MEM_GOVERNOR_FREE_MB), the process's commit fell {} MB while a level acted",
         mb(ram[0]),
         mb(ram[1]),
@@ -120,6 +120,7 @@ pub(crate) fn tick() {
         mb(targets),
         mb(crate::resource::targets_peak()),
         mb(crate::resource::targets_room_kept()),
+        u8::from(crate::resource::targets_by_peak()),
         mb(crate::shadow::card_room_kept()),
         mb(crate::vram::headroom()),
         mb(crate::governor::freed()),

@@ -2021,7 +2021,58 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    targets_kept(most, targets, now.saturating_sub(since), settle)
+    let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
+    if !targets_by_peak() {
+        return kept;
+    }
+    // Once they settled the first time (the rule above gave up the room),
+    // what they held at their most less what they hold now.
+    if kept == 0 && settle > 0 {
+        SETTLED.store(true, Relaxed);
+    }
+    targets_kept_by_peak(most, targets, targets_peak(), SETTLED.load(Relaxed))
+}
+
+/// The world's render targets settled once ([`targets_room_kept`]).
+#[cfg(windows)]
+static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_TARGETS_BY_PEAK=1` (off by default): once the world's render
+/// targets have settled the first time, the room the texture queue keeps
+/// for them ([`targets_room_kept`]) is what they held at their most less
+/// what they hold now, instead of nothing (or `VICTORY_CARD_ROOM_FOR_TARGETS_MB`
+/// less what they hold, for 20 s after each growth of 64 MiB).
+///
+/// The flat reserve is a guess made before the world (3,072 MB; 1,536 on
+/// Series S): at 1440p the targets level off at 2.1-2.9 GB, on Series S at
+/// 1.3 GB, so after a scene that let targets go the next one's burst either
+/// finds the room given up (the card filled with textures, the targets made
+/// past the budget) or a reserve larger than any scene needs. What they held
+/// at their most is what they need again; the room is kept for that alone,
+/// and comes back as they are let go. Before they first settle the flat
+/// reserve stands (the first world frame's burst is the largest).
+///
+/// The idea of sizing a reserve by what was seen rather than by a guess is
+/// Project Mandy's (GPL-3.0): its room for card copies of title buffers is
+/// "not more than such copies came to in any session" (`card_room_kept`).
+#[cfg(windows)]
+pub(crate) fn targets_by_peak() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TARGETS_BY_PEAK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("room for render targets by the most they held, once settled (VICTORY_TARGETS_BY_PEAK)");
+        }
+        on
+    })
+}
+
+/// [`targets_by_peak`]'s room: `most` less what the targets hold (`targets`)
+/// until they `settled` once, then their `peak` less what they hold, never
+/// more than `most`.
+#[cfg(any(windows, test))]
+fn targets_kept_by_peak(most: u64, targets: u64, peak: u64, settled: bool) -> u64 {
+    if settled { peak.saturating_sub(targets).min(most) } else { most.saturating_sub(targets) }
 }
 
 /// The bytes the render targets and other host copies the host itself
@@ -5448,6 +5499,22 @@ float4 lit() : SV_Target { return 1.0; }
         // given up; with 3,072 it was kept for good.
         assert_eq!(targets_kept(1536 * MIB, 1325 * MIB, 20_000, 20_000), 0);
         assert_eq!(targets_kept(most, 1325 * MIB, 600_000, 20_000), 1747 * MIB);
+    }
+
+    /// `VICTORY_TARGETS_BY_PEAK`: the flat room until the targets settle,
+    /// then room up to the most they held.
+    #[test]
+    fn room_for_targets_by_their_peak() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // Before they settle: as the flat rule.
+        assert_eq!(targets_kept_by_peak(most, 652 * MIB, 2432 * MIB, false), 2420 * MIB);
+        // Settled at their peak: nothing kept.
+        assert_eq!(targets_kept_by_peak(most, 2432 * MIB, 2432 * MIB, true), 0);
+        // A scene let 1 GB of them go: that much is kept for the next.
+        assert_eq!(targets_kept_by_peak(most, 1432 * MIB, 2432 * MIB, true), 1000 * MIB);
+        // Never more than the flat reserve.
+        assert_eq!(targets_kept_by_peak(1536 * MIB, 0, 2432 * MIB, true), 1536 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
