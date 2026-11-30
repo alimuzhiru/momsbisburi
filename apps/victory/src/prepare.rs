@@ -105,9 +105,9 @@ pub fn run(o: Options, compute_these: Option<String>) -> Result<()> {
     // Step 2: compute pipelines.
     say("step 2/3 building compute shaders");
     let step = Instant::now();
-    let (made, of, bad) = build_compute(compute, threads, o.again)?;
+    let (made, of, bad, ms) = build_compute(compute, threads, o.again)?;
     say(&format!(
-        "step 2/3 done: {made} of {of} compute pipelines built, {bad} could not be built; {:.0} s",
+        "step 2/3 done: {made} of {of} compute pipelines built, {bad} could not be built; {:.0} s ({ms})",
         step.elapsed().as_secs_f64()
     ));
 
@@ -327,7 +327,7 @@ fn translate_all(found: &Found, threads: usize) -> ([usize; 3], Vec<(blake3::Has
 /// Makes the compute pipelines not made before for this fingerprint, in
 /// processes of ours (`--compute-these`): how many were made, of how many,
 /// and how many could not be.
-fn build_compute(compute: Vec<(blake3::Hash, Vec<u8>)>, threads: usize, again: bool) -> Result<(usize, usize, usize)> {
+fn build_compute(compute: Vec<(blake3::Hash, Vec<u8>)>, threads: usize, again: bool) -> Result<(usize, usize, usize, String)> {
     let dir = folder()?;
     std::fs::create_dir_all(&dir)?;
     let fingerprint = victory_hle::known_pipelines::fingerprint();
@@ -358,6 +358,7 @@ fn build_compute(compute: Vec<(blake3::Hash, Vec<u8>)>, threads: usize, again: b
     let next = AtomicUsize::new(0);
     let made = AtomicUsize::new(0);
     let refused = AtomicUsize::new(0);
+    let times = Mutex::new(Vec::<f64>::new());
     let total = AtomicUsize::new(todo.len());
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join(DONE_FILE))?);
     let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join(BAD_FILE))?);
@@ -371,7 +372,8 @@ fn build_compute(compute: Vec<(blake3::Hash, Vec<u8>)>, threads: usize, again: b
                         while !rest.is_empty() {
                             let list: Vec<String> = rest.iter().map(usize::to_string).collect();
                             let args = ["prepare".to_owned(), "--compute-these".to_owned(), list.join(",")];
-                            let (n, ended) = child(&args, rest.len(), |n, _ms, there| {
+                            let (n, ended) = child(&args, rest.len(), |n, ms, there| {
+                                lock(&times).push(ms);
                                 made.fetch_add(1, Ordering::Relaxed);
                                 if !there {
                                     refused.fetch_add(1, Ordering::Relaxed);
@@ -401,7 +403,17 @@ fn build_compute(compute: Vec<(blake3::Hash, Vec<u8>)>, threads: usize, again: b
     });
     let _ = std::fs::remove_file(dir.join(COMPUTE_FILE));
     let refused = refused.into_inner();
-    Ok((made.into_inner().saturating_sub(refused), todo.len(), refused))
+    let mut times = times.into_inner().unwrap_or_else(|e| e.into_inner());
+    times.sort_by(f64::total_cmp);
+    let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+    let ms = format!(
+        "ms each: median {:.0}, p90 {:.0}, most {:.0}, sum {:.0} s",
+        at(0.5),
+        at(0.9),
+        times.last().copied().unwrap_or(0.0),
+        times.iter().sum::<f64>() / 1e3
+    );
+    Ok((made.into_inner().saturating_sub(refused), todo.len(), refused, ms))
 }
 
 /// What such a process does: makes the compute pipelines numbered `these`
