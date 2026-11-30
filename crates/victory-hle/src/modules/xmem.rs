@@ -1330,7 +1330,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         return 0;
     }
     lift_thread();
-    if side_by_side() > 1 && n > 1 {
+    if (side_by_side() > 1 || scatter_wide() > 1) && n > 1 {
         // Read before any lock is taken, as in `XMemMapPhysicalPages`.
         let wanted: Vec<(usize, usize)> = (0..n)
             // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
@@ -1650,6 +1650,30 @@ fn side_by_side() -> usize {
     }
 }
 
+/// (fox-cut) `VICTORY_SCATTER_WIDE=<threads>` (off unless over 1): the title's
+/// own `XMemMapPhysicalPagesScatter` calls are done by that many threads side
+/// by side even where [`side_by_side`] is 1 (`VICTORY_MAP_THREADS=1`, or
+/// `VICTORY_SOFT_VIEWS=copies`, whose page-mapping copies stay with one thread
+/// and in the books: [`map_aliases`] does not look at this). At scene cuts the
+/// title's one streaming thread spent 4 to 4.7 s of every 5 s in these calls,
+/// a page at a time, 0.3 to 0.45 ms each (runs cutD1, cutAoff: 20,000 unmaps
+/// and 12,000 maps in 15 s of the opening's beach montage), while the models it
+/// streams waited: low-detail stand-ins on screen.
+fn scatter_wide() -> usize {
+    static N: LazyLock<usize> = LazyLock::new(|| {
+        let n = std::env::var("VICTORY_SCATTER_WIDE").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(32);
+        if n > 1 && soft_views() & SOFT_POOL != 0 {
+            tracing::warn!("VICTORY_SCATTER_WIDE is not used with the title's views in the books (VICTORY_SOFT_VIEWS=1 or pool)");
+            return 0;
+        }
+        if n > 1 {
+            tracing::info!(threads = n, "the title's scatter mapping calls are done side by side (VICTORY_SCATTER_WIDE)");
+        }
+        n
+    });
+    *N
+}
+
 /// Threads while the title streams fast: they stand in the host's queue side
 /// by side, each for a millisecond or two a page in the world's first seconds.
 const WIDE: usize = 16;
@@ -1827,7 +1851,7 @@ mod pool {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-    use super::{Op, side_by_side};
+    use super::{Op, scatter_wide, side_by_side};
 
     struct Batch {
         ops: Vec<(Op, AtomicBool)>,
@@ -1864,7 +1888,7 @@ mod pool {
         static STARTED: std::sync::Once = std::sync::Once::new();
         let pool = POOL.get_or_init(|| Pool { batches: Mutex::default(), more: Condvar::new() });
         STARTED.call_once(|| {
-            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()))
+            let started = (1..super::asked_threads().unwrap_or(super::WIDE).max(side_by_side()).max(super::scatter_wide()))
                 .filter(|i| std::thread::Builder::new().name(format!("mapping {i}")).spawn(|| serve(pool)).is_ok())
                 .count();
             tracing::info!(started, "threads that map pages side by side (VICTORY_MAP_THREADS=1: none)");
@@ -1918,7 +1942,7 @@ mod pool {
         });
         let pool = pool();
         pool.batches.lock().unwrap_or_else(|e| e.into_inner()).push_back(batch.clone());
-        if n > side_by_side() {
+        if n > side_by_side().max(scatter_wide()) {
             pool.more.notify_all();
         } else {
             (1..n).for_each(|_| pool.more.notify_one());
