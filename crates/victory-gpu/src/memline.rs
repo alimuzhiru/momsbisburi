@@ -68,7 +68,6 @@ pub(crate) fn ram() -> Option<[u64; 5]> {
 static HOLES: AtomicU64 = AtomicU64::new(0);
 
 /// The texture blocks' holes at the last line, in bytes; 0 before.
-#[allow(dead_code)]
 pub(crate) fn holes() -> u64 {
     HOLES.load(Relaxed)
 }

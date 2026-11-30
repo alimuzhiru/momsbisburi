@@ -457,19 +457,56 @@ pub(crate) fn commit_fell() -> u64 {
 /// The stats overlay's "Mem / budget" row while the governor is on: the
 /// process's commit against what it may use, what the levels trimmed, and
 /// the level in force.
+///
+/// Then, compactly: what the free-RAM steps freed (`VICTORY_MEM_GOVERNOR_FREE_MB`,
+/// with the step in force) and the texture blocks' holes on the card at
+/// the last memory line (`crate::memline`), e.g.
+/// "21.9 / 40.2 GB, trimmed 0.0 · freed 0.4 (S2) · holes 1.3".
 pub(crate) fn overlay_text() -> Option<String> {
-    if !on() {
+    let free_on = free_floor() > 0;
+    if !on() && !free_on {
         return None;
     }
     let gb = |b: u64| b as f64 / GIB as f64;
     let level = LEVEL.load(Ordering::Relaxed);
-    Some(format!(
-        "{:.1} / {:.1} GB, trimmed {:.1}{}",
-        gb(SEEN[0].load(Ordering::Relaxed)),
-        gb(SEEN[1].load(Ordering::Relaxed)),
-        gb(TRIMMED[2].load(Ordering::Relaxed)),
-        if level > 0 { format!(" (L{level})") } else { String::new() }
-    ))
+    let mut text = if on() {
+        format!(
+            "{:.1} / {:.1} GB, trimmed {:.1}{}",
+            gb(SEEN[0].load(Ordering::Relaxed)),
+            gb(SEEN[1].load(Ordering::Relaxed)),
+            gb(TRIMMED[2].load(Ordering::Relaxed)),
+            if level > 0 { format!(" (L{level})") } else { String::new() }
+        )
+    } else {
+        String::new()
+    };
+    let step = FREE.lock().unwrap_or_else(|e| e.into_inner()).step;
+    overlay_tail(&mut text, free_on.then_some((freed(), step)), crate::memline::holes());
+    Some(text)
+}
+
+/// [`overlay_text`]'s compact tail: " · freed X (Sn)" when the free-RAM
+/// steps are on (`free`: bytes freed, the step in force), " · holes Y" when
+/// the texture blocks have holes (bytes), in GB.
+fn overlay_tail(text: &mut String, free: Option<(u64, u64)>, holes: u64) {
+    use std::fmt::Write;
+    let gb = |b: u64| b as f64 / GIB as f64;
+    let sep = |text: &mut String| {
+        if !text.is_empty() {
+            text.push_str(" \u{b7} ");
+        }
+    };
+    if let Some((freed, step)) = free {
+        sep(text);
+        let _ = write!(text, "freed {:.1}", gb(freed));
+        if step > 0 {
+            let _ = write!(text, " (S{step})");
+        }
+    }
+    if holes > 0 {
+        sep(text);
+        let _ = write!(text, "holes {:.1}", gb(holes));
+    }
 }
 
 #[cfg(test)]
@@ -477,6 +514,19 @@ mod tests {
     use super::*;
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn overlay_tail_is_compact() {
+        let mut t = String::from("21.9 / 40.2 GB, trimmed 0.0");
+        overlay_tail(&mut t, Some((410 * MB, 2)), 1300 * MB);
+        assert_eq!(t, "21.9 / 40.2 GB, trimmed 0.0 \u{b7} freed 0.4 (S2) \u{b7} holes 1.3");
+        let mut t = String::new();
+        overlay_tail(&mut t, Some((0, 0)), 0);
+        assert_eq!(t, "freed 0.0");
+        let mut t = String::from("x");
+        overlay_tail(&mut t, None, 0);
+        assert_eq!(t, "x");
+    }
 
     #[test]
     fn free_floor_is_off_unless_set() {
