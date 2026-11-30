@@ -122,6 +122,9 @@ struct Last {
     /// [`print_of`] the bytes last hashed (`VICTORY_TEXTURE_TURN_PRINT`; 0:
     /// none).
     print: u64,
+    /// Looks behind the guard in a row (no write seen) that found the
+    /// texture as it was, by its hash or its fingerprint ([`hash_backoff`]).
+    quiet: u32,
 }
 
 /// Whether a guarded texture the guard saw no write to is first compared
@@ -201,6 +204,63 @@ const HOT_FRAMES: u64 = 64;
 fn hot_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_HOT").is_none_or(|v| v != "0"))
+}
+
+/// Whether a guarded texture the guard saw no write to, whose last
+/// [`backoff_after`] looks behind the guard found it as it was, takes only one
+/// of every [`backoff_every`] of its hash turns (`VICTORY_TEXTURE_HASH_BACKOFF=1`;
+/// off; with `VICTORY_AB` naming it, by turns). A write the guard sees, a
+/// change the hash finds, a partly mapped read and a hot texture start it
+/// over; so a write the guard misses to a quiet texture shows at most `N`
+/// turns later than without it (128 frames with 16 and turns of 8), and
+/// everything the guard sees is read at once, as before.
+///
+/// With [`turn_print`] on as well the two stack: a fingerprint at a turn that
+/// matched counts as a look that found the texture as it was (so a texture
+/// gets quiet after four turns, about 32 frames), a quiet texture's skipped
+/// turns take neither fingerprint nor hash, and the turns it does take are
+/// hashed whole (the fingerprint's own whole turn, one in eight, would mostly
+/// fall on skipped turns and never come). A quiet texture then costs one
+/// whole hash every 128 frames instead of seven fingerprints and one whole
+/// hash every 64.
+/// Ported from ProjectLeonida/mandy b8bd37111 (`LEONIDA_TEXTURE_HASH_BACKOFF`,
+/// GPL-3.0), itself after kylepelham/El1xr d9fc89a4 (GPL-3.0).
+fn hash_backoff() -> bool {
+    crate::asked_for!("VICTORY_TEXTURE_HASH_BACKOFF")
+}
+
+/// One turn in this many for a quiet texture ([`hash_backoff`];
+/// `VICTORY_TEXTURE_HASH_BACKOFF_N`, 16).
+fn backoff_every() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_BACKOFF_N")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|&n: &u64| n > 1)
+            .unwrap_or(16)
+    })
+}
+
+/// Looks in a row that found a texture as it was before it backs off
+/// ([`hash_backoff`]; `VICTORY_TEXTURE_HASH_BACKOFF_AFTER`, 4).
+fn backoff_after() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_HASH_BACKOFF_AFTER")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(4u32)
+            .max(1)
+    })
+}
+
+/// Whether the turn of the texture at `start` in `frame` is one a quiet
+/// texture leaves out ([`hash_backoff`]): its turns, counted by the frame and
+/// the address as the turns themselves are (`hash_every` frames apart), are
+/// taken one in `every` once `quiet` reached `after`.
+fn turn_skipped(frame: u64, start: usize, quiet: u32, after: u32, every: u64, hash_every: u64) -> bool {
+    quiet >= after && !(frame.wrapping_add((start >> 16) as u64) / hash_every).is_multiple_of(every)
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -1632,17 +1692,35 @@ impl Staging {
                 last.hot_until = frame + HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
-            if !exact && unwritten && !turn && !hot {
+            if !unwritten {
+                last.quiet = 0;
+            }
+            // A quiet texture takes one of its turns in N ([`hash_backoff`]).
+            let backed_off = !hot && hash_backoff() && last.quiet >= backoff_after();
+            let skipped = turn
+                && backed_off
+                && turn_skipped(frame, start, last.quiet, backoff_after(), backoff_every(), HASH_EVERY);
+            if !exact && unwritten && (!turn || skipped) && !hot {
                 return 0;
             }
             // At its turn (or hot), unwritten: its fingerprint first.
             let gate = turn_print();
             // (Every eighth turn, about every 64 frames, it is hashed whole all
-            // the same: a change outside the fingerprint's windows shows then.)
+            // the same: a change outside the fingerprint's windows shows then.
+            // A backed-off texture's turns are all hashed whole.)
             let whole_turn = (frame / HASH_EVERY).wrapping_add((start >> 20) as u64).is_multiple_of(8);
-            if gate != 0 && !exact && unwritten && last.print != 0 && (!hot || gate == 2) && !(turn && whole_turn) {
+            if gate != 0
+                && !exact
+                && unwritten
+                && last.print != 0
+                && (!hot || gate == 2)
+                && !(turn && (whole_turn || backed_off))
+            {
                 let now = fingerprint(start as u64, size as u64);
                 if now == last.print {
+                    if hash_backoff() {
+                        last.quiet = last.quiet.saturating_add(1);
+                    }
                     return 0;
                 }
             }
@@ -1650,6 +1728,7 @@ impl Staging {
         }
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
+            last.quiet = 0;
             if blind && hot_textures() {
                 last.hot_until = crate::frame::current() + HOT_FRAMES;
                 #[cfg(feature = "diagnostics")]
@@ -1699,6 +1778,8 @@ impl Staging {
                 return 0;
             }
             last.partial = Some(frame);
+            // (A partly mapped texture is not quiet: [`hash_backoff`].)
+            last.quiet = 0;
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -1736,6 +1817,9 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
                 if last.hash == Some(hash) {
+                    if blind {
+                        last.quiet = last.quiet.saturating_add(1);
+                    }
                     return size;
                 }
                 last.hash = Some(hash);
@@ -1756,6 +1840,9 @@ impl Staging {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
         if last.hash == Some(hash) {
+            if blind {
+                last.quiet = last.quiet.saturating_add(1);
+            }
             return size;
         }
         last.hash = Some(hash);
@@ -2383,6 +2470,30 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     });
     map.insert(resource as usize, s.clone());
     Some(s)
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::turn_skipped;
+
+    /// A texture that is not quiet yet takes every turn; a quiet one takes one
+    /// in `every`, whatever its address (the turns of different textures are
+    /// spread over the frames as before).
+    #[test]
+    fn a_quiet_texture_takes_one_turn_in_n() {
+        let (after, every, hash_every) = (4, 16, 8);
+        for start in [0usize, 0x1_0000, 0x37_0000, 0x7ff3_0000] {
+            let turns: Vec<u64> =
+                (0..2048u64).filter(|f| f.wrapping_add((start >> 16) as u64).is_multiple_of(hash_every)).collect();
+            assert_eq!(turns.len(), 256);
+            assert!(turns.iter().all(|&f| !turn_skipped(f, start, after - 1, after, every, hash_every)));
+            let taken: Vec<u64> =
+                turns.iter().copied().filter(|&f| !turn_skipped(f, start, after, after, every, hash_every)).collect();
+            assert_eq!(taken.len(), 16, "{start:#x}");
+            // Evenly: one turn in `every`, so a missed write shows at most that many turns late.
+            assert!(taken.windows(2).all(|w| w[1] - w[0] == every * hash_every), "{start:#x}");
+        }
+    }
 }
 
 #[cfg(test)]
