@@ -267,6 +267,30 @@ fn zero_refused() -> u64 {
     })
 }
 
+/// `VICTORY_BVH_UNPACK_ONCE=1` (off): a builder dispatch that unpacks a
+/// packed structure in place (its first two root views are the structure)
+/// is left out when the card holds that structure unpacked already: its
+/// packed bytes went up whole in an earlier frame and were unpacked there,
+/// and title memory still has the same structure there (same header, named
+/// within [`AGAIN`] frames). The builder's stores stay on the card, so title
+/// memory keeps the packed header and the title may ask for the same
+/// structure to be unpacked again; the stages then read the unpacked nodes
+/// as packed ones and follow offsets to anywhere. Seen in the house
+/// bathroom (runs rtfix-base-b, rtfix-blame-a, card-trio-a/c,
+/// rtfix-oldtrio-bath-1): 1,700-1,950 builder dispatches a frame against
+/// ~270 elsewhere, 1,500-3,200 pages a frame touched in unmapped title
+/// memory (placeholders) by the unpacking stages, the card 240-300 ms.
+fn unpack_once() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BVH_UNPACK_ONCE").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("title memory by address: a structure the card holds unpacked is not unpacked again (VICTORY_BVH_UNPACK_ONCE)");
+        }
+        on
+    })
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -299,6 +323,9 @@ struct Packed {
     len: u64,
     /// Its first two dwords in title memory.
     header: u64,
+    /// The frame its packed bytes last went up whole, which the builder's
+    /// dispatches of that frame unpack ([`unpack_once`]).
+    unpacked_in: Option<u64>,
 }
 
 struct Memory {
@@ -371,6 +398,8 @@ struct Stats {
     packed: u64,
     packed_bytes: u64,
     gone: u64,
+    /// Dispatches [`unpack_once`] left out.
+    unpack_dropped: u64,
     /// Pages that came for an address in constants, a written view, another
     /// view, a structure named in upload memory.
     came: [u64; 4],
@@ -945,7 +974,7 @@ impl Memory {
         }
         let last = (address + len - 1) / PAGE;
         if !self.packed.contains_key(&address) {
-            self.packed.insert(address, Packed { frame: self.frame, len, header });
+            self.packed.insert(address, Packed { frame: self.frame, len, header, unpacked_in: None });
             self.packed_order.push(address);
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
@@ -963,6 +992,9 @@ impl Memory {
             let from = address.max(page * PAGE) - page * PAGE;
             let to = (address + len).min((page + 1) * PAGE) - page * PAGE;
             self.take(page, from as usize, to as usize, true);
+        }
+        if let Some(known) = self.packed.get_mut(&address) {
+            known.unpacked_in = Some(self.frame);
         }
         self.stats.packed += 1;
     }
@@ -1166,7 +1198,7 @@ impl Memory {
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down ({:.1} given zeros, {} reading them), {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
-             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
+             and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; unpacking again left out {:.1} a frame",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -1190,7 +1222,8 @@ impl Memory {
             s.came[1],
             s.came[2],
             s.came[3],
-            self.faulted
+            self.faulted,
+            s.unpack_dropped as f64 / frames
         );
         if !self.twins.is_empty() {
             let held: u64 = self.pages.values().filter(|h| self.twins.contains_key(&h.copy)).count() as u64 * PAGE;
@@ -1351,6 +1384,25 @@ pub(crate) fn ready(
         m.trace.dispatch(frame, list, addresses, written, constants, threads);
     }
     let builds = use_ != Use::Reads;
+    // A stage that unpacks a structure in place (the structure is its first
+    // two root views) of one the card holds unpacked already: left out.
+    if builds
+        && unpack_once()
+        && let [first, second, ..] = *addresses
+        && first == second
+        && first >= 1 << 32
+        && crate::shadow::in_buffer(first, 1).is_none()
+        && let Some((_, header)) = m.packed_at(first)
+        && let Some(known) = m.packed.get_mut(&first)
+        && known.header == header
+        && known.frame + AGAIN >= frame
+        && known.unpacked_in.is_some_and(|f| f + 1 < frame)
+    {
+        // Named still: the same structure.
+        known.frame = frame;
+        m.stats.unpack_dropped += 1;
+        return None;
+    }
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
