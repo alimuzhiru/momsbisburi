@@ -2890,25 +2890,52 @@ fn bar_mirror() -> bool {
 /// What our refreshes last wrote into a copy in card memory the CPU maps
 /// ([`bar_mirror`]), byte for byte; zeros at first, as the card's buffer is
 /// made.
-struct Mirror(Box<[std::cell::UnsafeCell<u8>]>);
+/// With `VICTORY_MIRROR_PACK` the bytes are kept a page at a time, and pages
+/// untouched for a while are packed ([`crate::mirrorpack`]).
+enum Mirror {
+    Plain(Box<[std::cell::UnsafeCell<u8>]>),
+    Paged(Arc<crate::mirrorpack::Paged>, usize),
+}
 
 impl Mirror {
     fn new(len: usize) -> Mirror {
         MIRROR_BYTES.fetch_add(len as u64, Ordering::Relaxed);
         let zeroed: Box<[u8]> = vec![0u8; len].into_boxed_slice();
         // SAFETY: `UnsafeCell<u8>` has the layout of `u8`.
-        Mirror(unsafe { Box::from_raw(Box::into_raw(zeroed) as *mut [std::cell::UnsafeCell<u8>]) })
+        Mirror::Plain(unsafe { Box::from_raw(Box::into_raw(zeroed) as *mut [std::cell::UnsafeCell<u8>]) })
     }
 
-    /// Where offset `at` of it is (`at` at most its length).
+    /// The mirror of a copy of title memory `[start, start + len)`: by pages
+    /// with [`crate::mirrorpack::cold_s`], else plain.
+    fn for_copy(start: u64, len: usize) -> Mirror {
+        if crate::mirrorpack::cold_s().is_some()
+            && let Some(paged) = crate::mirrorpack::Paged::new(start, len)
+        {
+            MIRROR_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+            return Mirror::Paged(paged, len);
+        }
+        Mirror::new(len)
+    }
+
+    /// Where offset `at` of a plain one is (`at` at most its length).
     fn at(&self, at: usize) -> *mut u8 {
-        std::cell::UnsafeCell::raw_get(self.0.as_ptr().wrapping_add(at))
+        match self {
+            Mirror::Plain(bytes) => std::cell::UnsafeCell::raw_get(bytes.as_ptr().wrapping_add(at)),
+            Mirror::Paged(paged, _) => paged.at(at),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Mirror::Plain(bytes) => bytes.len(),
+            Mirror::Paged(_, len) => *len,
+        }
     }
 }
 
 impl Drop for Mirror {
     fn drop(&mut self) {
-        MIRROR_BYTES.fetch_sub(self.0.len() as u64, Ordering::Relaxed);
+        MIRROR_BYTES.fetch_sub(self.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -5237,7 +5264,37 @@ impl Shadow {
             while at < to {
                 let n = (PAGE - at % PAGE).min(to - at);
                 let title = &mut title[..n];
-                // SAFETY: inside the mirror, which holds the copy's length;
+                // A mirror by pages: this page of it, held (unpacked) while
+                // it is compared and written.
+                let mut page = None;
+                if let Mirror::Paged(paged, _) = mirror {
+                    let mut held = paged.hold(paged.slot_of(at - start));
+                    if held.zero() {
+                        // Zeros in the mirror: unless title memory has other
+                        // bytes, nothing differs and nothing is kept.
+                        title.fill(0);
+                        crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                        if crate::mirrorpack::zeros(title) {
+                            at += n;
+                            continue;
+                        }
+                    }
+                    if !held.raw() {
+                        // No memory for the page: the title's bytes go to the
+                        // card as a refresh without a mirror sends them.
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!("a mirror page could not be committed; its title bytes go to the card whole"));
+                        crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                        // SAFETY: inside the mapping, which the CPU only writes.
+                        unsafe { std::ptr::copy_nonoverlapping(title.as_ptr(), self.data.add(at - start), n) };
+                        put += n as u64;
+                        at += n;
+                        continue;
+                    }
+                    page = Some(held);
+                }
+                // SAFETY: inside the mirror, which holds the copy's length
+                // (a mirror by pages: the page held raw just above);
                 // nothing else writes these bytes now: the parts of a
                 // refresh lie apart, and a placed copy's bytes go in under
                 // the submission lock, as refreshes do.
@@ -5251,6 +5308,7 @@ impl Shadow {
                     unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(a), self.data.add(at - start + a), len) };
                     put += len as u64;
                 }
+                drop(page);
                 at += n;
             }
         });
@@ -5282,6 +5340,22 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        if let Mirror::Paged(paged, _) = mirror {
+            // Page by page, each held raw while it takes its bytes.
+            let mut at = from;
+            while at < to {
+                let slot = paged.slot_of(at);
+                let end = to.min((slot + 1) * crate::mirrorpack::PAGE - (self.start as usize % crate::mirrorpack::PAGE));
+                let mut held = paged.hold(slot);
+                if held.raw() {
+                    // SAFETY: inside the page, held raw.
+                    unsafe { std::ptr::copy_nonoverlapping(bytes[at - from..].as_ptr(), paged.at(at), end - at) };
+                }
+                drop(held);
+                at = end;
+            }
+            return;
+        }
         // SAFETY: inside the mirror; refreshes of the copy run under the
         // same submission lock as this, one after the other.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mirror.at(from), bytes.len()) };
@@ -5793,40 +5867,56 @@ mod mirror_tests {
     use super::{Mirror, Shadow};
 
     /// A copy whose "card memory the CPU maps" is `card` (no buffer: never
-    /// dropped), refreshed through a mirror ([`super::bar_mirror`]).
-    fn mirrored(title: usize, card: &mut [u8]) -> std::mem::ManuallyDrop<Shadow> {
+    /// dropped), refreshed through a mirror ([`super::bar_mirror`]), by
+    /// pages ([`crate::mirrorpack`]) or plain.
+    fn mirrored(title: usize, card: &mut [u8], paged: bool) -> std::mem::ManuallyDrop<Shadow> {
         // SAFETY: an interface pointer nothing calls (the copy is never dropped).
         let none = unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Resource>(8) };
         let mut shadow = Shadow::new(none, card.as_mut_ptr(), 0, title as u64, card.len() as u64);
         shadow.mapped = true;
-        shadow.mirror = Some(Mirror::new(card.len()));
+        shadow.mirror = Some(if paged {
+            Mirror::Paged(crate::mirrorpack::Paged::new(title as u64, card.len()).unwrap(), card.len())
+        } else {
+            Mirror::new(card.len())
+        });
         std::mem::ManuallyDrop::new(shadow)
+    }
+
+    /// Every page of a mirror by pages packed (or given back as zeros), as
+    /// the packer does once they are old enough.
+    fn pack_all(shadow: &Shadow) {
+        if let Some(Mirror::Paged(paged, _)) = &shadow.mirror {
+            paged.pack_all_now();
+        }
     }
 
     /// What shaders wrote on the card, and the bytes of a copy the card did
     /// at its place, stay when the title writes beside them in the same page
     /// and the page is refreshed: only what the title changed goes in (the
     /// wrong clothes of run umaon1 were such bytes written over).
-    #[test]
-    fn a_refresh_through_the_mirror_writes_only_what_the_title_changed() {
+    fn only_what_the_title_changed(paged: bool, lead: usize) {
         use windows_sys::Win32::System::Memory as mem;
-        const LEN: usize = 3 * super::PAGE;
+        const ALL: usize = 4 * super::PAGE;
+        let len = 3 * super::PAGE;
         // SAFETY: a plain allocation of our own.
-        let title = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as usize;
-        assert_ne!(title, 0);
-        // SAFETY: the allocation, `LEN` bytes.
-        let t = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+        let base = unsafe { mem::VirtualAlloc(std::ptr::null(), ALL, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0);
+        let title = base + lead;
+        // SAFETY: inside the allocation, `len` bytes.
+        let t = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, len) };
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for b in t.iter_mut() {
+        for (i, b) in t.iter_mut().enumerate() {
             seed ^= seed << 13;
             seed ^= seed >> 7;
             seed ^= seed << 17;
-            *b = (seed >> 24) as u8;
+            // The last page all zeros; the others packable.
+            *b = if i >= 2 * super::PAGE { 0 } else if i % 5 == 0 { (seed >> 24) as u8 } else { (i >> 9) as u8 };
         }
-        let mut card = vec![0u8; LEN];
-        let shadow = mirrored(title, &mut card);
-        assert_eq!(shadow.copy(title, title + LEN), LEN);
+        let mut card = vec![0u8; len];
+        let shadow = mirrored(title, &mut card, paged);
+        assert_eq!(shadow.copy(title, title + len), len);
         assert!(card == *t, "the first refresh takes everything");
+        pack_all(&shadow);
         // A shader writes on the card; the title writes beside it.
         card[100..200].fill(0xaa);
         t[4000..4100].fill(0x55);
@@ -5837,14 +5927,38 @@ mod mirror_tests {
         t[placed..placed + 16].fill(7);
         shadow.mirror_took(title + placed, &t[placed..placed + 16].to_vec());
         card[placed..placed + 16].fill(9);
-        shadow.copy(title, title + LEN);
+        pack_all(&shadow);
+        // A shader writes in the page of zeros; the title leaves it so.
+        let zero = 2 * super::PAGE + 300;
+        card[zero..zero + 8].fill(0x11);
+        shadow.copy(title, title + len);
         assert!(card[100..200].iter().all(|&b| b == 0xaa), "the shader's bytes stay");
         assert!(card[4000..4100].iter().all(|&b| b == 0x55), "the title's go in");
         assert!(card[placed..placed + 16].iter().all(|&b| b == 9), "the placed copy's stay the card's");
-        let rest = |c: &[u8]| [&c[..100], &c[200..4000], &c[4100..placed], &c[placed + 16..]].concat();
+        assert!(card[zero..zero + 8].iter().all(|&b| b == 0x11), "the shader's bytes beside zeros stay");
+        let rest = |c: &[u8]| [&c[..100], &c[200..4000], &c[4100..placed], &c[placed + 16..zero], &c[zero + 8..]].concat();
         assert!(rest(&card) == rest(t), "the rest is the title's");
+        // Packed again, and the title writes over the placed copy's bytes.
+        pack_all(&shadow);
+        t[placed..placed + 4].fill(3);
+        shadow.copy(title, title + len);
+        assert!(card[placed..placed + 4].iter().all(|&b| b == 3), "the title's change goes in");
+        assert!(card[placed + 4..placed + 16].iter().all(|&b| b == 9), "the rest of the placed copy's stays");
         // SAFETY: ours, nothing uses it any more.
-        unsafe { mem::VirtualFree(title as _, 0, mem::MEM_RELEASE) };
+        unsafe { mem::VirtualFree(base as _, 0, mem::MEM_RELEASE) };
+    }
+
+    #[test]
+    fn a_refresh_through_the_mirror_writes_only_what_the_title_changed() {
+        only_what_the_title_changed(false, 0);
+    }
+
+    /// The same through a mirror by pages that is packed between refreshes,
+    /// of a copy that starts inside a page.
+    #[test]
+    fn a_mirror_by_pages_packed_between_refreshes_writes_only_what_the_title_changed() {
+        only_what_the_title_changed(true, 0);
+        only_what_the_title_changed(true, 0x340);
     }
 }
 
@@ -6297,7 +6411,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
             if bar_mirror() {
-                shadow.mirror = Some(Mirror::new(len as usize));
+                shadow.mirror = Some(Mirror::for_copy(key.0, len as usize));
             }
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
@@ -6739,7 +6853,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.window = true;
         shadow.mapped = true;
         if bar_mirror() {
-            shadow.mirror = Some(Mirror::new(len as usize));
+            shadow.mirror = Some(Mirror::for_copy(start, len as usize));
         }
         let shadow = Arc::new(shadow);
         note(&shadow);

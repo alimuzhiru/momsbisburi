@@ -84,6 +84,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod mirrorpack;
+#[cfg(windows)]
 mod refit;
 #[cfg(windows)]
 mod shadow;

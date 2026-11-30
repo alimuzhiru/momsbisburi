@@ -148,6 +148,19 @@ fn commit() -> Option<(u64, u64, u64, u64)> {
     }
 }
 
+/// `VICTORY_MEM_RAM_LIGHT=1` (off): while only physical memory is short (the
+/// commit has room), level 1 leaves the idle host lists and preludes alone.
+fn ram_light() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_MEM_RAM_LIGHT").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("memory governor: short of physical memory alone, idle host lists and preludes are kept (VICTORY_MEM_RAM_LIGHT)");
+        }
+        on
+    })
+}
+
 /// The process heap's free pages back to the system (`HeapCompact`).
 fn compact_heap() {
     use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
@@ -219,13 +232,22 @@ pub(crate) fn tick() {
     let mut freed = 0u64;
     let recycled = crate::host::recycle_trim();
     freed += recycled;
-    let preludes = crate::host::trim_preludes();
+    // Short of physical memory alone, with `VICTORY_MEM_RAM_LIGHT=1`: not
+    // the idle host lists and preludes. Their memory is the driver's
+    // write-combined command memory, mostly committed and not resident
+    // (runs memW1, rtmem-gbase-a: 7-9 GB committed, 1.5 GB resident), so
+    // letting them go frees commit, not RAM, and each is made again at
+    // once (12 % of the submitting thread when too few were kept).
+    let light = avail >= room && ram_light();
+    let preludes = if light { 0 } else { crate::host::trim_preludes() };
     let chunks = crate::host::trim_spare_chunks_bytes();
     freed += chunks;
     let mut lists = 0;
     if now >= state.heavy + 10_000 {
         state.heavy = now;
-        lists = crate::list::trim_idle(128);
+        if !light {
+            lists = crate::list::trim_idle(128);
+        }
         compact_heap();
     }
     TRIMMED[0].fetch_add(freed, Ordering::Relaxed);
