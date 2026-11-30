@@ -244,6 +244,29 @@ fn address_space(len: usize) -> Option<usize> {
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
+/// `VICTORY_BVH_ZERO_REFUSED=<frames>` (off; `1` is 240 frames): a page a
+/// shader touched that is not the title's memory (refused by
+/// [`Memory::possible`], or below the title's addresses) is given a page of
+/// zeros of its own, read only, so that shaders stop noting it as missing.
+/// A note is a store into the PC's memory by every lane that touches such a
+/// page; in the house (run ng-rt-soak-a) 2,200 to 3,000 pages a frame were
+/// noted and turned down, frame after frame, with 300 ms a frame on the card.
+/// What a shader reads there is the same as before (zeros, stores dropped).
+/// Every so many frames those pages are emptied again and looked at anew
+/// (memory the title allocates later); a page asked for in the meantime
+/// ([`Memory::map`]) is looked at at once.
+fn zero_refused() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("VICTORY_BVH_ZERO_REFUSED").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        let n = if n == 1 { 240 } else { n };
+        if n > 0 {
+            tracing::info!(frames = n, "title memory by address: pages that are not the title's read a page of zeros, not noted (VICTORY_BVH_ZERO_REFUSED)");
+        }
+        n
+    })
+}
+
 /// What a draw or dispatch does with title memory by address.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Use {
@@ -320,6 +343,11 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// [`zero_refused`]: the copy that is a page of zeros, the pages given
+    /// it, and the frame they were last emptied in.
+    zero: Option<usize>,
+    zeroed: Vec<u64>,
+    zeroed_from: u64,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -334,6 +362,8 @@ struct Stats {
     uses: [u64; 2],
     faults: u64,
     unknown: u64,
+    /// Pages given the page of zeros ([`zero_refused`]).
+    zeroed: u64,
     back: u64,
     /// Pages looked at, bytes that changed, packed structures sent.
     looked: u64,
@@ -398,6 +428,9 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            zero: None,
+            zeroed: Vec::new(),
+            zeroed_from: 0,
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -441,6 +474,50 @@ impl Memory {
         ours
     }
 
+    /// Whether `page` reads the page of zeros ([`zero_refused`]).
+    fn is_zeroed(&self, page: u64) -> bool {
+        self.zero.is_some_and(|z| {
+            page < u64::from(MEMORY_PAGES) - 1
+                // SAFETY: an entry of the directory.
+                && (unsafe { self.entry(page).read() } & !MEMORY_READ_ONLY) as usize == z + 1
+        })
+    }
+
+    /// `page`, which is not the title's memory, reads the page of zeros
+    /// from now on ([`zero_refused`]).
+    fn give_zeros(&mut self, page: u64) {
+        if page >= u64::from(MEMORY_PAGES) - 1 || self.copy_of(page).is_some() {
+            return;
+        }
+        if self.zero.is_none() {
+            let Some(at) = crate::upload::reserve(PAGE as usize) else { return };
+            let Some(shadow) = crate::shadow::by_address(at as u64, PAGE) else { return };
+            crate::host::name(&shadow.buffer, || "title memory by address: a page of zeros".into());
+            self.zero = self.number(shadow);
+        }
+        let Some(z) = self.zero else { return };
+        close(self.entry(page), z, 0);
+        crate::watch::wrote(self.entry(page) as usize, 8);
+        self.zeroed.push(page);
+        self.stats.zeroed += 1;
+    }
+
+    /// Every [`zero_refused`] frames the pages given zeros are emptied again.
+    fn empty_zeroed(&mut self) {
+        let every = zero_refused();
+        if every == 0 || self.frame < self.zeroed_from + every {
+            return;
+        }
+        self.zeroed_from = self.frame;
+        for page in std::mem::take(&mut self.zeroed) {
+            if self.is_zeroed(page) {
+                // SAFETY: an entry of the directory, under the mutex.
+                unsafe { self.entry(page).write_volatile(0) };
+                crate::watch::wrote(self.entry(page) as usize, 8);
+            }
+        }
+    }
+
     /// Gives a copy a number, if one is left.
     fn number(&mut self, shadow: Arc<Shadow>) -> Option<usize> {
         let key = Arc::as_ptr(&shadow) as usize;
@@ -466,6 +543,15 @@ impl Memory {
     /// Gives `page` a place, if it has none and the memory is the title's;
     /// whether it has one then.
     fn map(&mut self, page: u64) -> bool {
+        if self.is_zeroed(page) {
+            // Still not the title's: it keeps its zeros.
+            if !self.possible(page) {
+                return false;
+            }
+            // SAFETY: an entry of the directory, under the mutex.
+            unsafe { self.entry(page).write_volatile(0) };
+            crate::watch::wrote(self.entry(page) as usize, 8);
+        }
         if self.copy_of(page).is_some() {
             return true;
         }
@@ -985,6 +1071,13 @@ impl Memory {
                 self.bring(page, end);
             }
         }
+        if zero_refused() > 0 {
+            for &page in &pages {
+                if (page < 0x1_0000 || self.refused.contains(&page)) && self.copy_of(page).is_none() {
+                    self.give_zeros(page);
+                }
+            }
+        }
         self.stats.faults += pages.len() as u64;
         // Each is an access that read 0 or was dropped.
         static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1071,7 +1164,7 @@ impl Memory {
         let s = std::mem::take(&mut self.stats);
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
-             {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
+             {:.1} pages that had no copy, {:.1} pages turned down ({:.1} given zeros, {} reading them), {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}",
             self.pages.len(),
@@ -1082,6 +1175,8 @@ impl Memory {
             s.uses[1] as f64 / frames,
             s.faults as f64 / frames,
             s.unknown as f64 / frames,
+            s.zeroed as f64 / frames,
+            self.zeroed.len(),
             s.back as f64 / frames,
             s.looked as f64 / frames,
             s.changed as f64 / 1024.0 / frames,
@@ -1244,6 +1339,7 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.empty_zeroed();
         m.take_faults();
         m.look_again();
         m.report();
