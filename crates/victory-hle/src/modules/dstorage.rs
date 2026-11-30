@@ -1619,6 +1619,20 @@ fn into_destination(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    if request.options & PAGE_DESTINATION == 0
+        && let Some(mut window) = super::xmem::soft_destination(request.destination as usize, len)
+    {
+        // (fox-stream) A destination a view in the books alone shows: its
+        // pages are written in place, and the view stays as it is.
+        let filled = fill(window.bytes()).map(drop);
+        drop(window);
+        if super::xmem::stream_notice() {
+            victory_gpu::kernel_will_write(request.destination as usize, len);
+        } else {
+            victory_gpu::title_memory_written(request.destination as usize, len, false);
+        }
+        return filled;
+    }
     if request.options & PAGE_DESTINATION == 0 {
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the

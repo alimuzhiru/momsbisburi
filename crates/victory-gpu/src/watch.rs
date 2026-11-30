@@ -1011,7 +1011,7 @@ pub(crate) fn writes_into(start: usize, end: usize, guarded: bool, out: &mut Vec
     // is none to it yet. (Not so a view in the books alone, which is
     // guarded there: [`use_soft_views`].)
     if guarded && soft().is_none() {
-        materialize(start, end.saturating_sub(start));
+        materialize_by(Asker::Guard, start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
@@ -2865,7 +2865,7 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The kernel's write does not fault into the handler.
-    materialize(at, len);
+    materialize_by(Asker::Kernel, at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3384,10 +3384,62 @@ pub fn use_lazy_views(materialize: fn(usize, usize) -> bool) {
 /// questions to Windows about the pages. (A fault in title memory, the
 /// title's or ours, comes to [`install`]'s handler, which asks first.)
 pub(crate) fn materialize(at: usize, len: usize) -> bool {
-    match soft() {
+    materialize_by(Asker::Other, at, len)
+}
+
+/// Who asks [`materialize`], for the counts the runtime's line about its
+/// views in the books alone says ([`materialized_by`]).
+#[derive(Clone, Copy)]
+pub(crate) enum Asker {
+    Other = 0,
+    /// A copy of the title's whose destination is title memory.
+    CopyDestination = 1,
+    /// A read of title memory through the kernel.
+    Read = 2,
+    /// What shaders wrote, put back into title memory.
+    WriteBack = 3,
+    /// Whether memory is committed (`crate::texture::committed`).
+    Committed = 4,
+    /// Guarding (writes asked of guarded memory).
+    Guard = 5,
+    /// The kernel's write into title memory (a file read).
+    Kernel = 6,
+}
+
+/// Views made real by [`materialize`], by [`Asker`].
+static MATERIALIZED: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// [`materialize`], counted by who asks.
+pub(crate) fn materialize_by(asker: Asker, at: usize, len: usize) -> bool {
+    let made = match soft() {
         Some(soft) => (soft.materialize)(at, len.max(1)),
         None => LAZY_VIEWS.get().is_some_and(|f| f(at, len.max(1))),
+    };
+    if made {
+        MATERIALIZED[asker as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    made
+}
+
+/// Since the start: asks of [`materialize`] that made views real, by
+/// [`Asker`] (other, copy destination, read, write back, committed, guard,
+/// kernel write).
+pub fn materialized_by() -> [u64; 8] {
+    std::array::from_fn(|i| MATERIALIZED[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// (fox-stream) `VICTORY_SOFT_WRITE=1` (off by default; with
+/// `VICTORY_SOFT_VIEWS`): what shaders wrote, put back into title memory
+/// (`crate::host::write_mapped`), and the title's copies into title memory
+/// done here (`crate::host::copy_mapped`) go into the pages of views in the
+/// runtime's books alone ([`SoftViews::write`]) and leave those views as
+/// they are, where they made each one a mapping of the host's first
+/// (streaming-mapping.md, idea E: in run cutAon the GPU side asked for
+/// nearly every view the title's mapping calls kept in the books to be made
+/// real).
+pub(crate) fn soft_write() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| soft().is_some() && std::env::var("VICTORY_SOFT_WRITE").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// What the runtime gives for the views it keeps in its books alone
@@ -3418,6 +3470,11 @@ pub struct SoftViews {
     /// `(address, bytes)`: the parts of the range such views show, in
     /// order, those that touch as one: `(address, bytes)`.
     pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
+    /// `(address, from, bytes)`: as `read`, the other way: if such a view
+    /// holds `address`, `from`'s bytes are copied into its pages from there
+    /// on, to the view's end at most: `(true, bytes copied)`; else
+    /// `(false, n)`: the next `n` bytes are in no such view.
+    pub write: fn(usize, *const u8, usize) -> (bool, usize),
 }
 
 static SOFT_VIEWS: std::sync::OnceLock<SoftViews> = std::sync::OnceLock::new();
@@ -3694,6 +3751,7 @@ pub(crate) mod test_books {
                 runs.sort_unstable();
                 runs
             },
+            write: |_, _, len| (false, len),
         });
     }
 }

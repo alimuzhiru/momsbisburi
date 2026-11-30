@@ -10449,10 +10449,24 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
+    if title_dst && crate::watch::soft_write() && !crate::watch::soft_runs(dst as usize, len).is_empty() {
+        // (fox-stream, `VICTORY_SOFT_WRITE=1`) A destination views in the
+        // runtime's books alone show: read into a buffer of ours, then
+        // written as what shaders wrote is ([`write_mapped`]): into those
+        // views' pages, and the rest through the kernel. What cannot be
+        // read becomes zeros, as below.
+        crate::watch::writing(dst as usize, len);
+        let mut bytes = vec![0u8; len];
+        if !read(src, bytes.as_mut_ptr(), len) {
+            read_pieces(src, bytes.as_mut_ptr(), len);
+        }
+        write_mapped(dst, bytes.as_ptr(), len);
+        return;
+    }
     if title_dst {
         // The kernel writes the destination: it must not be guarded, and it
         // must be a mapping of the host's.
-        crate::watch::materialize(dst as usize, len);
+        crate::watch::materialize_by(crate::watch::Asker::CopyDestination, dst as usize, len);
         crate::watch::writing(dst as usize, len);
     }
     #[cfg(feature = "diagnostics")]
@@ -10642,7 +10656,7 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
     // (The kernel's read does not fault into the handler that makes lazily
     // mapped title memory real.)
-    crate::watch::materialize(src as usize, len);
+    crate::watch::materialize_by(crate::watch::Asker::Read, src as usize, len);
     read_plain(src, dst, len)
 }
 
@@ -10690,9 +10704,35 @@ fn direct_writes() -> bool {
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
+    // (fox-stream, `VICTORY_SOFT_WRITE=1`) Views in the runtime's books
+    // alone take the bytes into their pages and stay as they are; what lies
+    // between them is written as before.
+    if crate::watch::soft_write()
+        && let Some(soft) = crate::watch::soft()
+    {
+        let mut done = 0;
+        while done < len {
+            let (at, from) = (dst.wrapping_add(done), src.wrapping_add(done));
+            let (to_pages, n) = (soft.write)(at as usize, from, len - done);
+            if n == 0 {
+                break;
+            }
+            if !to_pages {
+                write_mapped_plain(at, from, n);
+            }
+            done += n;
+        }
+        return;
+    }
+    write_mapped_plain(dst, src, len)
+}
+
+/// [`write_mapped`], with views in the runtime's books alone made mappings
+/// of the host's first.
+fn write_mapped_plain(dst: *mut u8, src: *const u8, len: usize) {
     use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    crate::watch::materialize(dst as usize, len);
+    crate::watch::materialize_by(crate::watch::Asker::WriteBack, dst as usize, len);
     let direct = direct_writes();
     let since = crate::watch::changes();
     let write = |at: usize, n: usize| {
