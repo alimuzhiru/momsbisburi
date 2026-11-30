@@ -1633,13 +1633,31 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
             .map(|n| (n.id, n.depth.clone(), n.motion.clone(), n.camera))
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+    // A present with nothing new from its frame (a menu, the map, a loading
+    // screen: no upscaling since the last present) switches frame generation
+    // off below; the first fresh present after such ones, and one whose depth
+    // or motion vectors are other textures than the last fresh one's, are
+    // joined by nothing to the picture before them (it retains its resources
+    // while off). Each is told as a reset ([`reset_stale_on`]), so that no
+    // frame is made between two pictures the vectors do not join.
+    let was_fresh = LAST_FRESH.swap(fresh.is_some(), Relaxed);
     let on = if let Some((id, depth, motion, camera)) = fresh {
         PRESENTED_ID.store(id, Relaxed);
         let plan = PLAN.get()?;
         // (Frame generation reads the camera's planes and matrices: the
         // nearer plane is the near one, whichever way the title names them.)
         let camera = camera.planes_in_order();
-        let constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+        let textures = (depth.current().0.as_raw() as usize, motion.current().0.as_raw() as usize);
+        let before = LAST_TAGGED.lock().unwrap_or_else(|e| e.into_inner()).replace(textures);
+        let swapped = before.is_some_and(|b| b != textures);
+        if reset_stale_on() && (!was_fresh || swapped) && constants.reset != abi::TRUE {
+            constants.reset = abi::TRUE;
+            let n = STALE_RESETS.fetch_add(1, Relaxed) + 1;
+            if n <= 4 || n.is_power_of_two() {
+                tracing::info!(n, frame, was_fresh, swapped, "frame generation: a present told as a reset (no frame made before it; VICTORY_FG_RESET_STALE)");
+            }
+        }
         // SAFETY: constants for this frame and viewport.
         let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
         if code != 0 {
@@ -1761,6 +1779,25 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>) -> Option<Presentin
     mark(abi::PRESENT_START);
     spent(T_BEFORE, began);
     Some(Presenting { token, frame })
+}
+
+/// Whether the last present had an upscaling of its own ([`present_begins`]'s resets).
+static LAST_FRESH: AtomicBool = AtomicBool::new(true);
+/// The depth and motion textures the last fresh present tagged.
+static LAST_TAGGED: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+/// Presents told as resets because nothing joined them to the picture before.
+static STALE_RESETS: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_FG_RESET_STALE` (on; `0`: only the upscaling's own resets): the
+/// first fresh present after menus, the map or loading screens, and one whose
+/// depth or motion vectors are other textures than the last one's, are told
+/// to frame generation as resets ([`present_begins`]), so that it makes no
+/// warped frame between pictures the vectors do not join. After
+/// ProjectLeonida/mandy daa3f47a9 (GPL-3.0), adapted: here frame generation
+/// is switched off at a present without an upscaling.
+fn reset_stale_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FG_RESET_STALE").is_none_or(|v| v != "0"))
 }
 
 // Since the last frame-rate line, microseconds: on the presenting thread
