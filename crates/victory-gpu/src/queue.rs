@@ -466,6 +466,13 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// With `VICTORY_PREP_BREAKDOWN=1`, for the frame-rate line: what the thread
+/// that serves the line did ([`behind::serve_split`]).
+#[cfg(windows)]
+pub(crate) fn serve_split() -> [f64; 5] {
+    behind::serve_split()
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

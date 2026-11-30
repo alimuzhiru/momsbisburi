@@ -4708,6 +4708,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+pub(crate) mod prep;
 pub(crate) mod recycle;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
@@ -5338,9 +5339,11 @@ impl Host {
             }
             None => 0,
         };
+        let mut laps = prep::Laps::begin();
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
+        laps.lap(prep::CARD_DIRTY);
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
             return None;
         }
@@ -5364,10 +5367,12 @@ impl Host {
                 }
             }
         }
+        laps.lap(prep::CARD_WHOLE);
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        laps.lap(prep::CARD_TAKE);
         Some(CardTake {
             declared,
             looked,
@@ -5395,6 +5400,7 @@ impl Host {
         let work = work.as_mut()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
+        let mut laps = prep::Laps::begin();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5571,6 +5577,7 @@ impl Host {
             used.push((false, sync));
         }
         drop(order);
+        laps.lap(prep::CARD_LIST);
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
@@ -5775,6 +5782,7 @@ impl Host {
             plan.lists.push((true, check));
         }
         work.out += 1;
+        laps.lap(prep::CARD_REST);
         Some(plan)
     }
 
@@ -7110,17 +7118,21 @@ impl Host {
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
+            let mut laps = prep::Laps::begin();
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
             if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
+            laps.lap(prep::PRELUDES);
             lists.push(list.list.cast().ok());
         }
+        let mut laps = prep::Laps::begin();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        laps.lap(prep::LAST);
         split.part(2);
         stage.next("submit: snapshots");
         // The snapshots of the ranges shaders may write, if they were left
@@ -7147,11 +7159,13 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        let mut laps = prep::Laps::begin();
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        laps.lap(prep::DECLARED);
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
@@ -9133,7 +9147,10 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        // (`VICTORY_PREP_BREAKDOWN=1`: the time by kind of step.)
+        let mut walk = prep::Walk::begin();
         for (i, step) in self.deferred().copies.iter().enumerate() {
+            walk.enter(prep::step_kind(step));
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -11041,6 +11058,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        prep::line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]

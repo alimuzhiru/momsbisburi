@@ -950,6 +950,7 @@ impl Host {
         if stage() == 0 || !relay_exact() {
             return None;
         }
+        let mut laps = super::prep::Laps::begin();
         let (written, copies) = {
             let line = line();
             if line.written.is_empty() {
@@ -957,7 +958,9 @@ impl Host {
             }
             (line.written.clone(), copies(&line))
         };
-        blocked_by(&written, runs, false)?;
+        let blocked = blocked_by(&written, runs, false);
+        laps.lap(super::prep::PLAN_LOOK);
+        blocked?;
         let taken = if copied_read(&copies, runs) {
             Err("a copy done on the card is read through another host copy")
         } else {
@@ -978,12 +981,16 @@ impl Host {
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList], later: bool) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
+        let mut laps = super::prep::Laps::begin();
         let (mut does, steps, mut dests) = does_and_fills(written, runs, true);
+        laps.lap_of(super::prep::PLAN_DOES, does.len() as u64);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
         if by_source && placed_read_on_cpu(&does, written) {
             return Err(PLACED_READER);
         }
-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None);
+        laps.lap_of(super::prep::PLAN_PLAN, chosen.as_ref().map_or(0, |c| c.len() as u64));
+        let chosen = chosen?;
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -1093,6 +1100,7 @@ impl Host {
             op.at = read_at[op.at as usize].at;
         }
         spent.next("steps on the card: the list");
+        laps.lap_of(super::prep::PLAN_HOLD, ops.len() as u64);
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
@@ -1149,6 +1157,7 @@ impl Host {
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
+        laps.lap(super::prep::PLAN_LIST);
         let parts = if ops.len() < 256 { 1 } else { 4 };
         // With `later` (`VICTORY_OFF_LINE`): kept for the thread that sends
         // the submission ([`Slots::write`]); else written here, as always.
@@ -1200,6 +1209,7 @@ impl Host {
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
+        laps.lap(super::prep::PLAN_SLOTS);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();

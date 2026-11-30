@@ -265,10 +265,20 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let split = crate::host::prep::on();
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
+                    // (`VICTORY_PREP_BREAKDOWN=1`: what it stood at.)
+                    let stood = split.then(|| {
+                        let why = match state.items.front() {
+                            None => SERVE_EMPTY,
+                            Some(e) if e.what.folded() => SERVE_TRANSLATING,
+                            Some(_) => SERVE_WAITS,
+                        };
+                        (why, Instant::now())
+                    });
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
@@ -277,9 +287,16 @@ impl<W: Work> Lane<W> {
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
+                        if let Some((why, began)) = stood {
+                            SERVE[why].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+                        }
                         if out.timed_out() {
                             break;
                         }
+                        continue;
+                    }
+                    if let Some((why, began)) = stood {
+                        SERVE[why].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
                     }
                 }
                 (state.asked, state.next)
@@ -426,7 +443,12 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
+        let clocks = crate::host::prep::on().then(|| (Instant::now(), thread_cycles()));
         entry.what.go(forced);
+        if let Some((began, cycles)) = clocks {
+            SERVE[SERVE_BUSY].fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
+            SERVE[SERVE_CYCLES].fetch_add(thread_cycles().saturating_sub(cycles), Relaxed);
+        }
         {
             let mut state = self.lock();
             state.running = None;
@@ -723,6 +745,38 @@ const JOINED: usize = 10;
 /// given to the title's lists), under the line's lock and not in [`BUSY`].
 const UNFOLDING: usize = 11;
 
+/// With `VICTORY_PREP_BREAKDOWN=1`, since the last frame line: nanoseconds
+/// our thread worked (as [`BUSY`], from inside the line's step), the
+/// processor cycles it ran meanwhile, and nanoseconds it stood with nothing
+/// in the line, at a submission whose lists were being translated
+/// (`crate::list::thin`), and at a wait of the title's queues.
+static SERVE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+const SERVE_BUSY: usize = 0;
+const SERVE_CYCLES: usize = 1;
+const SERVE_EMPTY: usize = 2;
+const SERVE_TRANSLATING: usize = 3;
+const SERVE_WAITS: usize = 4;
+
+/// The calling thread's processor cycles so far.
+fn thread_cycles() -> u64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+    }
+    let mut cycles = 0;
+    // SAFETY: this thread's own pseudo handle and a place for the count.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    cycles
+}
+
+/// [`SERVE`], taken: ms worked, cycles, ms with nothing in the line, at
+/// translations, at waits.
+pub(super) fn serve_split() -> [f64; 5] {
+    let n: [f64; 5] = std::array::from_fn(|i| SERVE[i].swap(0, Relaxed) as f64);
+    [n[0] / 1e6, n[1], n[2] / 1e6, n[3] / 1e6, n[4] / 1e6]
+}
+
 /// How many submissions may be in the line when a submit call returns
 /// (`VICTORY_SUBMIT_DEPTH`; 64: about two frames of the title's).
 fn runs_most() -> usize {
@@ -782,7 +836,7 @@ fn started() -> bool {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            crate::cores::keep_on_fast_cores("victory-submit");
+            crate::cores::keep_submitting_thread("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
