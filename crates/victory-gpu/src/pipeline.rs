@@ -829,6 +829,13 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// The pipeline library's mapped file view (address, bytes), if mapped;
+/// left alone by `crate::trimmap`.
+#[cfg(windows)]
+pub(crate) fn library_view() -> Option<(usize, usize)> {
+    library::view()
+}
+
 /// The pipeline library's part of the report when the host device is
 /// removed (`library::removal_note`).
 #[cfg(windows)]

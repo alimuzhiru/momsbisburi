@@ -239,6 +239,12 @@ impl Blob {
 /// whether the view's pages were let go since ([`trim`]).
 static VIEW: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 static LOADED_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The mapped library file's view (address, bytes), if mapped.
+pub(crate) fn view() -> Option<(usize, usize)> {
+    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
+    (at != 0).then_some((at, len))
+}
 static TRIMMED: AtomicBool = AtomicBool::new(false);
 /// The bytes of the view let go so far, for the memory line.
 pub(crate) static TRIMMED_BYTES: AtomicU64 = AtomicU64::new(0);
