@@ -3945,7 +3945,7 @@ impl State {
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && {
-                if role == crate::ambient::Role::Alpha {
+                if matches!(role, crate::ambient::Role::Alpha | crate::ambient::Role::Reflect) {
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| tracing::info!(?role, "a stand-in's program is dispatched directly"));
                 }
@@ -3986,7 +3986,7 @@ impl State {
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`). Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, Role, Views};
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, MissNote, RADIANCE, REFLECTIONS, Role, Views};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -4055,6 +4055,7 @@ impl State {
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
             Role::Alpha => ALPHA,
+            Role::Reflect => REFLECTIONS,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4212,7 +4213,7 @@ impl State {
                 }
                 plain
             }),
-            Role::Radiance | Role::Air | Role::Alpha => image,
+            Role::Radiance | Role::Air | Role::Alpha | Role::Reflect => image,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
@@ -4251,7 +4252,7 @@ impl State {
             return false;
         };
         // (R32_UINT holding R9G9B9E5; R11G11B10_FLOAT.)
-        let format = if role == Role::Resolve { 42 } else { 26 };
+        let format = if matches!(role, Role::Resolve | Role::Reflect) { 42 } else { 26 };
         let volume = of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
         // The miss program's image is of half the picture's size, its depth
         // (32-bit) of the whole.
@@ -5643,10 +5644,13 @@ impl State {
         // execution held back is recorded first. (Not after one joined to
         // the run before: the tables noted are another program's.) The bound
         // of the transparent surfaces' light (`Role::Alpha`) follows its
-        // program here too (ProjectLeonida/mandy 915f7654b, GPL-3.0).
+        // program here too (ProjectLeonida/mandy 915f7654b, GPL-3.0), and so
+        // does the reflections' guard (`Role::Reflect`): the title runs
+        // `CS_UpdateHistory` indirectly, and hooked on direct dispatches alone
+        // the guard never ran (ProjectLeonida/mandy ce55bf1c0, GPL-3.0).
         if kind == DISPATCH
             && !joined
-            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha)) =
+            && let Some(role @ (crate::ambient::Role::Miss | crate::ambient::Role::Alpha | crate::ambient::Role::Reflect)) =
                 p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
         {

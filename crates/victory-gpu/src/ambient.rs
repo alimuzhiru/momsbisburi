@@ -72,6 +72,11 @@ pub(crate) enum Role {
     /// before the eye (`CS_SpatialFilterAlpha`, the last program that writes
     /// it). See [`alpha`].
     Alpha,
+    /// Keeps the reflections of the frames before (`CS_UpdateHistory`,
+    /// packed like the diffuse light). Without rays they hold the miss
+    /// colour - sky - on every glossy texel: white glitter on floors, lit
+    /// windows and eyes. See [`reflect_most`].
+    Reflect,
 }
 
 /// The program's part in this, by its name in the container.
@@ -87,6 +92,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Miss)
     } else if has(b"CS_SpatialFilterAlpha") {
         Some(Role::Alpha)
+    } else if has(b"CS_UpdateHistory") {
+        Some(Role::Reflect)
     } else {
         None
     }
@@ -113,6 +120,9 @@ pub(crate) const AIR: (u8, u32) = (1, 32);
 /// as KyleS98/VIctory-Neo a6e85c6 measured (through ProjectLeonida/mandy
 /// 915f7654b).
 pub(crate) const ALPHA: (u8, u32) = (1, 24);
+/// Where `CS_UpdateHistory` keeps the reflections (R32_UINT of R9G9B9E5):
+/// the place lepotane/VIctory-leonida measured (through ProjectLeonida/mandy).
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
 /// Where the miss program writes the reflected light (R11G11B10, half the
 /// picture's size) and where it reads the depth it is given (a 32-bit depth
 /// of the picture's size).
@@ -253,6 +263,25 @@ fn most() -> f32 {
     })
 }
 
+/// The brightest a kept reflection may be, as a multiple of the light
+/// around (`VICTORY_REFLECT_MOST=<multiple>`; unset or 0: reflections as the
+/// title left them). Also pulls colours far from grey towards it: the
+/// misses' sky and stale history are what made eyes and posters glow.
+///
+/// The title dispatches `CS_UpdateHistory` indirectly, so the guard follows
+/// indirect dispatches as well as direct ones (`draw.rs`). In
+/// ProjectLeonida/mandy with 0.5 (its launcher's value) the oily white sheen
+/// of wooden floors indoors and the white glow of eyes were gone in Jason's
+/// house, water and sky outdoors the same. Ported from ProjectLeonida/mandy
+/// ce55bf1c0, GPL-3.0.
+fn reflect_most() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_REFLECT_MOST").unwrap_or_default();
+        set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(0.0)
+    })
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -269,7 +298,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -279,7 +308,7 @@ cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
     float follow; float most; float air; float once;
-    float reflect_cap;
+    float reflect_cap; float reflect_most;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -467,8 +496,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
-#ifdef RAISE
-RWTexture2D<uint> light : register(u0);
+// R9G9B9E5 kept in 32-bit integers (the light and the reflections).
 float3 unpack(uint v) {
     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
 }
@@ -481,6 +509,29 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+
+#ifdef GUARD
+RWTexture2D<uint> kept : register(u0);
+// A kept reflection no brighter than `reflect_most` times the room's light,
+// and a colour more than twice as strong in one channel as its grey pulled
+// towards that grey (nothing lit by the scene does that; a miss's sky or a
+// stale history does). From ProjectLeonida/mandy ce55bf1c0, GPL-3.0.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void guard_reflect(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    float3 c = unpack(kept[at.xy]);
+    float y = dot(c, LUMA);
+    float peak = max(c.r, max(c.g, c.b));
+    c = lerp(c, y.xxx, saturate((peak / max(y, 1e-6) - 2.0) * 0.5));
+    float cap = reflect_most * max(dot(cells[CELLS].rgb, LUMA), 0.05);
+    if (y > cap) c *= cap / y;
+    kept[at.xy] = pack(c);
+}
+#endif
+
+#ifdef RAISE
+RWTexture2D<uint> light : register(u0);
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
@@ -588,6 +639,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    guard: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -620,6 +672,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let guard = pipeline("GUARD", s!("guard_reflect"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
@@ -630,6 +683,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        guard,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -787,6 +841,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role == Role::Alpha && (constant > 0.0 || alpha() == 0.0) {
         return false;
     }
+    if role == Role::Reflect && (constant > 0.0 || reflect_most() == 0.0) {
+        return false;
+    }
     static SAID: Mutex<u32> = Mutex::new(0);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -799,7 +856,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     list.keep(&pass.points);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
-    let mut words = [0u32; 13];
+    let mut words = [0u32; 14];
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
@@ -810,6 +867,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[10] = if role == Role::Alpha { alpha() } else { air() }.to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = specular_cap().to_bits();
+    words[13] = reflect_most().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -836,6 +894,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Air | Role::Alpha => {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
+            Role::Reflect => run(&pass.guard, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1),
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
@@ -891,6 +950,7 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
         assert_eq!(role(b"..indirect_light_probes:CS_SpatialFilterAlpha_08e7839f_Wrapped.."), Some(Role::Alpha));
         assert_eq!(role(b"..CS_VarianceFilterAlpha_b92710bc_Wrapped.."), None);
+        assert_eq!(role(b"CS_UpdateHistory_1234"), Some(Role::Reflect));
     }
 
     /// The keep and raise as they act on the light, frame after frame, for
