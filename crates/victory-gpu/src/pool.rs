@@ -261,6 +261,9 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    /// Until when (ms) no new piece is cut from it: its textures were let
+    /// go so that it empties and goes ([`drain`]).
+    draining: u64,
 }
 
 struct Pool<B> {
@@ -318,13 +321,14 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .enumerate()
-                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
+                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.draining <= now && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
                 .min();
             found = fullest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
                     && ripe.is(block)
+                    && block.draining <= now
                     && let Some(start) = block.free.take(len, align)
                 {
                     found = Some((i, start));
@@ -337,7 +341,10 @@ impl<B: Clone> Pool<B> {
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, i)| {
+                let block = self.blocks[i].as_mut().filter(|b| b.draining <= now)?;
+                Some((i, block.free.take(len, align)?))
+            });
         }
         // A failed block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -388,7 +395,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), used_to: 0, made, since: crate::host::now_ms(), draining: 0 });
         i
     }
 
@@ -423,6 +430,12 @@ impl<B: Clone> Pool<B> {
             let mut spare = 0;
             for block in &mut self.blocks {
                 if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
+                    // A block drained on purpose goes, whatever is kept.
+                    if block.as_ref().is_some_and(|b| b.draining > now) {
+                        DRAINED.fetch_add(1, Ordering::Relaxed);
+                        *block = None;
+                        continue;
+                    }
                     spare += 1;
                     if spare > most {
                         *block = None;
@@ -771,6 +784,77 @@ pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
     let mut size = 0u32;
     // SAFETY: a size query of private data, nothing written but `size`.
     unsafe { texture.GetPrivateData(&KEY, &mut size, None) }.is_ok()
+}
+
+/// Blocks let go once drained ([`drain`]), since the start.
+static DRAINED: AtomicU64 = AtomicU64::new(0);
+
+/// The piece `texture` was cut from, if it was cut from a block.
+pub(crate) fn piece_of(texture: &ID3D12Resource) -> Option<(usize, u64)> {
+    let mut raw: *mut c_void = std::ptr::null_mut();
+    let mut size = size_of::<*mut c_void>() as u32;
+    // SAFETY: the data under KEY is an interface pointer (the runtime hands
+    // out a reference with it); ours, a `Reclaim`.
+    unsafe {
+        texture.GetPrivateData(&KEY, &mut size, Some((&raw mut raw).cast())).ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let object = IUnknown::from_raw(raw);
+        if !std::ptr::eq((*raw.cast::<Reclaim>()).methods, &RECLAIM.0) || (*raw.cast::<Reclaim>()).pc {
+            return None;
+        }
+        let piece = (*raw.cast::<Reclaim>()).piece;
+        drop(object);
+        Some((piece.block, piece.len))
+    }
+}
+
+/// For the compaction (`crate::resource::compact`): each block's index,
+/// the bytes of it no piece holds now (free or resting), and whether it is
+/// draining already.
+pub(crate) fn blocks_free() -> Vec<(usize, u64, bool)> {
+    let pool = lock(&TEXTURES);
+    let now = now();
+    let mut resting: BTreeMap<usize, u64> = BTreeMap::new();
+    for (_, piece) in &pool.resting {
+        *resting.entry(piece.block).or_default() += piece.len;
+    }
+    pool.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let b = b.as_ref()?;
+            let free: u64 = b.free.0.values().sum();
+            Some((i, free + resting.get(&i).copied().unwrap_or(0), b.draining > now))
+        })
+        .collect()
+}
+
+/// No new piece is cut from `blocks` for `ms`; once empty they go.
+pub(crate) fn drain(blocks: &[usize], ms: u64) {
+    let mut pool = lock(&TEXTURES);
+    let until = now() + ms;
+    for &i in blocks {
+        if let Some(Some(b)) = pool.blocks.get_mut(i) {
+            b.draining = until;
+        }
+    }
+}
+
+/// Blocks let go once drained, since the start.
+pub(crate) fn drained() -> u64 {
+    DRAINED.load(Ordering::Relaxed)
+}
+
+/// The bytes of one texture block.
+pub(crate) fn block_size() -> u64 {
+    texture_block()
+}
+
+/// Bytes of the texture blocks.
+pub(crate) fn block_bytes() -> u64 {
+    lock(&TEXTURES).blocks() as u64 * texture_block()
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
