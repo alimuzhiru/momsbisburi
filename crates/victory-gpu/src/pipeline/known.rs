@@ -252,6 +252,15 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
     }
 }
 
+/// Makes the host pipeline of one compute program (`victory prepare`), as a
+/// run makes it when the title creates it, and lets it go again: the
+/// driver's cache on disk keeps it. Milliseconds and whether there is one.
+pub fn make_compute(container: &[u8]) -> (f64, bool) {
+    let began = std::time::Instant::now();
+    let made = HostPipeline::new(&[super::shader("compute", container)], None).is_some();
+    (began.elapsed().as_secs_f64() * 1e3, made)
+}
+
 #[allow(clippy::type_complexity)]
 fn parse(
     entry: &[u8],

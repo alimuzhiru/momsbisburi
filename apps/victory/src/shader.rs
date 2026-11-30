@@ -22,7 +22,16 @@ impl Source<'_> {
     /// The container bytes; `None` if a packed record is corrupt.
     pub(crate) fn bytes(&self) -> Option<Cow<'_, [u8]>> {
         match self {
-            Source::Raw { data, .. } => Some(Cow::Borrowed(data)),
+            // Up to the container's own size (header offset 24), as the title
+            // hands it over and a run names it by: the rest of the file made
+            // another hash, so a raw container never met its cache entry.
+            Source::Raw { data, .. } => {
+                let size = data.get(24..28).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+                Some(Cow::Borrowed(match size {
+                    Some(n) if n >= 32 && n <= data.len() => &data[..n],
+                    _ => data,
+                }))
+            }
             Source::Packed(r) => r.unpack().map(Cow::Owned),
         }
     }

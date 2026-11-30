@@ -329,3 +329,17 @@ mod tests {
         assert_eq!(t.storage_bytes, 1024 << 20);
     }
 }
+
+/// Runs this process (and what it starts, unless told otherwise) below the
+/// others: `idle` only when nothing else wants the processor, else below
+/// normal. For the offline work (`victory prepare`) beside a game or a
+/// desktop in use.
+#[cfg(windows)]
+pub fn lower_priority(idle: bool) {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, IDLE_PRIORITY_CLASS, SetPriorityClass,
+    };
+    let class = if idle { IDLE_PRIORITY_CLASS } else { BELOW_NORMAL_PRIORITY_CLASS };
+    // SAFETY: our own process's pseudo-handle.
+    unsafe { SetPriorityClass(GetCurrentProcess(), class) };
+}

@@ -7,6 +7,8 @@
 mod agility;
 mod census;
 mod inspect;
+#[cfg(windows)]
+mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
 mod run;
@@ -129,6 +131,37 @@ enum Command {
         #[arg(long, hide = true)]
         these: Option<String>,
     },
+    /// Everything that can be made before the title's first start: every
+    /// shader found (also in the engine's packed shader archive) translated
+    /// into the shader cache, the host pipeline of every compute program,
+    /// then what `warm --used` makes. Goes on where it was stopped. Prints
+    /// `prepare: step <n>/3 <name>` and `prepare: <done> of <total>` (each
+    /// second) for a front end.
+    #[cfg(windows)]
+    Prepare {
+        /// Folders or files to look in (default: the configured game).
+        paths: Vec<PathBuf>,
+        /// Threads and processes at once (default: two thirds of the
+        /// logical cores).
+        #[arg(long)]
+        jobs: Option<usize>,
+        /// Read every file, not only executables, libraries and shader
+        /// archives.
+        #[arg(long)]
+        all_files: bool,
+        /// Idle priority (default: below normal).
+        #[arg(long)]
+        idle: bool,
+        /// Build the pipelines built before again too.
+        #[arg(long)]
+        again: bool,
+        /// Write the hash and kind of every shader found to this file.
+        #[arg(long, hide = true)]
+        hashes: Option<PathBuf>,
+        /// (What the processes it starts are given.)
+        #[arg(long, hide = true)]
+        compute_these: Option<String>,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -244,6 +277,10 @@ fn main() -> Result<()> {
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        #[cfg(windows)]
+        Command::Prepare { paths, jobs, all_files, idle, again, hashes, compute_these } => {
+            prepare::run(prepare::Options { paths, jobs, all_files, idle, again, hashes }, compute_these)
+        }
         Command::Run {
             exe,
             unimplemented,
