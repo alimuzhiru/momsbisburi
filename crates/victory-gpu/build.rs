@@ -4,9 +4,20 @@
 
 use std::path::{Path, PathBuf};
 
+/// Whether `path` only holds tests (`*_tests.rs`, or anything in a `tests`
+/// folder): those do not change a translation, so editing one must not
+/// translate every shader again.
+fn test_only(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.ends_with("_tests.rs") || (path.is_dir() && name == "tests")
+}
+
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
+        if test_only(&path) {
+            continue;
+        }
         if path.is_dir() {
             files(&path, out);
         } else {
