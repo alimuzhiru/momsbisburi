@@ -690,6 +690,50 @@ pub(crate) fn log() {
     );
 }
 
+/// The texture blocks' holes, for the memory line (`crate::memline`) and
+/// the overlay: what lies in them, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Holes {
+    /// Blocks, and their bytes.
+    pub blocks: u64,
+    pub bytes: u64,
+    /// Held by textures.
+    pub held: u64,
+    /// Free in them now, and given back but still resting ([`REST`]).
+    pub free: u64,
+    pub resting: u64,
+    /// The longest free range in any block.
+    pub longest: u64,
+    /// Blocks not empty and under a quarter used, and what textures hold
+    /// in them: what keeps a block from going back.
+    pub thin: u64,
+    pub thin_held: u64,
+    /// Blocks draining now (`drain`).
+    pub draining: u64,
+}
+
+/// [`Holes`] now.
+pub(crate) fn holes() -> Holes {
+    let pool = lock(&TEXTURES);
+    let size = pool.size();
+    let now = now();
+    let mut h = Holes { resting: pool.resting_bytes, held: HELD.load(Ordering::Relaxed), ..Holes::default() };
+    for b in pool.blocks.iter().flatten() {
+        h.blocks += 1;
+        h.free += b.free.1;
+        h.longest = h.longest.max(b.free.longest());
+        if b.draining > now {
+            h.draining += 1;
+        }
+        if !b.free.whole(size) && b.free.1 > size / 4 * 3 {
+            h.thin += 1;
+            h.thin_held += size - b.free.1;
+        }
+    }
+    h.bytes = h.blocks * size;
+    h
+}
+
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {

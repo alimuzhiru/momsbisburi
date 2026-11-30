@@ -90,6 +90,8 @@ pub mod shader_cache;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]
+mod memline;
+#[cfg(windows)]
 mod mirrorpack;
 #[cfg(windows)]
 mod refit;

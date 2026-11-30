@@ -2012,7 +2012,7 @@ pub(crate) fn targets_room_kept() -> u64 {
             .unwrap_or(20_000)
     });
     // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    let targets = targets_held();
     // The targets' bytes at their last change of 64 MiB or more, and when
     // they last grew by that much.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2022,6 +2022,27 @@ pub(crate) fn targets_room_kept() -> u64 {
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
     targets_kept(most, targets, now.saturating_sub(since), settle)
+}
+
+/// The bytes the render targets and other host copies the host itself
+/// writes hold now: every host texture's bytes less those of the copies the
+/// title fills (what [`targets_room_kept`] weighs).
+#[cfg(windows)]
+pub(crate) fn targets_held() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let held = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    TARGETS_PEAK.fetch_max(held, Relaxed);
+    held
+}
+
+/// The most [`targets_held`] was seen to hold, since the start.
+#[cfg(windows)]
+static TARGETS_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most the render targets were seen to hold ([`targets_held`]).
+#[cfg(windows)]
+pub(crate) fn targets_peak() -> u64 {
+    TARGETS_PEAK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of

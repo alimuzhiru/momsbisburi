@@ -470,6 +470,8 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     crate::governor::tick();
+    // The PC's and the card's memory in one line (`VICTORY_MEM_LINE`).
+    crate::memline::tick();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }

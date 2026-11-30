@@ -282,6 +282,12 @@ pub(crate) fn tick() {
     }
 }
 
+/// What the process's commit fell by while a level was in force, in bytes
+/// (the overlay's "trimmed"), for the memory line.
+pub(crate) fn commit_fell() -> u64 {
+    TRIMMED[2].load(Ordering::Relaxed)
+}
+
 /// The stats overlay's "Mem / budget" row while the governor is on: the
 /// process's commit against what it may use, what the levels trimmed, and
 /// the level in force.
