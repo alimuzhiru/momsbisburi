@@ -172,13 +172,85 @@ pub(crate) fn headroom() -> u64 {
     let asked = *MB.get_or_init(|| {
         std::env::var("VICTORY_VRAM_HEADROOM_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(8192)
     }) << 20;
-    if asked == 0 {
+    let extra = adapt_extra();
+    if asked == 0 && extra == 0 {
         return 0;
     }
-    match BUDGET.load(Relaxed) {
-        0 => asked,
-        budget => asked.min(budget / 10),
+    with_extra(asked, extra, BUDGET.load(Relaxed))
+}
+
+/// [`headroom`] of `asked` bytes (at most a tenth of `budget`) and `extra`
+/// bytes of [`adapt_extra`] (at most a tenth more); `budget` 0: unknown yet.
+fn with_extra(asked: u64, extra: u64, budget: u64) -> u64 {
+    match budget {
+        0 => asked + extra,
+        budget => asked.min(budget / 10) + extra.min(budget / 10),
     }
+}
+
+/// `VICTORY_VRAM_ADAPT=1` (off by default): while DLSS frame generation runs
+/// or the ray-tracing structure builder ran in the last 10 s, the headroom
+/// ([`headroom`]) grows by `VICTORY_VRAM_ADAPT_FG_MB` (768) and
+/// `VICTORY_VRAM_ADAPT_RT_MB` (768), together at most a tenth of the budget
+/// more; it shrinks back once they stop.
+///
+/// Both make card memory with no room test of ours: frame generation its
+/// own buffers (inside the driver), the builder its structures and scratch.
+/// With both on, a 10.7 GB budget stood at 11.4-11.9 GB in use and DLSS
+/// dropped upscalings; the launcher works around it by setting the card's
+/// trio (`VICTORY_WINDOWS_BAR_MB`, `VICTORY_WC_BAR_MIN_KB`,
+/// `VICTORY_VRAM_HEADROOM_MB`) to 1,024 whenever either is asked for, for
+/// the whole run, even while neither runs. With this switch the extra room
+/// follows what runs.
+pub(crate) fn adapt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_VRAM_ADAPT").is_some_and(|v| v == "1");
+        if on {
+            let [fg, rt] = adapt_mb();
+            tracing::info!(fg_mb = fg, rt_mb = rt, "more card headroom while frame generation or ray tracing runs (VICTORY_VRAM_ADAPT)");
+        }
+        on
+    })
+}
+
+/// `VICTORY_VRAM_ADAPT_FG_MB` and `VICTORY_VRAM_ADAPT_RT_MB`.
+fn adapt_mb() -> [u64; 2] {
+    static MB: OnceLock<[u64; 2]> = OnceLock::new();
+    *MB.get_or_init(|| {
+        ["VICTORY_VRAM_ADAPT_FG_MB", "VICTORY_VRAM_ADAPT_RT_MB"]
+            .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(768).min(4096))
+    })
+}
+
+/// What [`adapt_on`] adds now, in bytes: for frame generation running, for
+/// the builder having run in the last 10 s. Said in the log when it changes.
+fn adapt_extra() -> u64 {
+    if !adapt_on() {
+        return 0;
+    }
+    // Asked for many times a frame: looked at again every quarter second.
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static AT: AtomicU64 = AtomicU64::new(u64::MAX);
+    let quarter = crate::host::now_ms() / 250;
+    if AT.swap(quarter, Relaxed) == quarter {
+        return LAST.load(Relaxed);
+    }
+    let fg = crate::streamline::framegen_window().is_some_and(|w| w.running && w.on_fps > 0.0);
+    let rt = crate::pipeline::builder_ran_within(10_000);
+    let [fg_mb, rt_mb] = adapt_mb();
+    let extra = adapt_bytes(fg, rt, fg_mb, rt_mb);
+    let was = LAST.swap(extra, Relaxed);
+    if was != extra {
+        tracing::info!(frame_generation = fg, ray_tracing = rt, extra_mb = extra >> 20, was_mb = was >> 20, "card headroom follows what runs (VICTORY_VRAM_ADAPT)");
+    }
+    extra
+}
+
+/// [`adapt_extra`]'s bytes for frame generation `fg` and ray tracing `rt`
+/// running, of `fg_mb` and `rt_mb` MB each.
+fn adapt_bytes(fg: bool, rt: bool, fg_mb: u64, rt_mb: u64) -> u64 {
+    (if fg { fg_mb } else { 0 } + if rt { rt_mb } else { 0 }) << 20
 }
 
 /// The last budget [`headroom`] was weighed against (`Host::video_memory`).
@@ -629,4 +701,26 @@ pub(crate) fn log(memory: Option<[[u64; 4]; 2]>) {
     wait_line();
     crate::resource::idle_census_line();
     crate::shadow::card_idle_census_line();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIB: u64 = 1 << 20;
+
+    /// `VICTORY_VRAM_ADAPT`: the headroom grows by what runs, each part at
+    /// most a tenth of the budget.
+    #[test]
+    fn headroom_follows_frame_generation_and_ray_tracing() {
+        assert_eq!(adapt_bytes(false, false, 768, 768), 0);
+        assert_eq!(adapt_bytes(true, false, 768, 1024), 768 * MIB);
+        assert_eq!(adapt_bytes(true, true, 768, 1024), 1792 * MIB);
+        let budget = 10_700 * MIB;
+        // The play setting (512) alone, and with both running.
+        assert_eq!(with_extra(512 * MIB, 0, budget), 512 * MIB);
+        assert_eq!(with_extra(512 * MIB, 1536 * MIB, budget), 512 * MIB + budget / 10);
+        // Before the budget is known: as asked.
+        assert_eq!(with_extra(512 * MIB, 768 * MIB, 0), 1280 * MIB);
+    }
 }
