@@ -2970,6 +2970,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// With [`view_fold`]: per copy (by address), the ranges refreshed since
+    /// the list last wrote title memory, sorted, apart and not touching.
+    covered: std::collections::HashMap<usize, Vec<(usize, usize)>, std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3025,6 +3028,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.covered.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -8735,6 +8739,20 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        if view_fold() {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let covered = deferred.covered.entry(key).or_default();
+            let (from, to) = (address, address.saturating_add(len));
+            let mut steps: [(usize, usize); 2] = [(0, 0); 2];
+            let n = fold_range(covered, from, to, &mut steps);
+            FOLD[0].fetch_add(1, Ordering::Relaxed);
+            FOLD[1].fetch_add(n as u64, Ordering::Relaxed);
+            for &(a, b) in &steps[..n] {
+                FOLD[2].fetch_add((b - a) as u64, Ordering::Relaxed);
+                deferred.copies.push(Step::Refresh(shadow.clone(), a, b - a));
+            }
+            return;
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
@@ -9655,6 +9673,137 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    let fo: Vec<f64> = FOLD.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if view_fold() || fo[0] > 0.0 {
+        tracing::info!(
+            "refreshes folded into what the lists refreshed already per frame (VICTORY_VIEW_FOLD): {:.0} asked for, {:.0} steps \
+             made, {:.1} MB",
+            fo[0],
+            fo[1],
+            fo[2] / 1e6,
+        );
+    }
+}
+
+/// Whether a list's refreshes of a copy are folded into the ranges of it
+/// the list refreshed already since it last wrote title memory
+/// (`VICTORY_VIEW_FOLD=1`, or named in `VICTORY_AB`; off by default): a
+/// refresh inside them adds no step, one that reaches past them adds steps
+/// for the parts past them only (or, were that more than two, one for all
+/// of it). Before, only refreshes of the same copy, address and length were
+/// one step: views of one pool at many offsets, and the rests of one buffer
+/// from many addresses, were a step each, walked at the list's close and
+/// looked at on the submitting thread. Read at record time.
+///
+/// Ported from Vaximous/VIctory 29a43789c (GPL-3.0): there, 1.2-1.8 ms less
+/// a frame on the submitting thread.
+pub(crate) fn view_fold() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_VIEW_FOLD")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_FOLD").is_some_and(|v| v == "1"))
+}
+
+/// Since the last line: [`view_fold`]'s refreshes asked for, the steps they
+/// made, those steps' bytes.
+static FOLD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`view_fold`]: `[from, to)` put into `covered` (sorted ranges, apart and
+/// not touching); the parts of it not covered before go to `steps`, at
+/// most two (more: all of it, as one). The number of steps.
+fn fold_range(covered: &mut Vec<(usize, usize)>, from: usize, to: usize, steps: &mut [(usize, usize); 2]) -> usize {
+    if from >= to {
+        return 0;
+    }
+    // The first range that ends at or past `from` (touching counts), and
+    // the first that starts past `to`: those between meet `[from, to)`.
+    let first = covered.partition_point(|r| r.1 < from);
+    let last = covered.partition_point(|r| r.0 <= to);
+    if first < last && covered[first].0 <= from && to <= covered[first].1 {
+        return 0;
+    }
+    let mut n = 0;
+    let mut at = from;
+    let mut over = false;
+    for r in &covered[first..last] {
+        if r.0 > at {
+            if n == 2 {
+                over = true;
+                break;
+            }
+            steps[n] = (at, r.0.min(to));
+            n += 1;
+        }
+        at = at.max(r.1);
+    }
+    if !over && at < to {
+        if n == 2 {
+            over = true;
+        } else {
+            steps[n] = (at, to);
+            n += 1;
+        }
+    }
+    if over {
+        steps[0] = (from, to);
+        n = 1;
+    }
+    let joined = (
+        covered.get(first).filter(|_| first < last).map_or(from, |r| r.0.min(from)),
+        if first < last { covered[last - 1].1.max(to) } else { to },
+    );
+    covered.splice(first..last, [joined]);
+    n
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::fold_range;
+
+    /// Random ranges folded one by one: the steps cover every byte not
+    /// covered before, at most two of them, and the covered ranges stay
+    /// sorted, apart and equal to the union of all ranges put in.
+    #[test]
+    fn folded_steps_cover_what_was_not_covered() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        for _ in 0..200 {
+            let mut covered: Vec<(usize, usize)> = Vec::new();
+            let mut bytes = [false; 256];
+            for _ in 0..30 {
+                let from = next(240);
+                let to = from + 1 + next(40).min(255 - from);
+                let mut steps = [(0, 0); 2];
+                let n = fold_range(&mut covered, from, to, &mut steps);
+                assert!(n <= 2);
+                for (b, was) in bytes.iter().enumerate().take(to).skip(from) {
+                    if !*was {
+                        assert!(steps[..n].iter().any(|s| s.0 <= b && b < s.1), "byte {b} of {from}..{to} left out");
+                    }
+                }
+                for s in &steps[..n] {
+                    assert!(from <= s.0 && s.1 <= to && s.0 < s.1);
+                }
+                bytes[from..to].iter_mut().for_each(|b| *b = true);
+                for w in covered.windows(2) {
+                    assert!(w[0].1 < w[1].0, "{covered:?}");
+                }
+                for (b, &on) in bytes.iter().enumerate() {
+                    assert_eq!(covered.iter().any(|r| r.0 <= b && b < r.1), on, "byte {b}: {covered:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
