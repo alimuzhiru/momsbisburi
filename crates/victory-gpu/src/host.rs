@@ -238,6 +238,14 @@ fn wait_resident() -> bool {
 }
 
 /// The flag memory is made with that [`resident`] waits for.
+/// Whether every send to a copy in the card's memory goes from a
+/// submission's own memory (`send::own`), and nothing else reads a copy's
+/// CPU side as a buffer (the diagnostics' `upcheck`): then a CPU side need
+/// not be one (`crate::shadow::by_address_twinless`).
+pub(crate) fn sends_from_own_memory() -> bool {
+    send::own() && !upcheck::on()
+}
+
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
@@ -5412,10 +5420,24 @@ impl Host {
                         own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
                     }
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
-                            continue;
+                        // (An arena without a CPU side the card reads sends
+                        // only from a submission's own memory, `own`.)
+                        let (staging, before) = match shadow.card_sides() {
+                            Some((staging, before, _)) => (Some(staging), before),
+                            None if shadow.carded() && own.is_some() => (None, None),
+                            None if shadow.carded() => {
+                                // (The submission's own memory was not to be
+                                // had: they go with the next one.)
+                                for &(a, b) in ranges {
+                                    shadow.resend(a, b);
+                                }
+                                continue;
+                            }
+                            None => continue,
                         };
-                        if own.is_none() {
+                        if own.is_none()
+                            && let Some(staging) = staging
+                        {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
