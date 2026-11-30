@@ -239,6 +239,89 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    brand(hwnd);
+}
+
+/// A top-level title window gets the host's name and icon instead of the
+/// title's internal name and no icon: `VICTORY_WINDOW_TITLE` (default
+/// "momsbisburi") and icon group 1 of the host executable, if it has one.
+fn brand(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // SAFETY: a window this thread just created; the text is NUL-terminated
+    // and outlives the call; icons are shared resources of our own module.
+    unsafe {
+        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32;
+        if style & wm::WS_CHILD != 0 {
+            return;
+        }
+        let name = std::env::var("VICTORY_WINDOW_TITLE")
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "momsbisburi".to_string());
+        let text: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        wm::SetWindowTextW(hwnd, text.as_ptr());
+        let module = GetModuleHandleW(std::ptr::null());
+        for (which, metric_x, metric_y) in [
+            (wm::ICON_BIG, wm::SM_CXICON, wm::SM_CYICON),
+            (wm::ICON_SMALL, wm::SM_CXSMICON, wm::SM_CYSMICON),
+        ] {
+            let icon = wm::LoadImageW(
+                module,
+                1 as PCWSTR,
+                wm::IMAGE_ICON,
+                wm::GetSystemMetrics(metric_x),
+                wm::GetSystemMetrics(metric_y),
+                wm::LR_SHARED,
+            );
+            if !icon.is_null() {
+                wm::SendMessageW(hwnd, wm::WM_SETICON, which as usize, icon as isize);
+            }
+        }
+    }
+    if std::env::var("VICTORY_FULLSCREEN").is_ok_and(|v| v.trim() == "1") {
+        toggle_full_screen(hwnd);
+    }
+}
+
+/// The window's style and place before it went full screen (while it is).
+static WINDOWED: Mutex<Option<(usize, isize, RECT)>> = Mutex::new(None);
+
+/// Borderless full screen on the primary screen, or back to the window it
+/// was. What the title shows is stretched to the window, so nothing else
+/// changes (`VICTORY_FULLSCREEN=1` starts in it; F11 or Alt+Enter toggles).
+fn toggle_full_screen(hwnd: HWND) {
+    let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: a live window of this process; style and place read and set
+    // the way the system documents.
+    unsafe {
+        let flags = wm::SWP_FRAMECHANGED | wm::SWP_NOOWNERZORDER;
+        match saved.take() {
+            Some((_, style, place)) => {
+                wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, style);
+                wm::SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    place.left,
+                    place.top,
+                    place.right - place.left,
+                    place.bottom - place.top,
+                    flags,
+                );
+                tracing::info!("window: full screen off");
+            }
+            None => {
+                let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE);
+                let mut place = RECT::default();
+                wm::GetWindowRect(hwnd, &mut place);
+                *saved = Some((hwnd as usize, style, place));
+                let full = (style as u32 & !wm::WS_OVERLAPPEDWINDOW) | wm::WS_POPUP;
+                wm::SetWindowLongPtrW(hwnd, wm::GWL_STYLE, full as isize);
+                let (w, h) = (wm::GetSystemMetrics(wm::SM_CXSCREEN), wm::GetSystemMetrics(wm::SM_CYSCREEN));
+                wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, w, h, flags);
+                tracing::info!(w, h, "window: borderless full screen on");
+            }
+        }
+    }
 }
 
 /// The console does not sleep while a title runs; Windows does, and a
@@ -448,6 +531,17 @@ extern "system" fn window_proc(
     // the title aborts itself about half a minute later. A console has no window
     // menu. The mouse still opens it from the title bar.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_KEYMENU as usize {
+        return 0;
+    }
+    // F11 or Alt+Enter: borderless full screen on and off (not on key repeat).
+    let first_press = lparam & (1 << 30) == 0;
+    let f11 = message == wm::WM_KEYDOWN && wparam == 0x7A;
+    let alt_enter = message == wm::WM_SYSKEYDOWN && wparam == 0x0D && lparam & (1 << 29) != 0;
+    if (f11 || alt_enter) && first_press {
+        toggle_full_screen(hwnd);
+        return 0;
+    }
+    if (message == wm::WM_KEYUP && wparam == 0x7A) || (message == wm::WM_SYSKEYUP && wparam == 0x0D) || (message == wm::WM_SYSCHAR && wparam == 0x0D) {
         return 0;
     }
     // SAFETY: the procedure `hook` stored, called the way the system would.
