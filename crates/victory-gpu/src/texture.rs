@@ -2055,6 +2055,17 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 
 /// Whether a title texture has a staging buffer: a list recorded its
 /// upload, and the lists that sample it check it at submission.
+/// Whether `resource` is not being uploaded now: it has no staging buffer,
+/// or its staging buffer was copied into the host copy by a list and is
+/// clean (`crate::resource::defrag`, `VICTORY_TEXTURE_DEFRAG`).
+pub(crate) fn upload_settled(resource: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .and_then(|map| map.get(&(resource as usize)))
+        .is_none_or(|staging| staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed))
+}
+
 /// For the frame listing: whether a list has uploaded `resource`'s staging
 /// buffer, and whether it was detiled since. None: it has none.
 #[cfg(feature = "diagnostics")]

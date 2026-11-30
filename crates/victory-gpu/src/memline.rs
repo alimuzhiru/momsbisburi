@@ -96,7 +96,7 @@ pub(crate) fn tick() {
         "memory (VICTORY_MEM_LINE, every {period} s): RAM private {} MB, working set {} MB, commit {} of {} MB, free {} MB, mirrors by pages {} MB (VICTORY_MIRROR_PACK); \
          card budget {} MB, in use {} MB (over the budget by {} MB), the PC's shared with the card in use {} MB; \
          texture blocks {} MB in {}: textures {} MB, holes {} MB free + {} MB resting (longest {} MB), {} blocks under a quarter used \
-         holding {} MB, {} draining; render targets hold {} MB (the most {} MB), room kept for them {} MB (VICTORY_TARGETS_BY_PEAK={}); \
+         holding {} MB, {} draining, moved by VICTORY_TEXTURE_DEFRAG {} MB ({} textures, {} blocks drained); render targets hold {} MB (the most {} MB), room kept for them {} MB (VICTORY_TARGETS_BY_PEAK={}); \
          room kept for card copies of title buffers {} MB; headroom {} MB (VICTORY_VRAM_ADAPT={}); governor: free-RAM steps freed {} MB (VICTORY_MEM_GOVERNOR_FREE_MB), the process's commit fell {} MB while a level acted",
         mb(ram[0]),
         mb(ram[1]),
@@ -117,6 +117,9 @@ pub(crate) fn tick() {
         h.thin,
         mb(h.thin_held),
         h.draining,
+        mb(crate::resource::DEFRAGGED[3].load(Relaxed)),
+        crate::resource::DEFRAGGED[2].load(Relaxed),
+        crate::resource::DEFRAGGED[1].load(Relaxed),
         mb(targets),
         mb(crate::resource::targets_peak()),
         mb(crate::resource::targets_room_kept()),

@@ -1060,6 +1060,22 @@ pub(crate) fn blocks_free() -> Vec<(usize, u64, bool)> {
         .collect()
 }
 
+/// For the defragmentation (`crate::resource::defrag`): each block's index,
+/// its free bytes now (not resting), its longest free range, and whether it
+/// is draining.
+pub(crate) fn blocks_longest() -> Vec<(usize, u64, u64, bool)> {
+    let pool = lock(&TEXTURES);
+    let now = now();
+    pool.blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let b = b.as_ref()?;
+            Some((i, b.free.1, b.free.longest(), b.draining > now))
+        })
+        .collect()
+}
+
 /// For `crate::resource::demote_idle`: each texture block's index and heap.
 pub(crate) fn block_heaps() -> Vec<(usize, ID3D12Heap)> {
     let pool = lock(&TEXTURES);

@@ -2576,6 +2576,9 @@ pub(crate) fn let_go_idle() {
     if compact_on() {
         compact(memory);
     }
+    if defrag_mb() > 0 {
+        defrag(memory);
+    }
     if idle_blocks_low() > 0 {
         demote_idle(memory);
     }
@@ -5501,6 +5504,37 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept(most, 1325 * MIB, 600_000, 20_000), 1747 * MIB);
     }
 
+    /// `VICTORY_TEXTURE_DEFRAG`: off unless asked; blocks under a quarter
+    /// used whose every texture can move, least held first, while the
+    /// others' holes take them twice over.
+    #[test]
+    fn defrag_picks_thin_blocks_that_fit_elsewhere() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(parse_defrag(None), 0);
+        assert_eq!(parse_defrag(Some("0")), 0);
+        assert_eq!(parse_defrag(Some("1")), 32);
+        assert_eq!(parse_defrag(Some(" 64 ")), 64);
+        assert_eq!(parse_defrag(Some("9999")), 512);
+        let size = 64 * MIB;
+        // (index, held, can move, free now, longest free range)
+        let blocks = [
+            (0, 60 * MIB, 60 * MIB, 4 * MIB, 4 * MIB),
+            (1, 10 * MIB, 10 * MIB, 54 * MIB, 40 * MIB),
+            (2, 4 * MIB, 4 * MIB, 60 * MIB, 50 * MIB),
+            (3, 8 * MIB, 6 * MIB, 56 * MIB, 30 * MIB),
+            (4, 40 * MIB, 40 * MIB, 24 * MIB, 20 * MIB),
+        ];
+        let largest: std::collections::HashMap<usize, u64> = [(1, 2 * MIB), (2, MIB), (3, MIB)].into_iter().collect();
+        // Least held first; 3 never (a texture in it cannot move), 4 is
+        // over a quarter used.
+        assert_eq!(defrag_pick(&blocks, &largest, size, 32 * MIB), vec![2, 1]);
+        // The budget stops it.
+        assert_eq!(defrag_pick(&blocks, &largest, size, 8 * MIB), vec![2]);
+        // A piece longer than any other block's free range: not that block.
+        let big: std::collections::HashMap<usize, u64> = [(1, 2 * MIB), (2, 51 * MIB)].into_iter().collect();
+        assert_eq!(defrag_pick(&blocks, &big, size, 32 * MIB), vec![1]);
+    }
+
     /// `VICTORY_TARGETS_BY_PEAK`: the flat room until the targets settle,
     /// then room up to the most they held.
     #[test]
@@ -5772,6 +5806,232 @@ fn compact(memory: Option<[u64; 4]>) {
     COMPACTED[1].fetch_add(picked.len() as u64, Relaxed);
     COMPACTED[2].fetch_add(went, Relaxed);
     COMPACTED[3].fetch_add(bytes, Relaxed);
+}
+
+/// `VICTORY_TEXTURE_DEFRAG=<MB>` (unset or 0: off; `1`: 32): texture blocks
+/// mostly empty give their textures to the holes of the others and go, at
+/// most that many MB of textures a second.
+///
+/// A block (64 MiB) goes back only when no texture lies in it. The sweep
+/// and the compaction (`VICTORY_POOL_COMPACT`) let go of textures nothing
+/// holds; but most textures stay in some descriptor slot for minutes, so
+/// in play 1.1 to 2.2 GB stood free in holes inside blocks while the card
+/// was at its budget, and new textures that did not fit a hole waited or
+/// streamed in late (run vram3: the holes are small ranges among
+/// long-lived slot-held textures; packing new textures alone did not empty
+/// blocks).
+///
+/// With the switch, once a second while the holes are more than 512 MB and
+/// an eighth of the blocks, and the card is within a tenth of its budget of
+/// the texture queue's line: the blocks under a quarter used whose every
+/// texture can move are drained (no new piece is cut from them for 20 s),
+/// least held first, as long as their textures fit the free bytes of the
+/// other blocks twice over and their largest fits another block's longest
+/// free range. Each of their textures gets a new host copy the way a
+/// texture shown from another level does (`want_level`): the old copy
+/// leaves the texture; the slots that show it go on showing it (they hold
+/// it); the texture pass makes its slots due a second later
+/// (`crate::descriptor::host::levels_waiting`), which makes the new copy
+/// (in another block) and uploads it from title memory; once that upload
+/// has run the slots show the new copy and let the old one go, and the
+/// block empties and goes.
+///
+/// A texture moves only when it is a placed texture the title fills, with
+/// no twin, made more than a second ago, filled (its upload has run), not
+/// being uploaded or brought up to date now (its staging buffer, if any, was
+/// copied and is clean), not taking the place of another copy already, not
+/// on its way through the first-upload queue, and not of the host's own
+/// writing; and only while the texture queue has room (the new copy needs
+/// it for a moment). Nothing is copied on the card: the new copy is filled
+/// from title memory as any texture is.
+#[cfg(windows)]
+fn defrag_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = parse_defrag(std::env::var("VICTORY_TEXTURE_DEFRAG").ok().as_deref());
+        if mb > 0 {
+            tracing::info!(mb_a_second = mb, "texture blocks mostly empty give their textures to the others' holes and go (VICTORY_TEXTURE_DEFRAG)");
+        }
+        mb
+    })
+}
+
+/// `VICTORY_TEXTURE_DEFRAG`'s MB a second: `1` 32, `n` n (at most 512), else 0.
+#[cfg(any(windows, test))]
+fn parse_defrag(value: Option<&str>) -> u64 {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(1) => 32,
+        Some(n) => n.min(512),
+        None => 0,
+    }
+}
+
+/// Since the start: defragmentation passes that moved something, blocks
+/// drained, textures moved and their bytes ([`defrag`]).
+#[cfg(windows)]
+pub(crate) static DEFRAGGED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The blocks [`defrag`] drains, of `blocks` ((index, bytes held, bytes
+/// that can move, free bytes now, longest free range)): those held under a
+/// quarter of `block_size` whose every byte can move, least held first,
+/// while what they hold stays within `budget` bytes, fits the free bytes of
+/// the blocks not drained twice over, and the largest piece of each
+/// (`largest`, by index) fits the longest free range of another.
+#[cfg(any(windows, test))]
+fn defrag_pick(
+    blocks: &[(usize, u64, u64, u64, u64)],
+    largest: &std::collections::HashMap<usize, u64>,
+    block_size: u64,
+    budget: u64,
+) -> Vec<usize> {
+    let mut can: Vec<(u64, usize)> = blocks
+        .iter()
+        .filter(|&&(_, all, go, _, _)| all > 0 && go == all && all <= block_size / 4)
+        .map(|&(i, all, ..)| (all, i))
+        .collect();
+    can.sort_unstable();
+    let mut picked: Vec<usize> = Vec::new();
+    let mut moving = 0u64;
+    for (all, i) in can {
+        if moving + all > budget {
+            break;
+        }
+        let others = || blocks.iter().filter(|b| b.0 != i && !picked.contains(&b.0));
+        let free: u64 = others().map(|b| b.3).sum();
+        let longest = others().map(|b| b.4).max().unwrap_or(0);
+        if free < 2 * (moving + all) || largest.get(&i).copied().unwrap_or(0) > longest {
+            continue;
+        }
+        moving += all;
+        picked.push(i);
+    }
+    picked
+}
+
+/// [`defrag_mb`]'s work, at most once a second, before a submission.
+#[cfg(windows)]
+fn defrag(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const DRAIN_MS: u64 = 20_000;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 1000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return;
+    };
+    let block_size = crate::pool::block_size();
+    let pool = crate::pool::block_bytes();
+    let holes = crate::pool::texture_room();
+    // Holes worth it, the card near the line where they matter, and room
+    // for the new copies.
+    if pool == 0
+        || holes < (512 << 20).max(pool / 8)
+        || used + budget / 10 < room_line(budget)
+        || !held_only()
+        || !room_lately()
+    {
+        return;
+    }
+    // (The pool's lock first and alone, as in `compact`.)
+    let detail = crate::pool::blocks_longest();
+    // Each block's pieces: all, and those that can move; its largest; the
+    // textures that can move.
+    let mut held: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+    let mut largest: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        let Some((block, len)) = crate::pool::piece_of(&host.texture) else {
+            continue;
+        };
+        let entry = held.entry(block).or_default();
+        entry.0 += len;
+        let most = largest.entry(block).or_default();
+        *most = (*most).max(len);
+        let movable = r.host.placed.load(Relaxed)
+            && host.filled
+            && fills(&r.desc)
+            && twin.is_none()
+            && host.tiled.is_none()
+            && !host.grown.load(Relaxed)
+            && host.ahead.load(Relaxed) != crate::texture::ahead::PENDING
+            && crate::texture::title_written(&host.texture)
+            && host.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            && !crate::pool::fresh(&host.texture)
+            && !crate::texture::host_wrote(at)
+            && crate::texture::upload_settled(at as This);
+        if movable {
+            entry.1 += len;
+            candidates.push((block, at));
+        }
+    }
+    let blocks: Vec<(usize, u64, u64, u64, u64)> = detail
+        .iter()
+        .filter(|&&(_, _, _, draining)| !draining)
+        .map(|&(i, free, longest, _)| {
+            let (all, go) = held.get(&i).copied().unwrap_or((0, 0));
+            (i, all, go, free, longest)
+        })
+        .collect();
+    let picked = defrag_pick(&blocks, &largest, block_size, defrag_mb() << 20);
+    if picked.is_empty() {
+        return;
+    }
+    crate::pool::drain(&picked, DRAIN_MS);
+    let picked: std::collections::HashSet<usize> = picked.into_iter().collect();
+    let (mut moved, mut bytes) = (0u64, 0u64);
+    for (block, at) in candidates {
+        if !picked.contains(&block) {
+            continue;
+        }
+        // SAFETY: as in `let_go_idle` (the table's lock is held).
+        let r = unsafe { &*(at as *const Resource) };
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        // Looked at again under the lock: still not being uploaded.
+        let still = made.as_ref().is_some_and(|(host, _)| {
+            !host.grown.load(Relaxed) && crate::texture::upload_settled(at as This)
+        });
+        if !still {
+            continue;
+        }
+        // As `want_level` does: the slots that show the old copy go on
+        // showing it until the new one has been uploaded.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            bytes += old.0.bytes;
+            moved += 1;
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        drop(made);
+        crate::descriptor::host::levels_waiting(r.data() as u64);
+    }
+    drop(all);
+    DEFRAGGED[0].fetch_add(1, Relaxed);
+    DEFRAGGED[1].fetch_add(picked.len() as u64, Relaxed);
+    DEFRAGGED[2].fetch_add(moved, Relaxed);
+    DEFRAGGED[3].fetch_add(bytes, Relaxed);
+    tracing::info!(
+        blocks = picked.len(),
+        textures = moved,
+        mb = bytes >> 20,
+        holes_mb = holes >> 20,
+        blocks_mb = pool >> 20,
+        in_use_mb = used >> 20,
+        budget_mb = budget >> 20,
+        blocks_gone_in_all = crate::pool::drained(),
+        moved_in_all_mb = DEFRAGGED[3].load(Relaxed) >> 20,
+        "texture blocks under a quarter used drained, their textures made again in the other blocks' holes (VICTORY_TEXTURE_DEFRAG)"
+    );
 }
 
 /// `VICTORY_IDLE_BLOCKS_LOW=<s>` (0, the default: off): texture blocks
