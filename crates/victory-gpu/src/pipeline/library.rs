@@ -412,6 +412,22 @@ pub(crate) fn removal_note() -> String {
     text
 }
 
+/// The mapped library file's pages out of the process's working set now,
+/// whatever loaded lately (`VICTORY_MEM_GOVERNOR_FREE_MB`, short of free
+/// RAM): they stay in Windows' file cache and come back on the next read.
+/// The view's bytes, 0 when none is mapped.
+pub(crate) fn trim_now() -> u64 {
+    let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
+    if at == 0 {
+        return 0;
+    }
+    // SAFETY: as in [`trim`]: the view lives as long as the library.
+    unsafe { windows_sys::Win32::System::Memory::VirtualUnlock(at as *const _, len) };
+    TRIMMED_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+    TRIMMED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
+    len as u64
+}
+
 /// Lets the mapped library file's pages go from the process's memory once
 /// no pipeline has been loaded for ten seconds. The host reads nearly the
 /// whole file while the early pipelines load (run 65: all 1,490 MB of it

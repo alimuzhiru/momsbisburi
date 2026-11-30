@@ -97,7 +97,7 @@ pub(crate) fn tick() {
          card budget {} MB, in use {} MB (over the budget by {} MB), the PC's shared with the card in use {} MB; \
          texture blocks {} MB in {}: textures {} MB, holes {} MB free + {} MB resting (longest {} MB), {} blocks under a quarter used \
          holding {} MB, {} draining; render targets hold {} MB (the most {} MB), room kept for them {} MB; \
-         room kept for card copies of title buffers {} MB; headroom {} MB; governor: the process's commit fell {} MB while it acted",
+         room kept for card copies of title buffers {} MB; headroom {} MB; governor: free-RAM steps freed {} MB (VICTORY_MEM_GOVERNOR_FREE_MB), the process's commit fell {} MB while a level acted",
         mb(ram[0]),
         mb(ram[1]),
         mb(ram[2]),
@@ -122,6 +122,7 @@ pub(crate) fn tick() {
         mb(crate::resource::targets_room_kept()),
         mb(crate::shadow::card_room_kept()),
         mb(crate::vram::headroom()),
+        mb(crate::governor::freed()),
         mb(crate::governor::commit_fell()),
     );
 }

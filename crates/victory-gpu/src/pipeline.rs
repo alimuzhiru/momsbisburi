@@ -829,6 +829,13 @@ pub(crate) fn trim_library() {
     library::trim();
 }
 
+/// The pipeline library's mapped file pages out of the working set now
+/// (`library::trim_now`); the view's bytes.
+#[cfg(windows)]
+pub(crate) fn trim_library_now() -> u64 {
+    library::trim_now()
+}
+
 /// The pipeline library's mapped file view (address, bytes), if mapped;
 /// left alone by `crate::trimmap`.
 #[cfg(windows)]
