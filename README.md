@@ -168,7 +168,7 @@ New in v0.8.2:
 - **GPU particle emitters** that were dropped now translate.
 - **CPU side:** the next submission is prepared while one is sent, the write watch is asked beside the first
   steps, and the memory a submission refreshes is guarded in one go (PR #80, by Grein). On by default in the launcher.
-- **Launcher:** DLSS **Balanced** by default (the sharper modes cost more than they gain on 12 GB cards);
+- **Launcher:** DLSS **Balanced** and a steady **30 fps** by default (60 can be chosen: more frames in light scenes, uneven in busy ones);
   AMD FSR 3 frame generation also with FidelityFX SDK 2.3.0's DLLs (PR #77, by kc01-8); Sony pads over raw HID and
   Windows kept awake while playing (PR #59); Windows 10 through a D3D12 runtime folder (PR #26); Wine/Proton keeps
   pipelines between starts (PR #66); DLSS works when the NVIDIA app overrides its mode (issue #10).
