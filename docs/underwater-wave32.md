@@ -1,6 +1,6 @@
 # Underwater transmission on wave32 hosts
 
-Contributed by JokerAttack (foxhound PR #16); related report:
+Contributed by JokerAttack (upstream PR #16); related report:
 [victory-fork #1368](https://github.com/fxceless/victory-fork/issues/1368).
 
 Under water the lit targets were dark (almost black apart from the interface and

@@ -124,7 +124,7 @@ pub const MODES: [u32; 6] = [
 /// smaller ones as a sub-rectangle), the one with the smallest. Where the
 /// library's sizes hold no mode for it, the same choice over DLSS's published
 /// scale factors ([`standard_size`]): a driver-side DLSS override (the NVIDIA
-/// app's) answered no size for any mode on an RTX 3070 (foxhound#10), and
+/// app's) answered no size for any mode on an RTX 3070 (upstream issue #10), and
 /// one answered ultra performance's for every mode on an RTX 3060, so every
 /// upscaling was refused and the picture stayed black.
 pub fn pick_mode(render: [u32; 2], output: [u32; 2], optimal: impl Fn(u32) -> Option<[u32; 2]>) -> Option<u32> {
@@ -410,7 +410,7 @@ mod tests {
         // Nothing for a render larger than the output, or empty.
         assert_eq!(pick_mode([2561, 1440], out, optimal_1440p), None);
         assert_eq!(pick_mode([0, 1440], out, optimal_1440p), None);
-        // No size from the library (a driver-side override, foxhound#10):
+        // No size from the library (a driver-side override, upstream issue #10):
         // DLSS's scale factors choose, for every mode the title renders.
         assert_eq!(pick_mode([1280, 720], out, |_| None), Some(abi::DLSS_MAX_PERFORMANCE));
         assert_eq!(pick_mode([1706, 960], out, |_| None), Some(abi::DLSS_MAX_QUALITY));

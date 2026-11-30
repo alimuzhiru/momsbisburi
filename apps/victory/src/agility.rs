@@ -8,7 +8,7 @@
 //!
 //! The version is not a constant: a version above Windows' own runtime makes
 //! Direct3D 12 insist on the redistributable, and without the folder the start
-//! fails with `D3D12_ERROR_INVALID_REDIST` (Windows 11, readmet3xt-lab/foxhound#26).
+//! fails with `D3D12_ERROR_INVALID_REDIST` (Windows 11, upstream issue #26).
 //! So [`match_d3d12_core`] sets it before Direct3D 12 is first used: the
 //! version of the `D3D12Core.dll` in the folder when there is one, else
 //! Windows' own (System32's `D3D12Core.dll`, at most 614), so Windows 11

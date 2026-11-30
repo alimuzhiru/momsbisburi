@@ -607,7 +607,7 @@ impl Capture {
             let todo = todo;
             for mut pieces in batches {
                 // The title stands still meanwhile, and its own watchdog ends
-                // it after 30 s (foxhound #18: 1.27 GB in 30 s on an
+                // it after 30 s (upstream issue #18: 1.27 GB in 30 s on an
                 // RTX 5060 Ti): given up first, with a note, and it goes on.
                 if let Some(most) = time_limit()
                     && self.began.elapsed() > most

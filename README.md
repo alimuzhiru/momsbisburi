@@ -1,60 +1,53 @@
-# foxhound
+# momsbisburi
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
-natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
-DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
-stalls at scene cuts.
+A compatibility layer, built on [VIctory](https://github.com/Marvisak/VIctory), that runs an Xbox Series title
+natively on Windows from files **you** supply, with a launcher of its own. momsbisburi is tuned for **NVIDIA RTX**
+GPUs: DLSS Super Resolution and DLSS Frame Generation in place of the title's own upscaling, Series S and Series X
+profiles, an optional ray tracing path, and fewer stalls at scene cuts.
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. foxhound is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
+> title. momsbisburi is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
 > NVIDIA or AMD. Official downloads come only from this repository's
-> [Releases](https://github.com/readmet3xt-lab/foxhound/releases); bundles elsewhere that include game files are
+> [Releases](https://github.com/alimuzhiru/momsbisburi/releases); bundles elsewhere that include game files are
 > not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
 
 ## Quick start: the ready-made program
 
-No tools, no build, no AI assistant. You need your own copy of the title and about 10 minutes.
+No tools, no build. You need your own copy of the title and some free disk space for the caches.
 
-1. Download `foxhound-windows-x64.zip` from the [latest release](https://github.com/readmet3xt-lab/foxhound/releases)
-   and unpack it anywhere. It holds `Foxhound.exe` (the launcher), `victory.exe` (the layer), a README and the
-   licence. Nothing of the title and nothing of NVIDIA's is in it.
-2. Start `Foxhound.exe`. Windows may warn about an unknown publisher (the programs are not signed): "More info",
-   then "Run anyway". The release notes give each file's SHA-256, and you can build both programs yourself
+1. Download the `.zip` from the [latest release](https://github.com/alimuzhiru/momsbisburi/releases) and unpack it
+   anywhere. It holds `momsbisburi.exe` (the launcher), `victory.exe` (the layer), a README and the licence.
+   Nothing of the title and nothing of NVIDIA's is in it.
+2. Start `momsbisburi.exe`. Windows may warn about an unknown publisher (the programs are not signed): "More
+   info", then "Run anyway". The release notes give each file's SHA-256, and you can build the layer yourself
    (below).
-3. The first start asks once for **the folder that holds your copy of the title** (the folder with its `.exe`;
-   the folder above it is found too) and puts a shortcut "Foxhound" on the desktop.
-4. Choose your settings and press **Play**:
+3. Choose **the folder that holds your copy of the title** (the folder with its `.exe`).
+4. Press **Prepare shaders** once. The launcher translates the title's shaders and builds its pipelines before
+   the first start, with a progress bar for each step; it can be stopped and picks up where it stopped. Without
+   it, a scene shown for the first time compiles its pipelines while you play (slow seconds, missing objects).
+5. Choose your settings and press **Play**:
 
    | Setting | Choices |
    |---|---|
-   | Resolution | 1080p class (Series S profile: lightest), 1440p (Series X profile, the tested one), 4K (Series X profile) |
+   | Console profile | Series S (lighter, for cards under 12 GB) or Series X |
    | DLSS | Off, DLAA, Quality, Balanced, Performance (NVIDIA; needs the Streamline folder, see *Set up*) |
-   | Frame Generation | Off / On (RTX 40 or later, with DLSS) |
-   | Display | Fullscreen (borderless), borderless window, window with a title bar |
-   | VRAM limit | Auto (what Windows reports for your card), 6 to 24 GB |
-   | Texture loading | Auto, all detail loaded (12 GB or more), detail on demand (less VRAM, can blur) |
-   | Dark areas | how much of the indirect-light estimate is used (ray tracing is off) |
-   | Frame rate | 30 fps (the title's own), 40, 60 (see *What frame rate will I get?*) |
-   | Process priority, Log, further switches | as named |
-   | Layer build | Release, or Diagnostics if you built `victory-diag.exe` and put it beside the launcher: F2 then saves the frame being drawn for a bug hunt |
+   | Frame generation | Off / On (RTX 40 or later, with DLSS) |
+   | Ray tracing | Off (an estimate of indirect light and reflections) or on (the title's own ray tracing: slower) |
+   | Further switches | as named in the launcher |
 
-   **DLSS and Frame Generation are greyed out** until the launcher knows where NVIDIA's Streamline SDK is.
-   NVIDIA's licence does not let us ship it, so you download it once: `streamline-sdk-v2.14.16.zip` from
-   <https://github.com/NVIDIA-RTX/Streamline/releases>, unpack it anywhere, then in the launcher window press the
-   button in the **Streamline folder** row and choose the unpacked folder (or its `bin\x64`, which holds
-   `sl.interposer.dll`). A folder named `streamline` beside `Foxhound.exe` is found without asking. No other
-   DLL is needed.
+   **DLSS and Frame Generation need NVIDIA's Streamline SDK.** NVIDIA's licence does not let us ship it, so you
+   download it once: `streamline-sdk-v2.14.16.zip` from <https://github.com/NVIDIA-RTX/Streamline/releases>,
+   unpack it anywhere and point the launcher at the unpacked folder (or its `bin\x64`, which holds
+   `sl.interposer.dll`). No other DLL is needed.
 
-5. Behind a loading screen the launcher translates the title's shaders (2 to 5 minutes, once per version of
-   foxhound) and compiles the pipelines earlier runs asked for (seconds; minutes after an update of foxhound or
-   of the graphics driver). Then the game starts.
-6. While playing, **F1** opens the settings. Each one says whether it takes effect "at once" or "after restart";
-   "Restart the game" and "Quit the game" are in the same menu.
+6. While playing: **F10** shows or hides the overlay (frame rate and timings), **F11** switches full screen, and
+   **F12** saves a screenshot.
 
-**The very first run is slow, once.** A scene shown for the first time on your PC compiles its pipelines while
-you play: for about a minute each the picture runs at a few frames a second and objects (faces too) are missing.
-Every pipeline is written down; from the second start on the launcher compiles them all on the loading screen.
-The list cannot be shipped: it is made from your copy of the title.
+**Shader lists can be shared.** Pipelines are written down as you play. In the launcher, **Logs > Share** writes
+the ones your sessions recorded to a shader list (`.vplist`), and **Logs > Import** takes in a list someone else
+made, so that Prepare shaders builds those pipelines too and scenes you have not seen yet start without stutter.
+A list holds pipeline descriptions only, nothing of the title. The same is done from the command line with
+`victory.exe pipelines export`, `import` and `merge`.
 
 ### Build it yourself instead
 
@@ -70,20 +63,20 @@ You need about 30 minutes and 10 GB of free disk space.
 
    Close the window and open a new one, so that `git` and `cargo` are found.
 
-2. **Get foxhound and build the release folder** (10-15 minutes the first time):
+2. **Get the source and build the layer** (10-15 minutes the first time):
 
    ```powershell
-   git clone https://github.com/readmet3xt-lab/foxhound
-   cd foxhound
-   .\scripts\build-launcher.ps1 -Package
+   git clone https://github.com/alimuzhiru/momsbisburi
+   cd momsbisburi
+   cargo build --release --locked -p victory
    ```
 
-   If PowerShell answers that running scripts is disabled, allow your own scripts once with
-   `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` and start again. The folder
-   `target\foxhound-windows-x64` is what the release's .zip holds: start `Foxhound.exe` in it.
-
-Without the launcher: `cargo build --release --locked -p victory`, then `scripts\play-foxhound.ps1 -Exe <your
-copy's folder or .exe>` (see *Run*).
+   `victory.exe prepare <your copy's folder>` translates the shaders and builds the pipelines as the launcher's
+   Prepare shaders does. `scripts\play-momsbisburi.ps1 -Exe <your copy's folder or .exe>` starts the game with
+   the tested switches (see *Run*). `scripts\build-launcher.ps1 -Package` builds the older, classic launcher
+   (`momsbisburi-classic.exe`) and a release folder `target\momsbisburi-windows-x64`; if PowerShell answers that
+   running scripts is disabled, allow your own scripts once with `Set-ExecutionPolicy -Scope CurrentUser
+   RemoteSigned`.
 
 ## Where it stands
 
@@ -134,7 +127,7 @@ What is known to be wrong:
   not boats, islands or the underside of a bridge.
 - **First run:** every scene compiles its pipelines the first time it is shown on your PC: for about a minute the
   picture runs at a few frames a second and objects, faces among them, are missing. Once per scene. After an
-  update of foxhound or of the graphics driver, or from a new folder, the driver compiles them all again on the
+  update of momsbisburi or of the graphics driver, or from a new folder, the driver compiles them all again on the
   loading screen (16 minutes for 88,604 pipelines here; "Skip" starts the game without waiting).
 - **Start of a new game:** the picture stands still for 1 to 2 s at the first 3D picture (4 s before this
   release), a few frames of another scene show after it, and the first shot is too dark for about 4 s.
@@ -159,30 +152,30 @@ What is known to be wrong:
 
 Fixed since the first public build:
 
-- **Text cut off in the launcher and the F1 menu above 100 % display scaling** (issue #38): the windows are laid
+- **Text cut off in the launcher and the F1 menu above 100 % display scaling** (upstream issue #38): the windows are laid
   out for 96 DPI and now scale with the display (checked at 150 % and 175 %; a window taller than the screen
   scrolls).
-- **A call to the system's async API could be seen as still running after it had failed** (PR #23, by
+- **A call to the system's async API could be seen as still running after it had failed** (upstream PR #23, by
   Jineggegg): its status is now published before a waiter can miss it.
-- **Shader cache mixed up two water switches** (PR #25, by tv7): `VICTORY_LOOPS_WAVE` and `VICTORY_LDS_FIRST_INIT`
+- **Shader cache mixed up two water switches** (upstream PR #25, by tv7): `VICTORY_LOOPS_WAVE` and `VICTORY_LDS_FIRST_INIT`
   are part of the cache's key, so a cache made with them is not served to a run without them. Shaders are
   translated once more on the first start of v0.8.1.
-- **Pipeline names hashed with fewer copies** (PR #22, by Jineggegg); libraries on disk still load.
-- **Less work per frame on the submitting and refresh threads** (PR #36, by Dilim0n): textures kept in the
+- **Pipeline names hashed with fewer copies** (upstream PR #22, by Jineggegg); libraries on disk still load.
+- **Less work per frame on the submitting and refresh threads** (upstream PR #36, by Dilim0n): textures kept in the
   PC's memory come from a pool of 16 MiB blocks, upload buffers are reused, large copies to the card use AVX2
   streaming stores, and the refresh and descriptor paths take fewer locks and allocations. In the opening on
   the test PC: median frame time 33.5 against 36.8 ms, frames over 50 ms 87 against 102 in 80 s.
 
-- **TV, phone-call and in-world radio sound was silent, reverb dry** (issue #24): the title sends that sound
+- **TV, phone-call and in-world radio sound was silent, reverb dry** (upstream issue #24): the title sends that sound
   through the console's audio DSP, whose convolution streams gave zeros. Mono 1024-frame convolutions are
   computed now (port of Yve's work in [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) `eca45ac`;
   `VICTORY_DSP_CONVOLVE=0` turns it off, `VICTORY_DSP_GAIN` sets the level, 2 by default). Stereo and 512-frame
   streams still give zeros. Not yet heard in a long session here.
-- **Device hangs and "out of VRAM" near the card's budget** (issues #27, #29): the texture queue counted free
+- **Device hangs and "out of VRAM" near the card's budget** (upstream issues #27, #29): the texture queue counted free
   space inside its texture blocks as room, so it kept making textures with the card at 99-100 % of its budget.
   Now there is no room while the memory in use is within 256 MB of the budget (`VICTORY_ROOM_REAL=0`: as before).
   On the 12 GB test card frame times did not change; whether it ends the hangs on the reporters' PCs is not known.
-- **Crashes with "Failed to allocate upload buffer" as the world loads** (issue #9): the launcher warned only for
+- **Crashes with "Failed to allocate upload buffer" as the world loads** (upstream issue #9): the launcher warned only for
   a page file of a fixed size. It now also warns when a page file that Windows manages cannot grow far enough
   (free space on its drive, or Windows' own cap of three times the RAM), and says what to change.
 - **Speed work from [VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)** and its contributors,
@@ -221,12 +214,12 @@ Fixed since the first public build:
   card's memory at their next use (`VICTORY_TEXTURES_BACK=0`: they stay). Seen to move a few hundred in a
   20-minute session; on a card that stays full nothing moves.
 - **Launcher**: a "Cache folder" row (the caches are several GB; `VICTORY_CACHE_DIR`), and the 40 and 60 fps
-  settings are named experimental (60 can stall: issue #20). A "Recommended settings" button looks at the PC
+  settings are named experimental (60 can stall: upstream issue #20). A "Recommended settings" button looks at the PC
   (graphics card and its memory, monitor resolution and refresh rate, RAM, processor threads, Windows' GPU
   scheduling), shows what it would set and sets it after a yes; it is offered once at the first start. Measured on
   one PC only (RTX 4070 SUPER 12 GB, 1440p): for other hardware its choices are rules, not test results.
 
-- **8 GB cards: black faces and black or missing textures** (issues #5, #15, #19): the launcher's "Auto" texture
+- **8 GB cards: black faces and black or missing textures** (upstream issues #5, #15, #19): the launcher's "Auto" texture
   loading took detail levels on demand under 11 GB; on a full card those stayed blurry or missing (a test with a
   6 GB limit: 19,600 textures waiting, the opening's models missing). Auto now loads every level. And a texture
   the card has no room for is made in the PC's memory, which the card reads over the bus, instead of staying
@@ -236,22 +229,22 @@ Fixed since the first public build:
 - **DLSS and Frame Generation on the Series S profile** (the setting for cards under 12 GB), and 3x / 4x Multi
   Frame Generation on RTX 50 cards (untested here). Frame Generation now gets the title's real frame timing
   (latency markers where the title starts and ends a frame).
-- **Profiles** (issue #11): up to four players on one PC, each with saves and settings of their own (launcher:
+- **Profiles** (upstream issue #11): up to four players on one PC, each with saves and settings of their own (launcher:
   "Profile").
-- **Cutscene black on a first start** (issue #19): the scene's last whole picture stays while its pipelines are
+- **Cutscene black on a first start** (upstream issue #19): the scene's last whole picture stays while its pipelines are
   compiled (at most two minutes; `VICTORY_FIRST_HOLD=0` turns it off).
-- **Wrong colours baked into clothes or faces** with `VICTORY_THIN=1` (issue #17; edsuuu and MrEjecutor):
+- **Wrong colours baked into clothes or faces** with `VICTORY_THIN=1` (upstream issue #17; edsuuu and MrEjecutor):
   bake draws are translated at the title's call (`VICTORY_THIN_BAKE=2`).
-- **Underwater transmission on wave32 cards** (PR #16 by JokerAttack).
-- **Frame recorder** (issue #18): a capture is given up after `VICTORY_RECORD_LIMIT_S` (20 s) and the game goes on.
-- **Guards lock** (issue #8): write faults no longer take it (`VICTORY_FAULT_UNLOCKED=1`).
-- **Refused memory** (issue #9): the log names every resource or heap the title could not get.
+- **Underwater transmission on wave32 cards** (upstream PR #16 by JokerAttack).
+- **Frame recorder** (upstream issue #18): a capture is given up after `VICTORY_RECORD_LIMIT_S` (20 s) and the game goes on.
+- **Guards lock** (upstream issue #8): write faults no longer take it (`VICTORY_FAULT_UNLOCKED=1`).
+- **Refused memory** (upstream issue #9): the log names every resource or heap the title could not get.
 
-- **DLSS greyed out on a PC with integrated graphics** (issue #14): the launcher took the card with the largest
+- **DLSS greyed out on a PC with integrated graphics** (upstream issue #14): the launcher took the card with the largest
   memory figure in the registry, which an integrated GPU can inflate, and the game made its device on Windows'
   first adapter, which can be the integrated one. The launcher, the warm-up, the game and DLSS now all take the card
   with the most memory of its own (`VICTORY_ADAPTER` names another).
-- **Slower and slower over a long session on cards under 12 GB** (issue #12): each look for textures to let go
+- **Slower and slower over a long session on cards under 12 GB** (upstream issue #12): each look for textures to let go
   went again through every texture already let go: 3 ms a look after a minute, 14 ms after 30 on a 10 GB card.
   Those are passed by now.
 - **Crashes from Windows running out of memory**: the launcher warns before Play when RAM and page file are
@@ -273,11 +266,11 @@ Fixed since the first public build:
 - Bright sky-coloured reflections in the opening's dark rooms, also on glass and spectacles.
 - Shader stutter after "building the shaders": the launcher prepares them itself, with the run's own switches.
 - **Magenta or violet casts** on surfaces lit mostly by the screen probes (papers on a wall, irises): the probes' ray activation pass was left out, so the probes kept stale values. It runs
-  now (`VICTORY_ACTIVATE_RAYS`); found and measured by a tester (issue #2).
+  now (`VICTORY_ACTIVATE_RAYS`); found and measured by a tester (upstream issue #2).
 - **A crash a few seconds after start on Windows 10** (RTX 2080 Ti, RTX 2070 reports) is now a plain message
   (see "What you need").
 - **"The title ended before its window appeared (code 1)"** with a changed executable (an FPS patch): the
-  launcher now shows why, and names the unchanged copy beside it (`.bak`) when there is one (issue #6).
+  launcher now shows why, and names the unchanged copy beside it (`.bak`) when there is one (upstream issue #6).
 - **Slow scene starts on every run** (3 to 9 fps for the first 30 s of the opening, objects missing), also after
   the loading screen had compiled everything: the driver stores a compiled pipeline under the order in which the
   process made its static samplers, and that order differed from run to run, so the driver compiled the same
@@ -334,13 +327,14 @@ fast cores and a large cache matters more than the GPU. Reports from the first p
 
 **Does the game save?** Yes. Saves are in `%LOCALAPPDATA%\victory\data` and are kept between builds.
 
-**Is this safe to run?** The release's two programs are built from this source by `scripts\build-launcher.ps1
--Package`; the release notes give their SHA-256, and you can build them yourself and compare what they do. They
-are not signed, so Windows SmartScreen warns once. Neither goes online. They read your copy of the title and
-write caches, logs and saves under `%LOCALAPPDATA%\victory` and settings and logs under
-`%LOCALAPPDATA%\foxhound`; the launcher also makes one desktop shortcut. Nothing else.
+**Is this safe to run?** The release notes give the SHA-256 of every file. The layer (`victory.exe`) is built
+from this source by `cargo build --release --locked -p victory`, so you can build it yourself and compare what it
+does; the classic launcher builds with `scriptsuild-launcher.ps1 -Package`. The programs are not signed, so
+Windows SmartScreen warns once. The layer does not go online. It reads your copy of the title and writes caches,
+logs and saves under `%LOCALAPPDATA%ictory`; settings and logs of the launcher are under
+`%LOCALAPPDATA%\momsbisburi`.
 
-**"My antivirus flags Foxhound.exe."** The launcher of 0.2.0-pre.2 was flagged by 3 of 68 engines on
+**"My antivirus flags the launcher."** An earlier launcher (0.2.0-pre.2) was flagged by 3 of 68 engines on
 VirusTotal (Symantec ML.Attribute.HighConfidence, Bkav and SecureAge: machine-learning and generic verdicts). It
 did things malware also does: it read F1 and F2 while another program was in front, forced its menu to the front,
 changed another program's window, made the desktop shortcut through the Windows Script Host and ended processes
@@ -356,7 +350,7 @@ executable in it is used; the launcher asks for the folder only.
 you play (see *Quick start*): judge the second run. (2) The switch set matters: started with plain `victory run`
 or another fork's script, most of what makes this fork fast is off. The launcher sets all of it. (3) Under 32 GB
 of RAM or under 12 GB of VRAM the Series X profile swaps: choose "1080p class". If it is still slow, open an
-issue with the newest file of `%LOCALAPPDATA%\foxhound\logs` (launcher: "Logs").
+issue with the newest file of `%LOCALAPPDATA%\momsbisburi\logs` (launcher: "Logs").
 
 **Where do I get the title?** From your own console and your own purchase. No game files are here, none are
 linked, and requests for them are closed without an answer.
@@ -387,8 +381,8 @@ linked, and requests for them are closed without an answer.
 ## Build
 
 ```powershell
-git clone https://github.com/readmet3xt-lab/foxhound
-cd foxhound
+git clone https://github.com/alimuzhiru/momsbisburi
+cd momsbisburi
 cargo build --release --locked -p victory
 ```
 
@@ -407,7 +401,7 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
 2. **DLSS (optional, recommended on RTX).** Download the Streamline SDK release from
    <https://github.com/NVIDIA-RTX/Streamline/releases> (tested: `streamline-sdk-v2.14.16.zip`; it comes under
-   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point foxhound
+   NVIDIA's RTX SDK license, which you accept yourself), unpack it **outside** the repository, and point the layer
    at its `bin\x64` folder:
 
    ```powershell
@@ -422,12 +416,11 @@ The diagnostics build (frame timelines, captures, GPU timing) is optional:
 
 ## Run
 
-`Foxhound.exe` (see *Quick start*) is the way meant for playing. `Foxhound.exe --play` starts at once with the
-saved settings; `--game <folder>` sets the game folder. The script below does the same from PowerShell, for
-development:
+`momsbisburi.exe` (see *Quick start*) is the way meant for playing. The script below starts the game from
+PowerShell with the same switches, for development:
 
 ```powershell
-.\scripts\play-foxhound.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+.\scripts\play-momsbisburi.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
 | Option | What |
@@ -449,7 +442,7 @@ Logs go to `%LOCALAPPDATA%\victory\logs`, saves to `%LOCALAPPDATA%\victory\data`
 ### Shaders and pipelines
 
 Before the game window opens the launcher runs `victory.exe shaders` (the title's shaders translated, once per
-build of foxhound and per set of switches: 2-4 minutes) and `victory.exe warm` (every pipeline that earlier sessions
+build and per set of switches: 2-4 minutes) and `victory.exe warm` (every pipeline that earlier sessions
 asked for, compiled by the GPU driver: seconds, or minutes after a new build or driver). It runs both with the
 switches of the run itself; translations made with other switches are not found by the run. Runs write down every
 pipeline the title makes (`VICTORY_PIPELINE_BOOK=1`), so a scene stutters at most the first time it is ever seen.
@@ -459,7 +452,7 @@ The NVIDIA driver keeps its compiled pipelines **per program path**: a build run
 ## Switches worth knowing
 
 Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-foxhound.ps1`; these are the ones foxhound added or changed:
+`scripts/play-momsbisburi.ps1`; these are the ones this fork added or changed:
 
 | Switch | Launcher | What |
 |---|---|---|
@@ -482,8 +475,8 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_ACTIVATE_RAYS` | on (in the code) | the screen probes' ray activation pass runs (`0`: left out, as before: magenta and violet casts) |
 | `VICTORY_SAMPLER_ORDER` | on (in the code) | static samplers are given to the driver in one fixed order in every process (list in the cache folder), so its shader cache finds the title's pipelines again (`0`: in the order each run makes them, as before) |
 | `VICTORY_ADAPTER` | not set | the graphics card to run on, by a part of its name (not given: the card with the most memory of its own; the launcher shows the same one) |
-| `VICTORY_TEXSPK_PASS_MS` | launcher: `8` | a frame's runs of the pass over textures picked by index take at most this many ms together; the rest waits a frame (`0`: each run 16 ms on its own). By Dastano (PR #13) |
-| `VICTORY_PASSES_HOT` | launcher: `1` | the helper threads are woken at each submission's start (µs they wait awake; `0`: off). By Dastano (PR #13) |
+| `VICTORY_TEXSPK_PASS_MS` | launcher: `8` | a frame's runs of the pass over textures picked by index take at most this many ms together; the rest waits a frame (`0`: each run 16 ms on its own). By Dastano (upstream PR #13) |
+| `VICTORY_PASSES_HOT` | launcher: `1` | the helper threads are woken at each submission's start (µs they wait awake; `0`: off). By Dastano (upstream PR #13) |
 | `VICTORY_PRELUDE_POOL` | on (in the code) | the small lists that run before a list's work come from a shared pool while that work runs (`0`: each list keeps its own: about 1,100 alive instead of about 190) |
 | `VICTORY_WIDE_THREADS` | three eighths of the logical processors, 2 to 8 | the threads that copy changed title buffers for a submission (it was a quarter, 2 to 6) |
 | `VICTORY_HELPER_PRIORITY` | `1` | the layer's threads that a frame waits for run above normal priority (`0`: normal) |
@@ -499,10 +492,10 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_ALLOCATOR` | mimalloc (in the code) | the allocator of the layer's own code (`system`: the Windows heap, as before); the title's and the driver's memory are not touched |
 | `VICTORY_ROOM_REAL` | on (in the code) | no room for new textures while the card's memory in use is within 256 MB of its budget, whatever lies free inside texture blocks (`0`: as before) |
 | `VICTORY_DSP_CONVOLVE`, `VICTORY_DSP_GAIN` | on, `2` | the audio DSP's mono convolutions (TVs, phone calls, reverb); `0` turns them off, the gain sets their level |
-| `VICTORY_SPLIT_SUBMIT` | off | `N`: a submission goes to the card as one call per N runs instead of one call; against device losses near a full card on AMD RDNA2 (PR #30, by Ingenioeren, after Belobug) |
-| `VICTORY_RESIDENCY_LIMITED` | RAM test | `1`: the memory budgets of a PC with 32 GB or less, whatever the RAM (`0`: never); against device losses as the world streams in on AMD RDNA2 (PR #31, by Ingenioeren, after Belobug) |
-| `VICTORY_FSR_RESET` | off | `1`: the title's own FidelityFX upscaling runs with its history reset every frame, against trails behind moving people on that path (PR #32, by Ingenioeren) |
-| `VICTORY_HID_PADS` | on | `0`: gamepads from XInput only; on, DualShock 4, DualSense and DualSense Edge are also read over raw HID (USB and Bluetooth) in the slots XInput leaves free (PR #59, by hatefulpineapple) |
+| `VICTORY_SPLIT_SUBMIT` | off | `N`: a submission goes to the card as one call per N runs instead of one call; against device losses near a full card on AMD RDNA2 (upstream PR #30, by Ingenioeren, after Belobug) |
+| `VICTORY_RESIDENCY_LIMITED` | RAM test | `1`: the memory budgets of a PC with 32 GB or less, whatever the RAM (`0`: never); against device losses as the world streams in on AMD RDNA2 (upstream PR #31, by Ingenioeren, after Belobug) |
+| `VICTORY_FSR_RESET` | off | `1`: the title's own FidelityFX upscaling runs with its history reset every frame, against trails behind moving people on that path (upstream PR #32, by Ingenioeren) |
+| `VICTORY_HID_PADS` | on | `0`: gamepads from XInput only; on, DualShock 4, DualSense and DualSense Edge are also read over raw HID (USB and Bluetooth) in the slots XInput leaves free (upstream PR #59, by hatefulpineapple) |
 | `VICTORY_KEEP_AWAKE` | on | `0`: Windows may sleep while the game runs (a gamepad does not reset its idle timer) |
 | `VICTORY_HDR_INFO`, `VICTORY_HDR_ENABLED` | off | tests only: fill the title's HDR display information, or answer that HDR is on (the picture is still SDR) |
 | `VICTORY_ASK_HOLD_ALL` | off | `1`: a write-watch asking holds all memory, as before |
@@ -531,8 +524,9 @@ checks the asset policy.
 
 ## Credits
 
-A tree of other people's work with more on top. This repository starts from one commit; the history of the work
-before it is in the projects named here, whose authors wrote most of this code.
+Built on VIctory ([github.com/Marvisak/VIctory](https://github.com/Marvisak/VIctory)) and its community forks,
+and Project Leonida ([ProjectLeonida/mandy](https://github.com/ProjectLeonida/mandy)) for lighting; all GPL-3.0.
+Authors of individual changes are in the git history. The forks and people whose work was ported:
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its contributors: the loader, the runtime
   services, the Direct3D 12 back end and the shader recompiler.
@@ -562,7 +556,7 @@ before it is in the projects named here, whose authors wrote most of this code.
 
 ## Mods
 
-Every `.dll` in `%LOCALAPPDATA%\victory\mods` is loaded, in name order, just before the title starts (PR #37, by
+Every `.dll` in `%LOCALAPPDATA%\victory\mods` is loaded, in name order, just before the title starts (upstream PR #37, by
 openragee). Each is named in the log, loaded or not. A mod runs inside the game's process with full access: only
 put DLLs there that you trust, and say so when you report a crash.
 
@@ -572,20 +566,20 @@ put DLLs there that you trust, and say so when you report a crash.
   screenshots or footage, and no links to any of them. The places the image patches change are checked against
   the length and BLAKE3 hash of the stock bytes, not against copies of them; shader identifiers in the code are
   hashes and short names the layer looks for in your copy at run time.
-- foxhound is a compatibility layer: it reads the files of **your own, legally obtained copy**, translates its
+- momsbisburi is a compatibility layer: it reads the files of **your own, legally obtained copy**, translates its
   graphics commands and shaders on your PC while it runs, and keeps the translations in a cache folder on your PC.
   Nothing it makes from your copy is uploaded or shared, and the title's own crash uploads are blocked.
 - It is meant only for a copy of the title that you own and may run. It contains no game files, keys or
   decryption, and no tools or instructions to obtain, decrypt or extract a copy. Requests for game files, or posts
   that link to them, are deleted.
 - **Official downloads come only from this repository's
-  [Releases](https://github.com/readmet3xt-lab/foxhound/releases).** Repacks or bundles distributed elsewhere,
+  [Releases](https://github.com/alimuzhiru/momsbisburi/releases).** Repacks or bundles distributed elsewhere,
   especially ones that include game files, are not made, checked or endorsed by this project.
-- foxhound is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox, NVIDIA or AMD.
+- momsbisburi is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox, NVIDIA or AMD.
   Names and trademarks belong to their owners.
 - It is provided as is, without warranty of any kind (see [LICENSE](LICENSE)). Nothing here is legal advice.
 
 ## License
 
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not covered is named in
+GPL-3.0-or-later, as VIctory and the forks it is built on. See [LICENSE](LICENSE); the one file that is not covered is named in
 [docs/asset-policy.md](docs/asset-policy.md).

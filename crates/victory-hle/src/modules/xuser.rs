@@ -59,7 +59,7 @@ pub const LOCAL_ID: u64 = 1;
 /// The user's name (`VICTORY_GAMERTAG`, "Player" when unset): letters,
 /// digits and spaces, at most 15 characters, as a console's gamertag. The
 /// launcher's profiles (each a data folder of its own: saves and settings)
-/// name theirs "Player 2" and on (foxhound #11).
+/// name theirs "Player 2" and on (upstream issue #11).
 fn gamertag() -> &'static str {
     static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     NAME.get_or_init(|| {
