@@ -10,7 +10,10 @@
 //!    known from its container alone), in processes of their own as `warm`
 //!    makes them;
 //! 3. what `warm --used` does: the graphics pipelines earlier runs drew with
-//!    (`VICTORY_PIPELINE_BOOK=1`).
+//!    (`VICTORY_PIPELINE_BOOK=1`), and those of shader lists taken in
+//!    (`victory pipelines import`, or `pipelines\*.vplist` beside this
+//!    program, taken in once): their shaders' containers are taken from the
+//!    game's own files, by their hashes, as step 1 found them.
 //!
 //! It goes on where it was stopped: translations already in the cache are
 //! found there, and the compute pipelines made are listed in
@@ -114,6 +117,21 @@ pub fn run(o: Options, compute_these: Option<String>) -> Result<()> {
     // Step 3: the graphics pipelines earlier runs drew with.
     say("step 3/3 building recorded pipelines");
     let step = Instant::now();
+    // A shader list shipped beside this program (`pipelines\starter.vplist`),
+    // once; then the containers the recorded pipelines name, from the game's
+    // own files.
+    let dir = folder()?;
+    let (listed, to_build) = crate::pipelist::import_starters(&dir);
+    if listed > 0 || to_build > 0 {
+        say(&format!("took in a shader list beside this program: {listed} pipelines, {to_build} to build"));
+    }
+    let (filled, absent) = fill_shaders(&found)?;
+    if filled > 0 || absent > 0 {
+        say(&format!(
+            "{filled} shaders of recorded pipelines taken from the game's files{}",
+            if absent > 0 { format!(", {absent} not in this game's files (their pipelines are left out)") } else { String::new() }
+        ));
+    }
     let done = AtomicUsize::new(0);
     let total = AtomicUsize::new(0);
     let (warmed, to_warm) = ticking(&done, &total, || {
@@ -133,6 +151,44 @@ pub fn run(o: Options, compute_these: Option<String>) -> Result<()> {
         began.elapsed().as_secs_f64()
     ));
     Ok(())
+}
+
+/// Puts the containers the recorded pipelines name that the cache's
+/// `known-shaders.bin` does not hold (a shader list taken in) there, from
+/// the game's own files as step 1 found them: how many were put there, and
+/// how many are not in this game's files.
+fn fill_shaders(found: &Found) -> Result<(usize, usize)> {
+    let dir = folder()?;
+    let missing = victory_hle::known_pipelines::missing_shaders(&dir);
+    let mut by_file: HashMap<usize, Vec<(usize, u8)>> = HashMap::new();
+    let mut absent = 0;
+    for (stage, hash) in &missing {
+        match found.owners.get(&blake3::Hash::from_bytes(*hash)) {
+            Some(w) => by_file.entry(w.file).or_default().push((w.source, *stage)),
+            None => absent += 1,
+        }
+    }
+    let mut files: Vec<(usize, Vec<(usize, u8)>)> = by_file.into_iter().collect();
+    files.sort_unstable();
+    let mut added = 0;
+    for (file, mut wanted) in files {
+        let Ok(data) = std::fs::read(&found.files[file]) else { continue };
+        let jobs = sources(&data);
+        wanted.sort_unstable();
+        let mut batch = Vec::new();
+        for (source, stage) in wanted {
+            if let Some(bytes) = jobs.get(source).and_then(|j| j.bytes()) {
+                batch.push((stage, bytes.into_owned()));
+            }
+            if batch.len() >= 512 {
+                victory_hle::known_pipelines::add_shaders(&dir, &batch)?;
+                added += std::mem::take(&mut batch).len();
+            }
+        }
+        victory_hle::known_pipelines::add_shaders(&dir, &batch)?;
+        added += batch.len();
+    }
+    Ok((added, absent))
 }
 
 /// Files in the shader cache's folder: one per translation.

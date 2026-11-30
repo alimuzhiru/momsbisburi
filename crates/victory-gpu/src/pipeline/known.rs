@@ -15,8 +15,11 @@
 //! Two files beside the library, both only ever added to (a torn end is cut
 //! off): `known-shaders.bin` (stage, hash, length, container) and
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
-//! hashes, and the graphics state). They hold the title's own code: they stay
-//! in the cache folder.
+//! hashes, and the graphics state). The shaders' file holds the title's own
+//! code: it stays in the cache folder. The pipelines' file holds hashes and
+//! draw state only: `victory pipelines export` passes it on as a shader list,
+//! and `victory prepare` takes the containers a list names from the game's
+//! own files ([`missing_shaders`], [`add_shaders`]).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -197,6 +200,81 @@ pub fn keys(dir: &Path) -> Vec<String> {
         all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
     });
     all
+}
+
+/// Every pipeline entry known in `dir` as the file holds it: the key, the
+/// shaders' stages and hashes, and the graphics state (no shader's code).
+pub fn entries(dir: &Path) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    walk_pipelines(dir, |_, e| all.push(e.to_vec()));
+    all
+}
+
+/// Adds `new` (entries as [`entries`] gives them) at the end of `dir`'s
+/// list, a torn end cut off first.
+pub fn add(dir: &Path, new: &[Vec<u8>]) -> std::io::Result<()> {
+    let end = walk_pipelines(dir, |_, _| ());
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(PIPELINES))?;
+    file.set_len(end)?;
+    file.seek(SeekFrom::Start(end))?;
+    let mut bytes = Vec::new();
+    for e in new {
+        bytes.extend((e.len() as u32).to_le_bytes());
+        bytes.extend(e);
+    }
+    file.write_all(&bytes)
+}
+
+/// The stage (its number) and hash of each shader the pipelines of `dir`
+/// name that `known-shaders.bin` does not hold.
+pub fn missing_shaders(dir: &Path) -> Vec<(u8, [u8; 32])> {
+    let mut held = HashSet::new();
+    walk_shaders(dir, |_, hash, _, _| {
+        held.insert(hash);
+    });
+    let mut missing = HashMap::new();
+    walk_pipelines(dir, |_, e| {
+        for (stage, hash) in shaders_of(e) {
+            if !held.contains(&hash) {
+                missing.insert(hash, stage);
+            }
+        }
+    });
+    let mut all: Vec<(u8, [u8; 32])> = missing.into_iter().map(|(h, s)| (s, h)).collect();
+    all.sort_unstable();
+    all
+}
+
+/// The stage and hash of each shader an entry names.
+pub fn shaders_of(entry: &[u8]) -> Vec<(u8, [u8; 32])> {
+    let Some((&count, mut rest)) = entry.get(16..).and_then(<[u8]>::split_first) else { return Vec::new() };
+    let mut all = Vec::new();
+    for _ in 0..count {
+        let Some((head, after)) = rest.split_first_chunk::<33>() else { break };
+        rest = after;
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&head[1..]);
+        all.push((head[0], hash));
+    }
+    all
+}
+
+/// Adds containers (stage number, the container) to `known-shaders.bin` of
+/// `dir`, a torn end cut off first; by the hash of their bytes, as a run
+/// keeps them.
+pub fn add_shaders(dir: &Path, new: &[(u8, Vec<u8>)]) -> std::io::Result<()> {
+    let end = walk_shaders(dir, |_, _, _, _| ());
+    let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(SHADERS))?;
+    file.set_len(end)?;
+    file.seek(SeekFrom::Start(end))?;
+    let mut out = std::io::BufWriter::new(file);
+    for (stage, bytes) in new {
+        out.write_all(&[*stage])?;
+        out.write_all(blake3::hash(bytes).as_bytes())?;
+        out.write_all(&(bytes.len() as u32).to_le_bytes())?;
+        out.write_all(bytes)?;
+    }
+    out.flush()
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the

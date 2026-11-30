@@ -662,6 +662,7 @@ dependencies = [
  "victory-pe",
  "victory-shader",
  "walkdir",
+ "zlib-rs",
 ]
 
 [[package]]

@@ -8,6 +8,8 @@ mod agility;
 mod census;
 mod inspect;
 #[cfg(windows)]
+mod pipelist;
+#[cfg(windows)]
 mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;
@@ -162,6 +164,14 @@ enum Command {
         #[arg(long, hide = true)]
         compute_these: Option<String>,
     },
+    /// Shader lists (`.vplist`): the recorded draw pipelines of the cache
+    /// (shader numbers and draw settings only: no game files, no personal
+    /// data), to pass on so that `prepare` has pipelines to build in step 3.
+    #[cfg(windows)]
+    Pipelines {
+        #[command(subcommand)]
+        action: PipelinesAction,
+    },
     /// Prepare, map and bind a title executable; with --execute, run it.
     Run {
         exe: PathBuf,
@@ -211,6 +221,30 @@ enum Command {
         #[arg(long)]
         present: bool,
     },
+}
+
+#[cfg(windows)]
+#[derive(Subcommand)]
+enum PipelinesAction {
+    /// Write the cache's recorded draw pipelines to a shader list.
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Take shader lists into the cache (`prepare` builds them in step 3).
+    Import {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Merge shader lists into one (one entry per pipeline).
+    Merge {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+    },
+    /// Say what a shader list holds.
+    Show { file: PathBuf },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -281,6 +315,13 @@ fn main() -> Result<()> {
         Command::Prepare { paths, jobs, all_files, idle, again, hashes, compute_these } => {
             prepare::run(prepare::Options { paths, jobs, all_files, idle, again, hashes }, compute_these)
         }
+        #[cfg(windows)]
+        Command::Pipelines { action } => match action {
+            PipelinesAction::Export { out } => pipelist::export(&out),
+            PipelinesAction::Import { files } => pipelist::import(&files),
+            PipelinesAction::Merge { out, inputs } => pipelist::merge(&out, &inputs),
+            PipelinesAction::Show { file } => pipelist::show(&file),
+        },
         Command::Run {
             exe,
             unimplemented,
