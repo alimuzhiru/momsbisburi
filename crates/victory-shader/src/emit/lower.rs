@@ -1427,8 +1427,30 @@ fn linear_clamp_sampler(words: &[u32]) -> bool {
     s.filter & !1 == 0x14 && s.address == [3, 3, 3]
 }
 
+/// [`Lower::halves`] of a console wave64 program in host waves of 32 whose group has one
+/// dimension: no LDS counter ([`one_d_base_on`]).
+const NO_COUNTER: u32 = u32::MAX;
+
+/// Whether a console wave64 program in host waves of 32 whose group has one dimension takes each
+/// host wave's first console thread from the flat id (`waveReadLaneFirst(flat) & !31`) instead of
+/// an LDS counter behind an entry group barrier and an LDS atomic (on; `VICTORY_WAVE_BASE_1D=0`:
+/// the counter, as before). A host gives the waves of a one-dimensional group runs of consecutive
+/// ids; it is only the other shapes (NVIDIA's 8 x 8 tiles) that the counter is for. Not with the
+/// console waves' own meeting counters, which the counter's barrier zeroes. Part of the shader
+/// cache key. After ProjectLeonida/mandy 903e3731e (GPL-3.0).
+fn one_d_base_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ONE_D_BASE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_BASE_1D").is_none_or(|v| v != "0"))
+}
+
 #[cfg(test)]
 thread_local! {
+    /// A test's choice for [`one_d_base_on`], for its thread only.
+    pub(super) static TEST_ONE_D_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// A test's choice for [`nan_exact`], for its thread only.
     pub(super) static TEST_NAN_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -1929,10 +1951,18 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
-                if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
+                let paired = PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some());
+                if one_d_base_on() && cs.threads[1] == 1 && cs.threads[2] == 1 && !paired {
+                    // A group of one dimension gives each host wave a run of consecutive flat
+                    // ids: its console threads come from the flat id, with no LDS counter, entry
+                    // barrier or atomic (`wave_base`)
+                    halves = Some(NO_COUNTER);
+                } else {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
+                if paired {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
@@ -4544,6 +4574,17 @@ impl<'a> Lower<'a> {
             return Some(v);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
+        if slot == NO_COUNTER {
+            // a group of one dimension ([`one_d_base_on`]): the host wave's first flat id
+            // rounded down to 32
+            let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+            let mask = self.s.m.i32(!31u32);
+            let base = self.s.m.bin(e, Bin::And, first, mask);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            return Some(base);
+        }
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
