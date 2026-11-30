@@ -1143,6 +1143,8 @@ fn create() -> windows::core::Result<Host> {
         // run drew a white-painted material black with the pipelines `victory
         // warm` had compiled (launcher run rel4, 2026-11-27).
         crate::pipeline::samplers::prime(&device);
+        // `VICTORY_MEMORY_CENSUS` / `VICTORY_RESIDENCY_PRIORITY`.
+        crate::vram::hook(&device);
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -11065,6 +11067,7 @@ impl Meter {
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
+            crate::vram::log(crate::host::host().and_then(|h| h.video_memory_groups()));
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)

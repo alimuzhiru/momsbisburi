@@ -515,6 +515,7 @@ impl Drop for StagingPiece {
 /// `bytes` of upload memory, all zeros: the buffer it lies in, where in
 /// that buffer, and its mapping. `None`: not pooled.
 pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPiece, ID3D12Resource, u64, *mut u8)> {
+    let _census = crate::vram::tag(crate::vram::Kind::Staging);
     if !on() {
         return None;
     }
@@ -917,6 +918,7 @@ unsafe fn texture_in_with(
         if pc && crate::residency::upload_refused() {
             return None;
         }
+        let _census = crate::vram::tag(crate::vram::Kind::PoolBlock);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: block_size,
             Properties: heap_props,

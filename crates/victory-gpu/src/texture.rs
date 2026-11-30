@@ -2276,7 +2276,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let (buffer, data) = {
+                let _census = crate::vram::tag(crate::vram::Kind::Staging);
+                host.upload_buffer(total)?
+            };
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",
