@@ -89,7 +89,7 @@ pub fn run(o: Options, compute_these: Option<String>) -> Result<()> {
     // What was translated now, by the entries the cache gained (the translator's
     // own count cannot tell one thread's from another's).
     let before = entries(&shaders);
-    let (counts, compute) = translate_all(&found, threads);
+    let (counts, compute, why_not) = translate_all(&found, threads);
     let failed = counts[2];
     let new = entries(&shaders).saturating_sub(before).min(counts[0] + counts[1]);
     let there = counts[0] + counts[1] - new;
@@ -98,6 +98,9 @@ pub fn run(o: Options, compute_these: Option<String>) -> Result<()> {
         new + there + failed,
         step.elapsed().as_secs_f64()
     ));
+    for (n, why) in why_not.iter().take(8) {
+        println!("  {n:>5}  {why}");
+    }
 
     // Step 2: compute pipelines.
     say("step 2/3 building compute shaders");
@@ -257,7 +260,7 @@ fn is_compute(bytes: &[u8]) -> bool {
 /// Translates every container found into the cache: how many now, how many
 /// were there, how many do not translate; and the compute containers that
 /// translate.
-fn translate_all(found: &Found, threads: usize) -> ([usize; 3], Vec<(blake3::Hash, Vec<u8>)>) {
+fn translate_all(found: &Found, threads: usize) -> ([usize; 3], Vec<(blake3::Hash, Vec<u8>)>, Vec<(usize, String)>) {
     let mut by_file: Vec<Vec<usize>> = vec![Vec::new(); found.files.len()];
     for w in found.owners.values() {
         by_file[w.file].push(w.source);
@@ -265,6 +268,7 @@ fn translate_all(found: &Found, threads: usize) -> ([usize; 3], Vec<(blake3::Has
     let done = AtomicUsize::new(0);
     let total = AtomicUsize::new(found.owners.len());
     let counts = [const { AtomicUsize::new(0) }; 3];
+    let why_not = Mutex::new(HashMap::<String, usize>::new());
     let compute = Mutex::new(Vec::new());
     ticking(&done, &total, || {
         for (file, wanted) in by_file.iter_mut().enumerate() {
@@ -289,7 +293,10 @@ fn translate_all(found: &Found, threads: usize) -> ([usize; 3], Vec<(blake3::Has
                                 Some(bytes) => match victory_hle::modules::d3d12x::precompile(bytes) {
                                     Ok(false) => 0,
                                     Ok(true) => 1,
-                                    Err(_) => 2,
+                                    Err(why) => {
+                                        *lock(&why_not).entry(why).or_default() += 1;
+                                        2
+                                    }
                                 },
                                 None => 2,
                             };
@@ -311,7 +318,10 @@ fn translate_all(found: &Found, threads: usize) -> ([usize; 3], Vec<(blake3::Has
     });
     let mut compute = compute.into_inner().unwrap_or_else(|e| e.into_inner());
     compute.sort_by_key(|(h, _)| *h.as_bytes());
-    (counts.map(|c| c.into_inner()), compute)
+    let mut why_not: Vec<(usize, String)> =
+        why_not.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|(w, n)| (n, w)).collect();
+    why_not.sort_by(|a, b| b.cmp(a));
+    (counts.map(|c| c.into_inner()), compute, why_not)
 }
 
 /// Makes the compute pipelines not made before for this fingerprint, in
