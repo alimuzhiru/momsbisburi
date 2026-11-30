@@ -3624,6 +3624,14 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
+/// Whether [`by_parts`] takes a page's written parts a run of them at a time
+/// (`VICTORY_PART_RUNS=1`) instead of one by one (off: as before). The
+/// ranges made are the same: next parts were joined as they were put in.
+/// Ported from kadiratesdev/VIctory-NVIDIA a10bcae08 (GPL-3.0).
+fn part_runs() -> bool {
+    crate::asked_for!("VICTORY_PART_RUNS")
+}
+
 fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
     const PART: usize = PAGE / 16;
     if parts.iter().all(|&p| p == u16::MAX) {
@@ -3637,15 +3645,20 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            let mut put = |first: usize, past: usize| {
+                let (a, b) = ((page * PAGE + first * PART).max(from), (page * PAGE + past * PART).min(to));
                 if a >= b {
-                    continue;
+                    return;
                 }
                 match out.last_mut() {
                     Some((_, end, true)) if *end == a => *end = b,
                     _ => out.push((a, b, true)),
                 }
+            };
+            if part_runs() {
+                crate::watch::part_runs(parts).for_each(|(first, past)| put(first, past));
+            } else {
+                (0..16).filter(|k| parts >> k & 1 != 0).for_each(|k| put(k, k + 1));
             }
         }
     }
