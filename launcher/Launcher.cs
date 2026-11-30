@@ -754,18 +754,19 @@ namespace Momsbisburi
                 ram > 0 ? string.Format("{0:0} GB", Math.Ceiling(ram)) : "not found",
                 threads);
             List<KeyValuePair<string, string>> picks = new List<KeyValuePair<string, string>>();
-            // The console profile and the output: by the card's memory, then by the monitor.
+            // The console profile and the output: by the card's memory, then by the monitor (v0.8.2 tiers; measured on a
+            // 12 GB card only, the others follow from memory use: the Series X profile takes about 11.6 GB at 1440p).
             string res = store.Get("resolution", "1440");
             if (card.Gb <= 0) notes.Add("No graphics card was found: the resolution is left as it is.");
-            else if (card.Gb < 11)
+            else if (card.Gb < 10)
             {
                 res = "1080";
-                notes.Add("Under 11 GB of card memory: the Series S profile (the Series X profile uses about 11.6 GB at 1440p).");
+                notes.Add(string.Format("{0:0} GB of card memory: the Series S profile (1080p inside), the lightest on memory. Close other programs that use the graphics card.", card.Gb));
             }
             else if (card.Gb >= 15.5 && height >= 2160)
             {
                 res = "4k";
-                notes.Add("4K monitor and 16 GB or more of card memory: 4K output with DLSS Performance (scene at 1080p). Not tested on the development PC, which has a 1440p monitor.");
+                notes.Add("4K monitor and 16 GB or more of card memory: 4K output. Not tested on the development PC, which has a 1440p monitor.");
             }
             else
             {
@@ -780,7 +781,11 @@ namespace Momsbisburi
             bool generate = false;
             if (usable)
             {
-                picks.Add(new KeyValuePair<string, string>("dlss", res == "4k" ? "performance" : "balanced"));
+                // Under 10 GB: Performance (memory); 10 to 19 GB: Balanced (4K: Performance); 20 GB and more: Quality (4K: Balanced).
+                string mode = card.Gb > 0 && card.Gb < 10 ? "performance"
+                    : card.Gb >= 19.5 ? (res == "4k" ? "balanced" : "quality")
+                    : res == "4k" ? "performance" : "balanced";
+                picks.Add(new KeyValuePair<string, string>("dlss", mode));
                 // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
                 // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
                 // the picture without it was missing.
@@ -802,6 +807,9 @@ namespace Momsbisburi
             picks.Add(new KeyValuePair<string, string>("vram", "auto"));
             picks.Add(new KeyValuePair<string, string>("textures", "auto"));
             picks.Add(new KeyValuePair<string, string>("ambient", "0.8"));
+            // v0.8.2 fixed the water's dark blocks: its lighting is on again for everyone.
+            picks.Add(new KeyValuePair<string, string>("water", "light"));
+            if (card.Amd) notes.Add("AMD card: no DLSS; the game's own FidelityFX upscaling is used. AMD FSR 3 frame generation can be turned on by hand (smoother, some artefacts in rain and on edges).");
             if (generate) notes.Add("Frame rate 30 with Frame Generation: 60 frames a second are shown.");
             if (ram > 0 && ram < 30) notes.Add(string.Format("{0:0} GB of RAM: the tested PC has 32 GB, and the game uses about 48 GB of memory in all. The page file must cover the rest (Play warns when it cannot).", ram));
             if (threads < 12) notes.Add(string.Format("{0} processor threads (tested: 16): the processor is the limit in busy scenes, expect under 30 fps there.", threads));
