@@ -510,6 +510,7 @@ fn twin_texture(
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
+    crate::vram::made(&texture, false);
     let _ = crate::host::resident(&host.device, &texture);
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
@@ -1913,7 +1914,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            let credited = used.saturating_sub(crate::pool::texture_room()) + kept_room()
                 < room_line(budget);
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
@@ -2119,13 +2120,11 @@ pub(crate) fn room_percent() -> u64 {
 #[cfg(windows)]
 pub(crate) fn room_line(budget: u64) -> u64 {
     static SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Less the room `VICTORY_VRAM_HEADROOM_MB` leaves free (0 by default).
     if *SET.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_some()) {
         budget / 100 * room_percent()
     } else {
         line_for(budget)
     }
-    .saturating_sub(crate::vram::headroom())
 }
 
 /// The budget less what is left free for the host's own needs that are
@@ -2406,8 +2405,7 @@ pub(crate) fn let_go_idle() {
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
-                + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + kept_room();
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -2540,7 +2538,7 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     if budget == 0 {
         return;
     }
-    let used = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
+    let used = used.saturating_sub(crate::pool::texture_room()) + kept_room();
     let room = back_room(room_line(budget), used);
     if room == 0 {
         return;
@@ -3127,6 +3125,11 @@ fn host_texture_as(
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+    }
+    if made.is_ok()
+        && let Some(t) = &texture
+    {
+        crate::vram::made(t, false);
     }
     if !reserved
         && made.is_ok()
@@ -5478,4 +5481,22 @@ pub(crate) fn idle_census_line() {
         row(&mb[1][0]),
         row(&mb[1][1]),
     );
+}
+
+/// What the texture queue's line keeps free beside what is in use: the room
+/// kept for card copies of title buffers not made yet and for the world's
+/// render targets (`crate::shadow::card_room_kept`, [`targets_room_kept`]),
+/// or `VICTORY_VRAM_HEADROOM_MB` (`crate::vram::headroom`) if that is more.
+///
+/// The headroom is not added to those: both are room left free for what is
+/// made with no room test. Added, they starved the textures while the world
+/// loads, when the rooms kept are largest (2-3 GB): with the headroom of
+/// 1,024 MB the textures picked by index waited and the sweep let go of the
+/// idle ones, and the first indoor scene of the game ("cops and baby",
+/// 48-60 s) was drawn without its light, dark (runs mvon2, bisb; lit in
+/// bise, the same exe without the switch). Once the targets settle and the
+/// copies are made, the headroom is what is kept.
+#[cfg(windows)]
+pub(crate) fn kept_room() -> u64 {
+    (crate::shadow::card_room_kept() + targets_room_kept()).max(crate::vram::headroom())
 }
