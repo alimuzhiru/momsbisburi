@@ -430,7 +430,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     unsafe {
         let methods = *raw.cast::<*const [Method; 3]>();
         ((*methods)[1])(raw);
-        ((*methods)[2])(raw)
+        let n = ((*methods)[2])(raw);
+        // The pool of buffers used again holds one more (VICTORY_RECYCLE).
+        if recycle::held(raw as usize) { n.saturating_sub(1) } else { n }
     }
 }
 
@@ -474,6 +476,19 @@ fn sweep() {
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
     (STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire))
+}
+
+/// What something let go now waits for, as [`retire`] counts it: the
+/// submissions begun and those the title made that the host has not begun.
+pub(crate) fn retire_mark() -> u64 {
+    STARTED.load(Ordering::Acquire) + crate::queue::queued()
+}
+
+/// Whether what was let go at `mark` ([`retire_mark`]) would have been
+/// dropped by now ([`bury`]): every submission that could name it has
+/// finished, [`bury_lag`] more as well.
+pub(crate) fn buried(mark: u64) -> bool {
+    FINISHED.load(Ordering::Acquire).saturating_sub(bury_lag()) >= mark
 }
 
 /// Drops `object` once every submission running now has finished: at once
@@ -4664,6 +4679,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+pub(crate) mod recycle;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -10623,6 +10639,9 @@ impl Host {
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        if let Some((buffer, _)) = recycle::take(recycle::Kind::ReadBack, size.max(1)) {
+            return Some(buffer);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
@@ -10653,7 +10672,12 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                if let Some(b) = &buffer {
+                    recycle::lend(recycle::Kind::ReadBack, b, std::ptr::null_mut(), size.max(1));
+                }
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -10662,6 +10686,9 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(again) = recycle::take(recycle::Kind::Upload, size.max(1)) {
+            return Some(again);
+        }
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10707,7 +10734,11 @@ impl Host {
             crate::book::made(b, || "an upload buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                recycle::lend(recycle::Kind::Upload, &buffer, data.cast(), size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no upload buffer");
@@ -11937,6 +11968,9 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if let Some(again) = recycle::take(recycle::Kind::Shared, size.max(1)) {
+            return Some(again);
+        }
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
             && let Some(made) = crate::ahead::shared()
@@ -11997,7 +12031,11 @@ impl Host {
             crate::book::made(b, || "a shared buffer".into());
         }
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                let buffer = buffer?;
+                recycle::lend(recycle::Kind::Shared, &buffer, data.cast(), size.max(1));
+                Some((buffer, data.cast()))
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
