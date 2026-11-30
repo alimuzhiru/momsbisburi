@@ -106,6 +106,27 @@ const BACK: u64 = 256 << 10;
 /// pages there are in the first seconds (run light-4).
 const FAULTS: usize = 128;
 const FAULTS_ALL: usize = 2048;
+
+/// `VICTORY_BVH_PAGES_MB=<n>` (unset: [`MOST`], 3 GiB): the most pages held
+/// in arenas, in MB. Each page held is 64 KiB on the card and 64 KiB of the
+/// CPU's side in the PC's memory, kept for the rest of the run. Run
+/// ng-rtnorefit-a (with `VICTORY_BVH_FAULTS=512,32768,3`) held all 3 GiB
+/// three minutes in: 48 arenas, 3 GB on the card (beside the textures'
+/// 5-6 GB) and 3 GB more in the PC's memory, with the card at its budget and
+/// 11 GB of the PC's memory shared with it. Fewer pages: room for the rest,
+/// but pages asked for past the line read zeros (rays miss what lies there)
+/// for the rest of the run.
+fn most_pages() -> usize {
+    static MB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = std::env::var("VICTORY_BVH_PAGES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb >= 64);
+        if let Some(mb) = mb {
+            tracing::info!(mb, "title memory by address: the most pages held (VICTORY_BVH_PAGES_MB)");
+        }
+        mb.map_or(MOST, |mb| ((mb << 20) / PAGE) as usize).min(MOST)
+    })
+}
+
 /// Frames over which every page is looked at once.
 const SWEEP: usize = 128;
 
@@ -369,9 +390,9 @@ impl Memory {
             }
             return false;
         }
-        if self.pages.len() >= MOST {
+        if self.pages.len() >= most_pages() {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(MOST, "title memory by address: no more pages are taken; others read zeros"));
+            ONCE.call_once(|| tracing::warn!(most = most_pages(), "title memory by address: no more pages are taken; others read zeros"));
             return false;
         }
         if let Some((copy, at)) = self.free.pop() {
@@ -926,7 +947,7 @@ pub(crate) fn ready(
     if builds && sizes_wait() && asks_size(written, constants, threads) {
         list.first_use(SIZES);
     }
-    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < MOST && m.another() {}
+    while builds && m.free.len() < SPARE && m.pages.len() + m.free.len() < most_pages() && m.another() {}
     m.stats.uses[usize::from(builds)] += 1;
     // Once per list and page named: the builder dispatches hundreds of times
     // a frame with the same arguments.

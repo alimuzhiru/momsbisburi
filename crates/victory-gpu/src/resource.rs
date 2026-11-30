@@ -2501,6 +2501,9 @@ pub(crate) fn let_go_idle() {
     if compact_on() {
         compact(memory);
     }
+    if idle_blocks_low() > 0 {
+        demote_idle(memory);
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
@@ -5647,4 +5650,113 @@ fn compact(memory: Option<[u64; 4]>) {
     COMPACTED[1].fetch_add(picked.len() as u64, Relaxed);
     COMPACTED[2].fetch_add(went, Relaxed);
     COMPACTED[3].fetch_add(bytes, Relaxed);
+}
+
+/// `VICTORY_IDLE_BLOCKS_LOW=<s>` (0, the default: off): texture blocks
+/// (`crate::pool`, 64 MiB heaps) none of whose textures was asked for in the
+/// last `s` seconds get a low residency priority, and the normal one again
+/// once one is.
+///
+/// When what we hold is more than the card's budget, the system moves some
+/// of it out to the PC's memory, where shaders still read it, over the bus.
+/// It cannot know what a list reads (Direct3D 12 tells it nothing per list),
+/// so it goes by priority: with all at normal it may move what every frame
+/// reads. Run ng-rtnorefit-a (structure builder on) held the card at its
+/// budget with 11 GB of the PC's memory shared with it; the census of run
+/// vramP1 found 1.6 GB of title textures nothing had asked for in over a
+/// minute. Such a block moved out loses nothing (unlike the sweep, which
+/// lets textures go and makes them again): if a shader does pick one of its
+/// textures by index (the host does not see that), it reads it from the
+/// PC's memory until the system brings it back. Empty blocks stay normal (a
+/// new texture is cut from them). Looked at every 5 s while the card is
+/// within a twentieth of the budget under the texture queue's line.
+#[cfg(windows)]
+fn idle_blocks_low() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let s = std::env::var("VICTORY_IDLE_BLOCKS_LOW").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if s > 0 {
+            tracing::info!(seconds = s, "texture blocks whose textures were not asked for in so long get a low residency priority (VICTORY_IDLE_BLOCKS_LOW)");
+        }
+        s
+    })
+}
+
+/// The heaps [`demote_idle`] made low (by address), and since the start:
+/// blocks made low, made normal again.
+#[cfg(windows)]
+static DEMOTED: std::sync::Mutex<Option<std::collections::HashMap<usize, windows::Win32::Graphics::Direct3D12::ID3D12Heap>>> = std::sync::Mutex::new(None);
+#[cfg(windows)]
+pub(crate) static DEMOTIONS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`idle_blocks_low`]'s work.
+#[cfg(windows)]
+fn demote_idle(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_LOW, D3D12_RESIDENCY_PRIORITY_NORMAL, ID3D12Pageable};
+    const IDLE_FRAMES: u64 = 4;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 5000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return;
+    };
+    let near = used + budget / 20 >= room_line(budget);
+    let idle_ms = idle_blocks_low().saturating_mul(1000);
+    // (The pool's lock first and alone, as in `compact`.)
+    let heaps = crate::pool::block_heaps();
+    // Per block: whether it holds a texture, and one asked for lately.
+    let mut seen: std::collections::HashMap<usize, (bool, bool)> = std::collections::HashMap::new();
+    if near {
+        let all = textures();
+        for &at in all.iter() {
+            // SAFETY: as in `let_go_idle`.
+            let r = unsafe { &*(at as *const Resource) };
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((host, _)) = made.as_ref() else {
+                continue;
+            };
+            let Some((block, _)) = crate::pool::piece_of(&host.texture) else {
+                continue;
+            };
+            let used_at = r.host.used.load(Relaxed);
+            // (Never asked for: just made, so in use.)
+            let hot = used_at == 0 || !crate::host::long_ago(used_at, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at);
+            let entry = seen.entry(block).or_default();
+            entry.0 = true;
+            entry.1 |= hot;
+        }
+    }
+    let mut demoted = DEMOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let demoted = demoted.get_or_insert_with(Default::default);
+    let mut alive = std::collections::HashSet::new();
+    for (i, heap) in heaps {
+        let key = windows::core::Interface::as_raw(&heap) as usize;
+        alive.insert(key);
+        // Away from the line nothing is low: the card has room for all.
+        let low = near && seen.get(&i).is_some_and(|&(any, hot)| any && !hot);
+        let was = demoted.contains_key(&key);
+        if low == was {
+            continue;
+        }
+        let Ok(pageable) = windows::core::Interface::cast::<ID3D12Pageable>(&heap) else {
+            continue;
+        };
+        let p = if low { D3D12_RESIDENCY_PRIORITY_LOW } else { D3D12_RESIDENCY_PRIORITY_NORMAL };
+        if crate::vram::set_priority(&pageable, p) {
+            if low {
+                demoted.insert(key, heap);
+                DEMOTIONS[0].fetch_add(1, Relaxed);
+            } else {
+                demoted.remove(&key);
+                DEMOTIONS[1].fetch_add(1, Relaxed);
+            }
+        }
+    }
+    // Blocks let go since.
+    demoted.retain(|key, _| alive.contains(key));
+    DEMOTIONS[2].store(demoted.len() as u64, Relaxed);
 }

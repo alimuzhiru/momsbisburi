@@ -831,6 +831,12 @@ pub(crate) fn blocks_free() -> Vec<(usize, u64, bool)> {
         .collect()
 }
 
+/// For `crate::resource::demote_idle`: each texture block's index and heap.
+pub(crate) fn block_heaps() -> Vec<(usize, ID3D12Heap)> {
+    let pool = lock(&TEXTURES);
+    pool.blocks.iter().enumerate().filter_map(|(i, b)| Some((i, b.as_ref()?.memory.clone()))).collect()
+}
+
 /// No new piece is cut from `blocks` for `ms`; once empty they go.
 pub(crate) fn drain(blocks: &[usize], ms: u64) {
     let mut pool = lock(&TEXTURES);
