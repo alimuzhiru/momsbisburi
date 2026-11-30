@@ -185,3 +185,22 @@ fn indexed_sweep_repairs_tied_extrema_and_drops_the_last_owner() {
     sweep.clear();
     assert_eq!(Arc::strong_count(&a), 1);
 }
+
+/// A copy let go of by the title is not kept alive by the slots that showed
+/// it, and is not refreshed (Dipuuu111/VIctory-NVIDIA-Lite 0aca58094).
+#[test]
+fn slots_do_not_keep_a_copy_alive() {
+    for indexed in [false, true] {
+        let mut sweep = SweepState::new(indexed);
+        let kept = Arc::new(1);
+        let gone = Arc::new(2);
+        let watch = Arc::downgrade(&gone);
+        sweep.set(0, Some((kept.clone(), 0, 64)));
+        sweep.set(1, Some((gone.clone(), 0, 64)));
+        sweep.set(17, Some((gone, 128, 256)));
+        assert_eq!(watch.strong_count(), 0, "indexed={indexed}");
+        let (_, spans) = pass(&mut sweep, []);
+        assert_eq!(spans.len(), 1, "indexed={indexed}");
+        assert_eq!(copy_key(&spans[0].0), copy_key(&kept));
+    }
+}

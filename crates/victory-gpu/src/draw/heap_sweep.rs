@@ -3,7 +3,7 @@
 //! slots change, instead of being made again from every slot at each pass.
 //!
 //! Ported from ProjectLeonida/mandy d367675c7 (GPL-3.0).
-use super::{PARTS, Span, copy_key};
+use super::{Kept, PARTS, Span, kept_key};
 use crate::host::ByCopy;
 
 const NONE: u32 = u32::MAX;
@@ -27,7 +27,8 @@ struct Member {
 }
 
 struct CopySpan<T> {
-    span: Span<T>,
+    /// Not held: see [`Kept`] (Dipuuu111/VIctory-NVIDIA-Lite 0aca58094).
+    span: Kept<T>,
     head: u32,
     low_count: u32,
     high_count: u32,
@@ -130,7 +131,7 @@ impl<T> IndexedSweep<T> {
         if old != 0 {
             let member = &mut self.members[(old - 1) as usize];
             let copy = self.copies[member.copy as usize].as_mut().unwrap();
-            if std::sync::Arc::ptr_eq(&copy.span.0, &owner) {
+            if std::ptr::eq(copy.span.0.as_ptr(), std::sync::Arc::as_ptr(&owner)) {
                 if (member.from, member.to) != (from, to) {
                     copy.exclude(member.from, member.to);
                     (member.from, member.to) = (from, to);
@@ -152,9 +153,9 @@ impl<T> IndexedSweep<T> {
     fn link(&mut self, owner: std::sync::Arc<T>, from: u64, to: u64) -> u32 {
         let copies = &mut self.copies;
         let vacant = &mut self.vacant_copies;
-        let copy = *self.by_copy.entry(copy_key(&owner)).or_insert_with(|| {
+        let copy = *self.by_copy.entry(std::sync::Arc::as_ptr(&owner) as usize).or_insert_with(|| {
             let new = CopySpan {
-                span: (owner, u64::MAX, 0),
+                span: (std::sync::Arc::downgrade(&owner), u64::MAX, 0),
                 head: NONE,
                 low_count: 0,
                 high_count: 0,
@@ -208,7 +209,7 @@ impl<T> IndexedSweep<T> {
             self.members[member.next as usize].previous = member.previous;
         }
         if copy.head == NONE {
-            self.by_copy.remove(&copy_key(&copy.span.0));
+            self.by_copy.remove(&kept_key(&copy.span.0));
             *slot = None;
             self.vacant_copies.push(member.copy);
         } else {
@@ -227,7 +228,9 @@ impl<T> IndexedSweep<T> {
             for (row, &slot) in part.slots.iter().enumerate().filter(|(_, slot)| **slot != 0) {
                 let member = &self.members[(slot - 1) as usize];
                 let copy = self.copies[member.copy as usize].as_ref().expect("live member has a copy");
-                visit((row * PARTS + part_index) as u32, (copy.span.0.clone(), member.from, member.to));
+                if let Some(owner) = copy.span.0.upgrade() {
+                    visit((row * PARTS + part_index) as u32, (owner, member.from, member.to));
+                }
             }
         }
     }
@@ -266,11 +269,16 @@ impl<T> IndexedSweep<T> {
         self.views
     }
 
+    /// Live copies (as [`Self::values`] gives).
     pub(super) fn len(&self) -> usize {
-        self.by_copy.len()
+        self.copies.iter().flatten().filter(|copy| copy.span.0.strong_count() > 0).count()
     }
 
-    pub(super) fn values(&self) -> impl Iterator<Item = &Span<T>> {
-        self.copies.iter().flatten().map(|copy| &copy.span)
+    /// The live copies' spans (one let go of since is passed over).
+    pub(super) fn values(&self) -> impl Iterator<Item = Span<T>> + '_ {
+        self.copies
+            .iter()
+            .flatten()
+            .filter_map(|copy| Some((copy.span.0.upgrade()?, copy.span.1, copy.span.2)))
     }
 }

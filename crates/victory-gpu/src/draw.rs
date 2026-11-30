@@ -765,9 +765,27 @@ const PARTS: usize = HEAP_ROUND as usize;
 /// A copy and the span of it that ranges cover.
 type Span<T> = (std::sync::Arc<T>, u64, u64);
 
+/// A slot's copy and range as kept from pass to pass: the copy is not held,
+/// so a copy the title let go of is not kept alive (with its card memory) by
+/// a slot not looked at again yet. Such slots are passed over. Ported from
+/// Dipuuu111/VIctory-NVIDIA-Lite 0aca58094 (GPL-3.0): there, a 4+ GB shared
+/// GPU memory leak at loading screens ended.
+type Kept<T> = (std::sync::Weak<T>, u64, u64);
+
 /// A copy's identity: its address.
 fn copy_key<T>(copy: &std::sync::Arc<T>) -> usize {
     std::sync::Arc::as_ptr(copy) as usize
+}
+
+/// [`copy_key`] of a kept copy (its allocation stays while the `Weak` is
+/// held, so the address is not reused meanwhile).
+fn kept_key<T>(copy: &std::sync::Weak<T>) -> usize {
+    copy.as_ptr() as usize
+}
+
+/// What a slot keeps of a span.
+fn keep<T>((copy, from, to): Span<T>) -> Kept<T> {
+    (std::sync::Arc::downgrade(&copy), from, to)
 }
 
 mod heap_sweep;
@@ -795,7 +813,7 @@ fn index_heap_spans() -> bool {
 /// The slots of a heap's buffer views and the span each copy's views cover:
 /// made again from the slots at each pass, or kept as they change.
 enum SweepState<T> {
-    Legacy(HeapRanges<std::sync::Arc<T>>),
+    Legacy(HeapRanges<std::sync::Weak<T>>),
     Indexed(heap_sweep::IndexedSweep<T>),
 }
 
@@ -828,7 +846,7 @@ impl<T> SweepState<T> {
 
     fn set(&mut self, slot: u32, range: Option<Span<T>>) {
         match self {
-            Self::Legacy(sweep) => sweep.set(slot, range),
+            Self::Legacy(sweep) => sweep.set(slot, range.map(keep)),
             Self::Indexed(sweep) => sweep.set(slot, range),
         }
     }
@@ -842,8 +860,10 @@ impl<T> SweepState<T> {
         let mut next = Self::new(indexed);
         match self {
             Self::Legacy(sweep) => {
-                for (slot, range) in sweep.dense.drain(..) {
-                    next.set(slot, Some(range));
+                for (slot, (copy, from, to)) in sweep.dense.drain(..) {
+                    if let Some(copy) = copy.upgrade() {
+                        next.set(slot, Some((copy, from, to)));
+                    }
                 }
             }
             Self::Indexed(sweep) => sweep.take_slots(|slot, range| next.set(slot, Some(range))),
@@ -859,9 +879,11 @@ impl<T> SweepState<T> {
                 let mut spans: crate::host::ByCopy<Span<T>> =
                     std::collections::HashMap::with_capacity_and_hasher(capacity, Default::default());
                 let mut views = 0u32;
-                for (shadow, from, to) in sweep.ranges() {
+                for (kept, from, to) in sweep.ranges() {
+                    // A copy let go of since: nothing to refresh.
+                    let Some(shadow) = kept.upgrade() else { continue };
                     views += 1;
-                    let span = spans.entry(copy_key(shadow)).or_insert_with(|| (shadow.clone(), *from, *to));
+                    let span = spans.entry(copy_key(&shadow)).or_insert_with(|| (shadow, *from, *to));
                     span.1 = span.1.min(*from);
                     span.2 = span.2.max(*to);
                 }
@@ -893,7 +915,10 @@ impl<T> SweepSnapshot<'_, T> {
     fn for_each(&self, visit: impl FnMut(&Span<T>)) {
         match self {
             Self::Legacy { spans, .. } => spans.values().for_each(visit),
-            Self::Indexed(sweep) => sweep.values().for_each(visit),
+            Self::Indexed(sweep) => {
+                let mut visit = visit;
+                sweep.values().for_each(|span| visit(&span));
+            }
         }
     }
 }
