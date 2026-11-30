@@ -11,6 +11,9 @@ profiles, an optional ray tracing path, and fewer stalls at scene cuts.
 > [Releases](https://github.com/alimuzhiru/momsbisburi/releases); bundles elsewhere that include game files are
 > not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
 
+**Community:** join the Telegram group for help, news and to send your shader lists:
+<https://t.me/+fTWN-IuMlnw5ZDE1>
+
 ## Quick start: the ready-made program
 
 No tools, no build. You need your own copy of the title and some free disk space for the caches.
