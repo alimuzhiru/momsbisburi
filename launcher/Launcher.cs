@@ -36,8 +36,8 @@ using Microsoft.Win32;
 [assembly: AssemblyDescription("Settings and start for the momsbisburi layer")]
 [assembly: AssemblyCompany("readmet3xt-lab")]
 [assembly: AssemblyCopyright("GPL-3.0-or-later")]
-[assembly: AssemblyVersion("0.8.1.0")]
-[assembly: AssemblyFileVersion("0.8.1.0")]
+[assembly: AssemblyVersion("0.8.2.0")]
+[assembly: AssemblyFileVersion("0.8.2.0")]
 
 namespace Momsbisburi
 {
@@ -450,7 +450,7 @@ namespace Momsbisburi
                     new string[] { "1080", "1440", "4k" },
                     new string[] { "1080p class: Series S profile (lightest)", "1440p: Series X profile (tested)", "4K: Series X profile" },
                     "The console profile the title is told it runs on, and its output size. Series S: the title's own low-resolution scene (1080p output), the lightest on the card's memory; for cards under 12 GB, with DLSS and Frame Generation as on Series X. 1440p on the Series X profile is the tested choice. 4K is the profile's stock output (scene 1440p unless DLSS sets it)."),
-                new Opt("dlss", "DLSS", false, "quality",
+                new Opt("dlss", "DLSS", false, "balanced",
                     new string[] { "off", "dlaa", "quality", "balanced", "performance" },
                     new string[] { "Off (the title's own upscaling)", "DLAA (scene at full size)", "Quality (scene at 67%)", "Balanced (scene at 58%)", "Performance (scene at 50%)" },
                     "NVIDIA RTX cards, both profiles (on Series S it takes the place of the title's own upscaling to 1080p). Needs the folder of NVIDIA's Streamline SDK (set above; NVIDIA's licence does not let it be shipped here). A smaller scene is less work for the card; where the processor is the limit it changes nothing."),
@@ -517,6 +517,9 @@ namespace Momsbisburi
             "VICTORY_SHOW_NEW_LATER=1", "VICTORY_POOL_SMALL=0", "VICTORY_TABLED_REREAD=1", "VICTORY_QUEUE_HOST_TEXTURES=0",
             // A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13).
             "VICTORY_TEXSPK_PASS_MS=8", "VICTORY_PASSES_HOT=1",
+            // Submissions prepared while the one before is sent, the write watch asked beside the first steps,
+            // card steps' slots on the sender (v0.8.2; measured with DLSS Balanced and 60 fps on an RTX 4070 SUPER).
+            "VICTORY_SUBMIT_SPLIT=1", "VICTORY_ASK_FIRST=1", "VICTORY_OFF_LINE=1",
             // Write faults open guarded blocks without the guards' lock (issue #8): the title's threads
             // waited 13-17 ms a frame for it; frame time 2-3 % lower (runs mem5/mem6).
             "VICTORY_FAULT_UNLOCKED=1",
@@ -574,7 +577,7 @@ namespace Momsbisburi
             foreach (string kv in Base) { int eq = kv.IndexOf('='); env[kv.Substring(0, eq)] = kv.Substring(eq + 1); }
             string res = s.Get("resolution", "1440");
             if (res == "1440") env["VICTORY_NATIVE_1440P"] = "1";
-            string dlss = s.Get("dlss", "quality");
+            string dlss = s.Get("dlss", "balanced");
             if (dlss != "off" && DlssUsable(s, card))
             {
                 env["VICTORY_DLSS"] = "1";
@@ -777,7 +780,7 @@ namespace Momsbisburi
             bool generate = false;
             if (usable)
             {
-                picks.Add(new KeyValuePair<string, string>("dlss", res == "4k" ? "performance" : card.Gb > 0 && card.Gb < 8 ? "balanced" : "quality"));
+                picks.Add(new KeyValuePair<string, string>("dlss", res == "4k" ? "performance" : "balanced"));
                 // Frame Generation: left off. On the tested PC (2026-11-29) it held the title at 14 fps (the present
                 // call blocked about 67 ms a frame), cost 1.4 GB of card memory and smeared the interface when
                 // the picture without it was missing.
@@ -1038,7 +1041,7 @@ namespace Momsbisburi
             if (c.SelectedIndex < 0) return;
             store.Set(o.Key, o.Values[c.SelectedIndex]);
             // Frame generation of AMD's or Lossless Scaling's with DLSS Quality froze the development PC; with Balanced not.
-            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "quality");
+            string fgNow = store.Get("framegen", "0"), dlssNow = store.Get("dlss", "balanced");
             if (o.Key == "framegen" && (fgNow == "fsr" || fgNow == "lossless") && (dlssNow == "quality" || dlssNow == "dlaa")) store.Set("dlss", "balanced");
             store.Save();
             Fill();
@@ -1678,7 +1681,7 @@ namespace Momsbisburi
                     return;
                 }
                 store.Set("streamline_dir", found);
-                if (store.Get("dlss", "off") == "off") store.Set("dlss", "quality");
+                if (store.Get("dlss", "off") == "off") store.Set("dlss", "balanced");
                 store.Save();
                 ShowPaths();
                 panel.Fill();
