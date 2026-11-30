@@ -281,3 +281,21 @@ pub(crate) fn tick() {
         );
     }
 }
+
+/// The stats overlay's "Mem / budget" row while the governor is on: the
+/// process's commit against what it may use, what the levels trimmed, and
+/// the level in force.
+pub(crate) fn overlay_text() -> Option<String> {
+    if !on() {
+        return None;
+    }
+    let gb = |b: u64| b as f64 / GIB as f64;
+    let level = LEVEL.load(Ordering::Relaxed);
+    Some(format!(
+        "{:.1} / {:.1} GB, trimmed {:.1}{}",
+        gb(SEEN[0].load(Ordering::Relaxed)),
+        gb(SEEN[1].load(Ordering::Relaxed)),
+        gb(TRIMMED[2].load(Ordering::Relaxed)),
+        if level > 0 { format!(" (L{level})") } else { String::new() }
+    ))
+}

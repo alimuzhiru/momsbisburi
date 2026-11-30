@@ -907,9 +907,14 @@ fn card_clock_watch(clock: &'static CardClock) {
     }
 }
 
+/// Whether the card's clock runs (its thread was started), so that
+/// [`CARD_CLOCK_US`] holds idle times.
+static CARD_CLOCK_LIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
-/// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+/// frame's time. Returns how long a frame the card had nothing of ours
+/// queued, in ms (none while the clock does not run).
+fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
@@ -917,6 +922,7 @@ fn card_clock_line(frames: f64, ms: f64) {
          had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
+    CARD_CLOCK_LIVE.load(Ordering::Relaxed).then_some(idle)
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -5218,8 +5224,9 @@ impl Host {
             })
             .as_ref()?;
         WATCH.call_once(|| {
-            if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
-                tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
+            match std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
+                Ok(_) => CARD_CLOCK_LIVE.store(true, Ordering::Relaxed),
+                Err(e) => tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0"),
             }
         });
         Some(clock)
@@ -11006,6 +11013,8 @@ struct Presenter {
     presents_tearing: bool,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+    /// The stats overlay, over everything else.
+    stats: crate::overlay::Painter,
 }
 
 /// Whether the swap chain may show a frame at once rather than at the next
@@ -11073,6 +11082,9 @@ struct Meter {
     intervals: Vec<f32>,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
+    /// [`worked`] at the last frame-rate line, for the stats overlay's
+    /// frame CPU time.
+    worked: u64,
 }
 
 impl Meter {
@@ -11088,6 +11100,7 @@ impl Meter {
             last: now,
             intervals: Vec::with_capacity(512),
             caption: None,
+            worked: worked(),
         }
     }
 
@@ -11148,8 +11161,25 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
-        crate::streamline::line(frames);
-        card_clock_line(frames, ms);
+        crate::streamline::line(frames, elapsed.as_secs_f64());
+        let idle = card_clock_line(frames, ms);
+        {
+            // The stats overlay: the card's busy share of the frame (the
+            // direct queue had work of ours), a frame's time on the card,
+            // and the submitting thread's work (not its waits for the card).
+            let now = worked();
+            let cpu_ms = now.saturating_sub(self.worked) as f64 / 1000.0 / frames;
+            self.worked = now;
+            let gpu_ms = idle.map(|idle| (ms - idle).clamp(0.0, ms));
+            crate::overlay::set_frame(crate::overlay::Frame {
+                fps,
+                ms,
+                draws,
+                gpu_busy: gpu_ms.filter(|_| ms > 0.0).map(|busy| busy / ms * 100.0),
+                cpu_ms: Some(cpu_ms.min(ms)),
+                gpu_ms,
+            });
+        }
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
@@ -11693,10 +11723,12 @@ impl Host {
             // Sent ahead ([`late_free_present`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
             // its own, one whose last flight has finished or a new one.
+            // An F12 screenshot (`crate::screenshot`) is read back at once too.
+            let shot_now = crate::screenshot::take();
             #[cfg(feature = "diagnostics")]
-            let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
+            let read_now = shot_now || crate::capture::wanted(frame) || crate::capture::listed(frame);
             #[cfg(not(feature = "diagnostics"))]
-            let read_now = false;
+            let read_now = shot_now;
             let slot = if late_free_present() && !read_now {
                 let finished = FINISHED.load(Ordering::Acquire);
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
@@ -11821,6 +11853,17 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            // The stats overlay, on top of everything; then an F12
+            // screenshot of the buffer as shown.
+            p.stats.draw(self, copy, &back, (width, height), format);
+            let shot = shot_now
+                .then(|| {
+                    list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let shot = crate::screenshot::read_back(&self.device, list, &back);
+                    list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    shot
+                })
+                .flatten();
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {
@@ -11870,6 +11913,10 @@ impl Host {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = flown;
+            // (Read back at once: `read_now` sent it on its own, waited for.)
+            if let Some(shot) = shot {
+                crate::screenshot::finish(shot);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -11990,6 +12037,7 @@ impl Host {
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
+            crate::overlay::start(hwnd, self.adapter.clone());
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
@@ -12005,6 +12053,7 @@ impl Host {
                 presents_tearing: tearing,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
+                stats: crate::overlay::Painter::new(),
             })
         }
     }

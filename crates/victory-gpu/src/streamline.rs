@@ -432,6 +432,47 @@ static FG_STATUS: AtomicU32 = AtomicU32::new(0);
 /// Presents with frame generation on, and frames it showed, in all.
 static FG_ON_ALL: AtomicU64 = AtomicU64::new(0);
 static FG_SHOWN_ALL: AtomicU64 = AtomicU64::new(0);
+/// The last frame-rate line's window, for the stats overlay.
+static FG_WINDOW: Mutex<Option<FgWindow>> = Mutex::new(None);
+
+/// Frame generation over the last frame-rate line's window (about a second).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FgWindow {
+    /// Presents (frames we rendered) per second, all and with frame
+    /// generation on.
+    pub rendered_fps: f64,
+    pub on_fps: f64,
+    /// Frames shown per second, as frame generation reports them
+    /// (`numFramesActuallyPresented`).
+    pub shown_fps: f64,
+    /// Frames shown per present with it on (2 for 2x when it works).
+    pub per_present: f64,
+    /// `sl::DLSSGStatus` (0: ok).
+    pub status: u32,
+    /// The device and swap chain are Streamline's (frame generation can run).
+    pub running: bool,
+}
+
+/// Frame generation over the last frame-rate line's window; none when it
+/// was not asked for (`VICTORY_FRAMEGEN`).
+pub(crate) fn framegen_window() -> Option<FgWindow> {
+    *lock(&FG_WINDOW)
+}
+
+impl FgWindow {
+    /// The stats overlay's row value, e.g. "2x, 34 fps shown (17 rendered)".
+    pub(crate) fn overlay_text(&self) -> String {
+        let rate = |r: f64| if r < 10.0 { format!("{r:.1}") } else { format!("{r:.0}") };
+        if !self.running {
+            "asked, not running".into()
+        } else if self.on_fps <= 0.0 {
+            format!("waiting ({} rendered)", rate(self.rendered_fps))
+        } else {
+            let status = if self.status != 0 { format!(", status {:#x}", self.status) } else { String::new() };
+            format!("{:.0}x, {} fps shown ({} rendered){status}", self.per_present.round().max(1.0), rate(self.shown_fps), rate(self.rendered_fps))
+        }
+    }
+}
 /// Upscalings noted so far (their ids).
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 /// [`check`] presents from its one thread, with nothing else submitting.
@@ -2079,8 +2120,8 @@ fn texture(
     made.ok_or_else(windows::core::Error::empty)
 }
 
-/// For the frame-rate line.
-pub(crate) fn line(frames: f64) {
+/// For the frame-rate line (`secs`: the line's window).
+pub(crate) fn line(frames: f64, secs: f64) {
     if let Some((on, off, failed, hudless)) = fsr::line_counts() {
         tracing::info!(
             "FSR 3 frame generation: {on} presents with it on ({hudless} with the colour without the interface), {off} off, {failed} prepare dispatches failed"
@@ -2101,6 +2142,16 @@ pub(crate) fn line(frames: f64) {
         );
     }
     if plan.framegen {
+        // The stats overlay's "FG on" row (ported from fox-gov 63b3547).
+        let secs = secs.max(1e-3);
+        *lock(&FG_WINDOW) = Some(FgWindow {
+            rendered_fps: frames / secs,
+            on_fps: on as f64 / secs,
+            shown_fps: shown as f64 / secs,
+            per_present: if on > 0 { shown as f64 / on as f64 } else { 0.0 },
+            status: FG_STATUS.load(Relaxed),
+            running: FG_READY.load(Relaxed) && SWAP_CHAIN_PROXIED.load(Relaxed),
+        });
         let (missed, all) = (TITLE_MARKERS_MISSED.swap(0, Relaxed), TITLE_MARKERS_ALL.swap(0, Relaxed));
         tracing::info!(
             "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}, {} generated \
