@@ -104,6 +104,9 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Of a copy in card memory the CPU maps, with [`bar_mirror`]: what our
+    /// refreshes last wrote into it.
+    mirror: Option<Mirror>,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -2689,18 +2692,46 @@ pub fn title_memory_write_combined(at: usize, len: usize) {
     all.push((at as u64, (at + len) as u64));
 }
 
+/// Write-combined title memory the title asked for in the console's
+/// standard-bandwidth memory (XMem flags 0x80 or 0x180 in the bandwidth bits
+/// 0x380), as `[start, end)` ([`title_memory_standard_bandwidth`]).
+static STANDARD: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` in standard-bandwidth memory, the
+/// console's slower 3 GB (the GDK: titles put there what the CPU uses and
+/// what is seldom sampled; GPU-optimal is 0x280 and 0x380). [`wc_bar`] keeps
+/// copies of such memory out of card memory the CPU maps: room on a 12 GB
+/// card goes to what the card reads most. (Grand Theft Auto VI asks for no
+/// write-combined memory there: its 0x2404 regions are 0x283, or mapped
+/// from pages of 0x280 and 0x380; runs hs-cand2-b and mfx-base-a.)
+pub fn title_memory_standard_bandwidth(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    STANDARD.write().unwrap_or_else(|e| e.into_inner()).push((at as u64, (at + len) as u64));
+}
+
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
 /// write-combined regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
-        if len == 0 {
-            from != at
-        } else {
-            to <= at || from >= end
-        }
-    });
+    for regions in [&WRITE_COMBINED, &STANDARD] {
+        let mut all = regions.write().unwrap_or_else(|e| e.into_inner());
+        all.retain(|&(from, to)| {
+            if len == 0 {
+                from != at
+            } else {
+                to <= at || from >= end
+            }
+        });
+    }
+}
+
+/// Whether any of `[start, start + len)` lies in memory the title asked for
+/// in standard bandwidth ([`title_memory_standard_bandwidth`]).
+fn is_standard_bandwidth(start: u64, len: u64) -> bool {
+    let all = STANDARD.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().any(|&(from, to)| from < start + len && start < to)
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
@@ -2797,6 +2828,86 @@ fn wc_bar_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| std::env::var("VICTORY_WC_BAR_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 10)
 }
+
+/// Whether a copy in card memory the CPU maps ([`wc_bar`]'s buffers and
+/// `VICTORY_WINDOWS_BAR_MB`'s windows) keeps, in the PC's memory, what our
+/// refreshes last wrote into it, and a refresh writes into the card only
+/// the dwords where title memory now differs from that
+/// (`VICTORY_BAR_MIRROR=1`; off by default).
+///
+/// Why: run umaon1 (2026-11-27, `VICTORY_WC_BAR` with windows mapped too)
+/// showed Jason in the wrong clothes now and then (black shirt, red shorts,
+/// orange cap at 200-256 s), and rambar1 a dark picture and red faces. A
+/// copy with one side is written by the CPU at once, while the card may
+/// still be running submissions sent before; a copy with two sides gets
+/// what changed by a copy on the card, in the queue's order. Two things go
+/// wrong with one side and a refresh of whole 64 KiB pages:
+/// - What shaders wrote there never comes back into title memory (no
+///   copy-back for write-combined memory), so a page the title's CPU writes
+///   anything in goes up with older bytes over what shaders wrote beside
+///   it. With two sides that happens after the submissions in the air are
+///   done; with one side it lands in the middle of them, over results a
+///   dispatch wrote and a later draw of the same frame reads (skinning,
+///   per-ped tints): now and then, as the timing falls.
+/// - The title's buffer copies are done on the card at their place in the
+///   list (`crate::host::place`) and also into title memory at submission.
+///   The next refresh then wrote the copy's bytes into the card by the CPU,
+///   ahead of the queue: draws sent before the copy read what comes after
+///   it (another ped's palette).
+/// With the mirror, bytes the title did not change are never written: what
+/// shaders and placed copies put on the card stays, and a placed copy's
+/// bytes are put into the mirror when title memory takes them
+/// ([`Shadow::mirror_took`]), so the CPU never writes them over the card's.
+///
+/// What it costs: the copy's size in the PC's memory again (what
+/// `VICTORY_WC_BAR` saved of the CPU's side) and a compare of each page
+/// refreshed against it, cached memory against cached memory; what crosses
+/// the bus is only what changed.
+///
+/// What it risks: the title's CPU writing a dword the value it had written
+/// before, over a value a shader made since (a counter put back to 0 by the
+/// CPU), is not written. A copy with two sides took the whole page then.
+fn bar_mirror() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_BAR_MIRROR").is_some_and(|v| v == "1");
+        tracing::info!(on, "copies in card memory the CPU maps keep a mirror in the PC's memory (VICTORY_BAR_MIRROR)");
+        on
+    })
+}
+
+/// What our refreshes last wrote into a copy in card memory the CPU maps
+/// ([`bar_mirror`]), byte for byte; zeros at first, as the card's buffer is
+/// made.
+struct Mirror(Box<[std::cell::UnsafeCell<u8>]>);
+
+impl Mirror {
+    fn new(len: usize) -> Mirror {
+        MIRROR_BYTES.fetch_add(len as u64, Ordering::Relaxed);
+        let zeroed: Box<[u8]> = vec![0u8; len].into_boxed_slice();
+        // SAFETY: `UnsafeCell<u8>` has the layout of `u8`.
+        Mirror(unsafe { Box::from_raw(Box::into_raw(zeroed) as *mut [std::cell::UnsafeCell<u8>]) })
+    }
+
+    /// Where offset `at` of it is (`at` at most its length).
+    fn at(&self, at: usize) -> *mut u8 {
+        std::cell::UnsafeCell::raw_get(self.0.as_ptr().wrapping_add(at))
+    }
+}
+
+impl Drop for Mirror {
+    fn drop(&mut self) {
+        MIRROR_BYTES.fetch_sub(self.0.len() as u64, Ordering::Relaxed);
+    }
+}
+
+/// Bytes alive of mirrors ([`bar_mirror`]).
+pub(crate) static MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Since the last frame-rate line: bytes refreshed through a mirror
+/// ([`bar_mirror`]), and of them the bytes found changed and written into
+/// card memory.
+pub(crate) static MIRRORED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
@@ -3810,6 +3921,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            mirror: None,
             place: None,
         }
     }
@@ -5058,6 +5170,9 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if let Some(mirror) = &self.mirror {
+            return self.copy_mirrored(mirror, from, to);
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -5074,6 +5189,78 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// [`Shadow::copy`] of `[from, to)` (cut to the buffer) into a copy in
+    /// card memory the CPU maps through its mirror ([`bar_mirror`]): title
+    /// memory is read a page at a time, compared with the mirror, and only
+    /// the dwords that differ go into the mirror and the card. Pages that are
+    /// not there keep what the mirror holds, so nothing is written for them
+    /// (as the plain copy leaves the copy alone there).
+    fn copy_mirrored(&self, mirror: &Mirror, from: usize, to: usize) -> usize {
+        thread_local! {
+            /// A page of title memory, as read.
+            static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        if from >= to {
+            return 0;
+        }
+        let start = self.start as usize;
+        let mut put = 0u64;
+        TITLE.with_borrow_mut(|title| {
+            title.resize(PAGE, 0);
+            let mut at = from;
+            while at < to {
+                let n = (PAGE - at % PAGE).min(to - at);
+                let title = &mut title[..n];
+                // SAFETY: inside the mirror, which holds the copy's length;
+                // nothing else writes these bytes now: the parts of a
+                // refresh lie apart, and a placed copy's bytes go in under
+                // the submission lock, as refreshes do.
+                let held = unsafe { std::slice::from_raw_parts_mut(mirror.at(at - start), n) };
+                title.copy_from_slice(held);
+                crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);
+                for (a, len) in word_runs(at, held, title) {
+                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    // SAFETY: inside the mapping (`[from, to)` lies in the
+                    // buffer), which the CPU only writes.
+                    unsafe { std::ptr::copy_nonoverlapping(title.as_ptr().add(a), self.data.add(at - start + a), len) };
+                    put += len as u64;
+                }
+                at += n;
+            }
+        });
+        // Write-combined stores are drained before the submission that
+        // reads them is sent, whichever thread sends it.
+        #[cfg(target_arch = "x86_64")]
+        if put > 0 {
+            // SAFETY: a store fence; no memory is touched.
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
+        MIRRORED[0].fetch_add((to - from) as u64, Ordering::Relaxed);
+        MIRRORED[1].fetch_add(put, Ordering::Relaxed);
+        self.changed(from - start, to - start);
+        self.card_changed(from - start, to - start);
+        to - from
+    }
+
+    /// Title memory at `address` took `bytes` at submission for a copy the
+    /// card does at its place in the list (`crate::host::place`): with a
+    /// mirror ([`bar_mirror`]) they go into it, so that no refresh writes
+    /// them into the card ahead of the queue, or over what shaders make of
+    /// them afterwards. Without one, nothing.
+    pub(crate) fn mirror_took(&self, address: usize, bytes: &[u8]) {
+        let Some(mirror) = &self.mirror else {
+            return;
+        };
+        let (from, to) = self.inside(address, bytes.len());
+        if from >= to {
+            return;
+        }
+        let bytes = &bytes[self.start as usize + from - address..][..to - from];
+        // SAFETY: inside the mirror; refreshes of the copy run under the
+        // same submission lock as this, one after the other.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), mirror.at(from), bytes.len()) };
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -5578,6 +5765,66 @@ impl Shadow {
 }
 
 #[cfg(test)]
+mod mirror_tests {
+    use super::{Mirror, Shadow};
+
+    /// A copy whose "card memory the CPU maps" is `card` (no buffer: never
+    /// dropped), refreshed through a mirror ([`super::bar_mirror`]).
+    fn mirrored(title: usize, card: &mut [u8]) -> std::mem::ManuallyDrop<Shadow> {
+        // SAFETY: an interface pointer nothing calls (the copy is never dropped).
+        let none = unsafe { std::mem::transmute::<usize, windows::Win32::Graphics::Direct3D12::ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none, card.as_mut_ptr(), 0, title as u64, card.len() as u64);
+        shadow.mapped = true;
+        shadow.mirror = Some(Mirror::new(card.len()));
+        std::mem::ManuallyDrop::new(shadow)
+    }
+
+    /// What shaders wrote on the card, and the bytes of a copy the card did
+    /// at its place, stay when the title writes beside them in the same page
+    /// and the page is refreshed: only what the title changed goes in (the
+    /// wrong clothes of run umaon1 were such bytes written over).
+    #[test]
+    fn a_refresh_through_the_mirror_writes_only_what_the_title_changed() {
+        use windows_sys::Win32::System::Memory as mem;
+        const LEN: usize = 3 * super::PAGE;
+        // SAFETY: a plain allocation of our own.
+        let title = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) } as usize;
+        assert_ne!(title, 0);
+        // SAFETY: the allocation, `LEN` bytes.
+        let t = unsafe { std::slice::from_raw_parts_mut(title as *mut u8, LEN) };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for b in t.iter_mut() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *b = (seed >> 24) as u8;
+        }
+        let mut card = vec![0u8; LEN];
+        let shadow = mirrored(title, &mut card);
+        assert_eq!(shadow.copy(title, title + LEN), LEN);
+        assert!(card == *t, "the first refresh takes everything");
+        // A shader writes on the card; the title writes beside it.
+        card[100..200].fill(0xaa);
+        t[4000..4100].fill(0x55);
+        // A copy at its place: title memory takes its bytes at submission
+        // and so does the mirror; the card's copy, and a shader after it,
+        // make something else of them.
+        let placed = super::PAGE + 64;
+        t[placed..placed + 16].fill(7);
+        shadow.mirror_took(title + placed, &t[placed..placed + 16].to_vec());
+        card[placed..placed + 16].fill(9);
+        shadow.copy(title, title + LEN);
+        assert!(card[100..200].iter().all(|&b| b == 0xaa), "the shader's bytes stay");
+        assert!(card[4000..4100].iter().all(|&b| b == 0x55), "the title's go in");
+        assert!(card[placed..placed + 16].iter().all(|&b| b == 9), "the placed copy's stay the card's");
+        let rest = |c: &[u8]| [&c[..100], &c[200..4000], &c[4100..placed], &c[placed + 16..]].concat();
+        assert!(rest(&card) == rest(t), "the rest is the title's");
+        // SAFETY: ours, nothing uses it any more.
+        unsafe { mem::VirtualFree(title as _, 0, mem::MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
 mod land_tests {
     use super::{Card, PIECE, Shadow};
     use std::sync::Mutex;
@@ -6009,6 +6256,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         if wc_bar()
             && len >= wc_bar_min()
             && is_write_combined(key.0, len)
+            && !is_standard_bandwidth(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
             crate::host::name(&buffer, || {
@@ -6024,6 +6272,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
             *shadow.wc.get_mut() = 2;
+            if bar_mirror() {
+                shadow.mirror = Some(Mirror::new(len as usize));
+            }
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
@@ -6350,6 +6601,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         shadow.window = true;
         shadow.mapped = true;
+        if bar_mirror() {
+            shadow.mirror = Some(Mirror::new(len as usize));
+        }
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());

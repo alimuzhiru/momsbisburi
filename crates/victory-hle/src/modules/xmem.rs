@@ -187,6 +187,11 @@ pub extern "system" fn XMemVirtualAlloc(
     // Write-combined: memory the title's CPU writes and does not read.
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
+        // In the console's standard-bandwidth memory (0x80, 0x180): not for
+        // card memory the CPU maps (`VICTORY_WC_BAR`).
+        if matches!(flags & 0x380, 0x80 | 0x180) {
+            victory_gpu::title_memory_standard_bandwidth(at as usize, size);
+        }
     }
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host

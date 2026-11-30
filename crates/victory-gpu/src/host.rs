@@ -9146,6 +9146,11 @@ impl HostList {
                         batch.title_written();
                     }
                     if let Some(bytes) = p.prepare(free) {
+                        // A copy in card memory the CPU maps with a mirror
+                        // (`VICTORY_BAR_MIRROR`) takes the bytes now, before
+                        // any later refresh of this submission would write
+                        // them into the card ahead of the list's own copy.
+                        p.shadow.mirror_took(p.dst, &bytes);
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
                     (started, p.len)
@@ -11007,6 +11012,17 @@ impl Meter {
                      ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now {}), {compares:.0} compare passes; \
                      {wc_left:.1} MB declared written in write-combined memory left on the card (VICTORY_WC_NO_BACK)",
                     if rehash_runs() { "on" } else { "off" }
+                );
+            }
+            // Copies in card memory the CPU maps, refreshed through their
+            // mirror (`VICTORY_BAR_MIRROR`): what was looked at, and what of
+            // it changed and crossed the bus.
+            let [seen, put] = [0, 1].map(|i| crate::shadow::MIRRORED[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+            if seen > 0.0 {
+                let held = crate::shadow::MIRROR_BYTES.load(Ordering::Relaxed) >> 20;
+                tracing::info!(
+                    "card memory the CPU maps, per frame: {seen:.1} MB refreshed through mirrors, {put:.2} MB of it changed \
+                     and written to the card; mirrors hold {held} MB (VICTORY_BAR_MIRROR)"
                 );
             }
         }
