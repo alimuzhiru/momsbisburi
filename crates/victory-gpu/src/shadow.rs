@@ -1986,13 +1986,17 @@ fn spin(there: impl Fn() -> bool) {
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
 fn wide_threads() -> usize {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
-        Some(n)
-    });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    // Worked out once: `available_parallelism` asks Windows each time (the process's affinity), and
+    // this is asked several times a batch of refreshes, thousands a frame: 0.6 % of the submitting
+    // thread's time (RTX 4070, Ryzen 5 5600X, 2026-11-30).
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 32));
+        if let Some(n) = asked {
+            tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    })
 }
 
 fn workers() -> &'static Workers {
