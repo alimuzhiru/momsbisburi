@@ -481,7 +481,7 @@ pub(crate) fn making() -> u64 {
 /// On a first start nothing is listed to be made early, and the first scene
 /// asks for some 1,200 pipelines at once: its frames dropped 340 to 2,800
 /// draws each for want of them, a black picture at 3-5 fps for half a minute
-/// (foxhound #19, RTX 5060 8 GB). Shown instead is the last whole picture,
+/// (upstream issue #19, RTX 5060 8 GB). Shown instead is the last whole picture,
 /// the loading screen. Later starts make the scene's pipelines while the
 /// title loads.
 #[cfg(windows)]

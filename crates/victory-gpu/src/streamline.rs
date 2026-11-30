@@ -1272,7 +1272,7 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     let by_plugin = plan::pick_mode_by(camera.render, output, &optimal_of_mode);
     if by_plugin.is_none() {
         // Once: the plugin's sizes hold no mode for this render (a driver-side
-        // DLSS override, foxhound#10); DLSS's scale factors choose instead.
+        // DLSS override, upstream issue #10); DLSS's scale factors choose instead.
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
             let answered: Vec<(&str, Option<[u32; 2]>)> = sizes.iter().map(|&(m, size)| (plan::sl_mode_name(m), size)).collect();
