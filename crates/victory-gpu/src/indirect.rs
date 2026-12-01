@@ -127,19 +127,22 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
-        // Mesh dispatches: the console's are one-dimensional.
-        uint3 g = src_args.Load3(src_at);
-        // A record over the most a dispatch runs is a slot the title has
-        // not filled (the title leaves all ones there): empty,
-        // and not counted below either. (65,535 groups of meshlets read
-        // through the garbage beside it read past every buffer.)
-        if (g.x > 65535u) {
-            g = uint3(0, 0, 0);
+        // Mesh dispatches: the console reads X alone and runs Y and Z as 1,
+        // whatever the record holds there. The terrain's tessellation writes
+        // (X, 0, 0), and D3D12 drops a dispatch with a 0 in it: the near
+        // ground was missing from the G-buffer, black with white specks
+        // (ProjectLeonida/mandy 0eab02a8b, from VIctory-NVIDIA 216bca9 by
+        // invismann, through vilocity 41bccf0; GPL-3.0-or-later). A record
+        // over the most a dispatch runs is a slot the title has not filled
+        // (the title leaves all ones there): empty, and not counted below
+        // either. (65,535 groups of meshlets read through the garbage beside
+        // it read past every buffer.)
+        uint x = src_args.Load(src_at);
+        if (x <= 65535u) {
+            asked = x;
+            groups = uint3(x, 1u, 1u);
+            cost = x * 128u;
         }
-        asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
-        cost = g.x * g.y * g.z * 128u;
-        groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
@@ -2442,11 +2445,13 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         const KIND_MESH: u32 = 10;
         const STRIDE: u32 = 32;
         const RECORDS: u32 = 16;
-        let filled = [5u32, 0, 519];
+        // (X, Y, Z) as the title writes them: the terrain's are (X, 0, 0).
+        let written = [[5u32, 1, 1], [0, 1, 1], [519, 0, 0]];
+        let filled = written.map(|[x, ..]| x);
         let total = (STRIDE * RECORDS) as usize;
         let mut src = vec![0xffu8; total];
-        for (i, groups) in filled.into_iter().enumerate() {
-            let words = [groups, 1, 1, 0xAB00 + i as u32];
+        for (i, [x, y, z]) in written.into_iter().enumerate() {
+            let words = [x, y, z, 0xAB00 + i as u32];
             for (w, word) in words.into_iter().enumerate() {
                 let at = i * STRIDE as usize + w * 4;
                 src[at..at + 4].copy_from_slice(&word.to_le_bytes());
@@ -2494,7 +2499,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             };
             for (i, groups) in filled.into_iter().enumerate() {
                 let rec = &out[i * 8..i * 8 + 4];
-                assert_eq!(rec, [groups, u32::from(groups > 0).max(1).min(1), 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
+                assert_eq!(rec, [groups, 1, 1, 0xAB00 + i as u32], "filled record {i}, ahead {ahead}");
             }
             let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
