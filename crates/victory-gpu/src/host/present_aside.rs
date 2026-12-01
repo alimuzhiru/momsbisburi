@@ -19,7 +19,8 @@
 //! next present waits for this one first too (the back buffer's index is the
 //! swap chain's after the call). At most one is out.
 //!
-//! Locks: the presenting thread takes none of ours; it only waits in the call.
+//! Locks: the presenting thread takes Streamline's call lock (`present_ends` takes `calls()`)
+//! and no other of ours; it waits in the call.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -74,7 +75,18 @@ pub(crate) fn hand(job: Job) {
     if jobs.is_none() {
         let (sender, receiver) = std::sync::mpsc::channel::<Job>();
         if let Err(e) = std::thread::Builder::new().name("victory-present".into()).spawn(move || presenter(receiver)) {
-            super::fail(format_args!("no thread to present on (VICTORY_PRESENT_ASIDE): {e}"));
+            // No thread: this present (and the next, which try again) on this thread, and no
+            // job counted, so `wait` does not wait for one that never ends.
+            tracing::error!("no thread to present on (VICTORY_PRESENT_ASIDE): {e}; presented on the line's thread");
+            drop(jobs);
+            let Job { swap_chain, mut tearing, presenting, keep } = job;
+            let was = tearing;
+            present(&swap_chain, &mut tearing, presenting);
+            if was && !tearing {
+                TEARING_REFUSED.store(true, Ordering::Relaxed);
+            }
+            drop(keep);
+            return;
         }
         tracing::info!("the swap chain's Present is called by a thread of its own (VICTORY_PRESENT_ASIDE)");
         *jobs = Some(sender);
@@ -118,6 +130,17 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenti
             tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
             *tearing = false;
             let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+        } else if shown.is_err() {
+            // What Present answered was thrown away: a removal it is the first to report then
+            // looked as if the next call found it. Said once. (After fxceless a59a95c57.)
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::error!(
+                    "Present answered {:#010x} (said once): the first call to report it, frame {}",
+                    shown.0 as u32,
+                    crate::frame::current()
+                );
+            });
         }
     }
     crate::streamline::present_returned(called);
