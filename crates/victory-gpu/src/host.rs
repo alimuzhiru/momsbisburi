@@ -3196,6 +3196,19 @@ pub(crate) fn relay() -> bool {
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
 }
 
+/// Whether the relay lands at a time only up to and with the first signal
+/// the title waits for, of the flights the card has run
+/// (`VICTORY_RELAY_EACH=1`; off by default; `VICTORY_AB` can name it): the
+/// title learns of its signal before the flights behind it land. After
+/// ImTaneax's VIctory-RTX3050-4gb bd79bb1 (GPL-3.0), where the title polled 32
+/// to 81 ms a frame for the card and a 4 GB laptop card was 8 ms a frame
+/// faster on average; on an RTX 4060 Ti, where the card is the wall, Mandy
+/// measured nothing (+0.7 +-0.5 ms). Ported from ProjectLeonida/mandy
+/// 23767aff8 (GPL-3.0).
+fn relay_each() -> bool {
+    crate::asked_for!("VICTORY_RELAY_EACH")
+}
+
 /// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
 /// title memory a flight's shaders may write (a title buffer copy, a fill
 /// of upload memory, a texture) waits only until the flights that declared
@@ -4499,10 +4512,19 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                let mut n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
+                }
+                // Up to and with the first signal the title waits for, not
+                // all the card has run ([`relay_each`]): the title is told
+                // when the flights ahead of its signal have landed, not after
+                // those behind it too.
+                if relay_each()
+                    && let Some(at) = line.line.iter().take(n).position(|l| matches!(l, Late::Signal(..)))
+                {
+                    n = at + 1;
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
