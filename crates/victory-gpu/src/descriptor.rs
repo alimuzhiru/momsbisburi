@@ -1532,20 +1532,28 @@ impl ViewShapes {
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
         self.shape_index.insert(shape, at);
+        // (Under the shapes' write lock: the threads' copies start again.)
+        SHAPES_ADDED.fetch_add(1, std::sync::atomic::Ordering::Release);
         Some(at)
     }
 
     /// The view of placed memory [`placed_words`] named.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_from(shape, payload))
     }
+}
+
+/// The view of placed memory a record's payload names, from its shape.
+fn placed_from(shape: &Shape, payload: u64) -> View {
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let &(unordered, resource, rest) = shape;
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
 }
 
 impl Views {
@@ -1601,7 +1609,11 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = with_shapes(|shapes| shapes.shape_index.get(&shape).copied());
+                    let known = if shape_cache() {
+                        cached_shape_id(&shape)
+                    } else {
+                        with_shapes(|shapes| shapes.shape_index.get(&shape).copied())
+                    };
                     let shape = known.or_else(|| with_shapes_mut(|shapes| shapes.shape(shape)));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
@@ -1682,6 +1694,92 @@ fn with_shapes<R>(read: impl FnOnce(&ViewShapes) -> R) -> R {
 /// [`with_shapes`].
 fn with_shapes_mut<R>(write: impl FnOnce(&mut ViewShapes) -> R) -> R {
     if views_split() { write(&mut *shapes_write()) } else { write(&mut views_write().shapes) }
+}
+
+/// `VICTORY_SHAPE_CACHE=1`: the shapes of placed views are looked up in the
+/// thread's own copies first ([`cached_shape_id`], [`cached_shape`]), and
+/// the shared table and its lock only when a copy does not have them. Every
+/// placed view a draw reads, and every one the title writes, looks its shape
+/// up, on the list translators at once, and taking the read lock moves its
+/// shared word between their cores each time. Off by default (unset or `0`:
+/// the lock at every lookup, as before) until measurements show a gain.
+fn shape_cache() -> bool {
+    #[cfg(windows)]
+    {
+        crate::asked_for!("VICTORY_SHAPE_CACHE")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Shapes each thread keeps of [`ViewShapes`], by number and by shape: a
+/// slot each, taken over by whichever comes to it next.
+const CACHED: usize = 1024;
+
+/// Shapes added so far ([`ViewShapes::shape`]), bumped under the shapes'
+/// write lock with each. A thread's copies hold the value they were filled
+/// under, and start again when it has moved. (The table only grows and a
+/// shape keeps its number, so a copy could not go wrong without this; it
+/// keeps the copies right should that ever change.)
+static SHAPES_ADDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A thread's copy: [`SHAPES_ADDED`] when it was filled, and its slots.
+type ShapeCopy<K, V> = std::cell::RefCell<(u64, Vec<Option<(K, V)>>)>;
+
+thread_local! {
+    /// Shape number and shape, in the slot of the number.
+    static SHAPES_BY_NUMBER: ShapeCopy<u32, Shape> = const { std::cell::RefCell::new((0, Vec::new())) };
+    /// Shape and its number, in the slot of the shape's hash.
+    static NUMBERS_BY_SHAPE: ShapeCopy<Shape, u32> = const { std::cell::RefCell::new((0, Vec::new())) };
+}
+
+/// What `read` finds for `key` in the table of shapes, from slot `slot` of
+/// the thread's copy `copy` if it has it there, else from the table under
+/// its read lock (and the copy keeps it). Nothing found is not kept.
+fn from_copy<K: Copy + PartialEq, V: Copy>(
+    copy: &'static std::thread::LocalKey<ShapeCopy<K, V>>,
+    slot: usize,
+    key: K,
+    read: impl FnOnce(&ViewShapes) -> Option<V>,
+) -> Option<V> {
+    use std::sync::atomic::Ordering::Acquire;
+    let now = SHAPES_ADDED.load(Acquire);
+    let kept = copy.with_borrow(|(at, slots)| {
+        let (kept, value) = slots.get(slot).copied().flatten().filter(|_| *at == now)?;
+        (kept == key).then_some(value)
+    });
+    if kept.is_some() {
+        return kept;
+    }
+    // (Under the read lock no shape is added, so the count read here is the
+    // table's.)
+    let (at, found) = with_shapes(|shapes| (SHAPES_ADDED.load(Acquire), read(shapes)));
+    let value = found?;
+    copy.with_borrow_mut(|(filled, slots)| {
+        if *filled != at || slots.is_empty() {
+            slots.clear();
+            slots.resize(CACHED, None);
+            *filled = at;
+        }
+        slots[slot] = Some((key, value));
+    });
+    Some(value)
+}
+
+/// The number of `shape` in [`ViewShapes`], if it is there: the thread's
+/// copy first, else the table.
+fn cached_shape_id(shape: &Shape) -> Option<u32> {
+    use std::hash::BuildHasher;
+    let slot = std::hash::BuildHasherDefault::<FxHasher>::new().hash_one(shape) as usize % CACHED;
+    from_copy(&NUMBERS_BY_SHAPE, slot, *shape, |shapes| shapes.shape_index.get(shape).copied())
+}
+
+/// Shape number `number` of [`ViewShapes`], if there is one: the thread's
+/// copy first, else the table.
+fn cached_shape(number: u32) -> Option<Shape> {
+    from_copy(&SHAPES_BY_NUMBER, number as usize % CACHED, number, |shapes| shapes.shapes.get(number as usize).copied())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1968,6 +2066,11 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
+        PLACED if shape_cache() => {
+            let payload = payload(i, generation);
+            let shape = cached_shape((payload >> PLACED_ADDRESS_BITS) as u32)?;
+            Some(placed_from(&shape, payload))
+        }
         PLACED => with_shapes(|shapes| shapes.placed_of(i, generation)),
         _ => None,
     }
@@ -2337,6 +2440,35 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// The per-thread copies of the shapes of placed views answer as the
+    /// shared table does, for more shapes than they hold (their slots taken
+    /// over by others and filled again), the second time round too, and
+    /// after a shape is added.
+    #[test]
+    fn cached_shapes_answer_as_the_table_does() {
+        let shape = |n: u32| -> Shape {
+            let mut desc = [0u32; 14];
+            (desc[0], desc[1]) = (0x7e57_0000 | n, n.rotate_left(7));
+            (n.is_multiple_of(3), desc, [n; 14])
+        };
+        let ids: Vec<u32> = (0..3 * CACHED as u32).map(|n| with_shapes_mut(|shapes| shapes.shape(shape(n))).unwrap()).collect();
+        for _ in 0..2 {
+            for (n, &id) in ids.iter().enumerate() {
+                assert_eq!(cached_shape_id(&shape(n as u32)), Some(id));
+                assert_eq!(cached_shape(id), Some(shape(n as u32)));
+            }
+        }
+        // A shape the table does not have has no number (and that is not
+        // kept: once added, it has one), and no number past the table a shape.
+        let late = shape(u32::MAX);
+        assert_eq!(cached_shape_id(&late), None);
+        let id = with_shapes_mut(|shapes| shapes.shape(late)).unwrap();
+        assert_eq!(cached_shape_id(&late), Some(id));
+        assert_eq!(cached_shape(id), Some(late));
+        assert_eq!(cached_shape_id(&shape(0)), Some(ids[0]));
+        assert_eq!(cached_shape((SHAPES - 1) as u32), None);
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.
