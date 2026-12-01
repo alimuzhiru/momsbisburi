@@ -1427,6 +1427,49 @@ fn linear_clamp_sampler(words: &[u32]) -> bool {
     s.filter & !1 == 0x14 && s.address == [3, 3, 3]
 }
 
+/// [`Lower::halves`] of a console wave64 program in host waves of 32 whose group has one
+/// dimension: no LDS counter ([`one_d_base_on`]).
+const NO_COUNTER: u32 = u32::MAX;
+
+/// Whether a console wave64 program in host waves of 32 whose group has one dimension takes each
+/// host wave's first console thread from the flat id (`waveReadLaneFirst(flat) & !31`) instead of
+/// an LDS counter behind an entry group barrier and an LDS atomic (on; `VICTORY_WAVE_BASE_1D=0`:
+/// the counter, as before). A host gives the waves of a one-dimensional group runs of consecutive
+/// ids; it is only the other shapes (NVIDIA's 8 x 8 tiles) that the counter is for. Not with the
+/// console waves' own meeting counters, which the counter's barrier zeroes. Part of the shader
+/// cache key. After ProjectLeonida/mandy 903e3731e (GPL-3.0).
+fn one_d_base_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ONE_D_BASE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_BASE_1D").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`one_d_base_on`], for its thread only.
+    pub(super) static TEST_ONE_D_BASE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`nan_exact`], for its thread only.
+    pub(super) static TEST_NAN_EXACT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a float compare and the program's other NaN tests tell a NaN by its bits (`|x| > the
+/// bits of infinity`, [`Lower::is_nan_f32`]) instead of an unordered `fcmp` (on;
+/// `VICTORY_NAN_EXACT=0`: as before). The NVIDIA driver compiles DXIL under fast math and may fold
+/// a compare's NaN case away; the title's NaN guards are such compares (`v_cmp_u_f32 x, x`,
+/// `v_cmp_neq_f32 x, x`), and a NaN that passes one reaches the temporal filters, where it spreads
+/// as black blocks that grow frame by frame. The switch is part of the shader cache key.
+fn nan_exact() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_NAN_EXACT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_EXACT").is_none_or(|v| v != "0"))
+}
+
 /// Whether LDS atomics in loops go without a meeting of the host waves ([`LdsOrder::looped`];
 /// `VICTORY_LDS_LOOP_ATOMICS=0`: they meet, as before 2026-11-27).
 fn loop_atomics_on() -> bool {
@@ -1908,10 +1951,18 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
-                if PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some()) {
+                let paired = PAIR_MEETINGS.get() && group > 64 && group % 64 == 0 && (split_lds || exchange.is_some());
+                if one_d_base_on() && cs.threads[1] == 1 && cs.threads[2] == 1 && !paired {
+                    // A group of one dimension gives each host wave a run of consecutive flat
+                    // ids: its console threads come from the flat id, with no LDS counter, entry
+                    // barrier or atomic (`wave_base`)
+                    halves = Some(NO_COUNTER);
+                } else {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Some(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
+                if paired {
                     // a counter per console wave, then two exchange buffers of four dwords each
                     pairs = Some(s.lds_dwords);
                     pair_waves = group / 64;
@@ -4523,6 +4574,17 @@ impl<'a> Lower<'a> {
             return Some(v);
         }
         let (e, i32t) = (self.s.entry, self.s.t.i32);
+        if slot == NO_COUNTER {
+            // a group of one dimension ([`one_d_base_on`]): the host wave's first flat id
+            // rounded down to 32
+            let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+            let mask = self.s.m.i32(!31u32);
+            let base = self.s.m.bin(e, Bin::And, first, mask);
+            self.s.flags |= flags::WAVE_OPS;
+            self.wave_base = Some(base);
+            return Some(base);
+        }
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
         let ptr = self.s.m.element(e, lds, k);
@@ -10312,7 +10374,8 @@ impl<'a> Lower<'a> {
             let t = self.binary(35, a, lo);
             let t = self.binary(36, t, hi);
             let r = self.s.m.cast(c, Cast::FpToSi, t, i32t);
-            let nan = self.s.m.cmp(c, pred::UNO, a, a);
+            // (By its bits with [`nan_exact`]: an unordered fcmp may be folded away.)
+            let nan = if nan_exact() { self.is_nan_f32(a) } else { self.s.m.cmp(c, pred::UNO, a, a) };
             let z = self.s.m.i32(0);
             let r = self.s.m.select(c, nan, z, r);
             return self.write_half(inst, r, guard);
@@ -11115,7 +11178,52 @@ impl<'a> Lower<'a> {
                 } else {
                     (self.fsrc(inst, 0)?, self.fsrc(inst, 1)?)
                 };
-                if op == "lg" {
+                if nan_exact() && !matches!(op, "f" | "tru") {
+                    // A NaN told by its bits ([`nan_exact`]): ordered compares are the ordered
+                    // compare and no NaN, unordered ones the ordered compare of their sense or a
+                    // NaN, so that no fcmp is left whose NaN case fast math may fold away. The
+                    // halves came in as f32 (a NaN half stays a NaN).
+                    let nan_a = self.is_nan_f32(a);
+                    let nan_b = self.is_nan_f32(b);
+                    let nan = self.s.m.bin(c, Bin::Or, nan_a, nan_b);
+                    let ordered = |l: &mut Self, p| l.s.m.cmp(c, p, a, b);
+                    let lg = |l: &mut Self| {
+                        // `olt | ogt`, as below for `lg` (`fcmp one` is unordered on AMD).
+                        let lt = l.s.m.cmp(c, pred::OLT, a, b);
+                        let gt = l.s.m.cmp(c, pred::OGT, a, b);
+                        l.s.m.bin(c, Bin::Or, lt, gt)
+                    };
+                    let yes = self.s.m.bool(true);
+                    let no_nan = self.s.m.bin(c, Bin::Xor, nan, yes);
+                    match op {
+                        "o" => no_nan,
+                        "u" => nan,
+                        "lt" | "eq" | "le" | "gt" | "ge" | "lg" => {
+                            let r = match op {
+                                "lt" => ordered(self, pred::OLT),
+                                "eq" => ordered(self, pred::OEQ),
+                                "le" => ordered(self, pred::OLE),
+                                "gt" => ordered(self, pred::OGT),
+                                "ge" => ordered(self, pred::OGE),
+                                _ => lg(self),
+                            };
+                            self.s.m.bin(c, Bin::And, r, no_nan)
+                        }
+                        "nge" | "nlg" | "ngt" | "nle" | "neq" | "nlt" => {
+                            // Not >= is < or unordered, not <> is == or unordered, and so on.
+                            let r = match op {
+                                "nge" => ordered(self, pred::OLT),
+                                "nlg" => ordered(self, pred::OEQ),
+                                "ngt" => ordered(self, pred::OLE),
+                                "nle" => ordered(self, pred::OGT),
+                                "neq" => lg(self),
+                                _ => ordered(self, pred::OGE),
+                            };
+                            self.s.m.bin(c, Bin::Or, r, nan)
+                        }
+                        _ => return Err(inst.name()),
+                    }
+                } else if op == "lg" {
                     // Ordered and not equal, false for a NaN, as `olt | ogt`.
                     // `fcmp one` means the same, but the AMD D3D12 driver
                     // runs it as unordered (true for a NaN) where NVIDIA

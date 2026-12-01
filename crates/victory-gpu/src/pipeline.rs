@@ -325,6 +325,19 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// When the ray-tracing structure builder last ran ([`builder_runs`];
+/// `crate::host::now_ms`, 0 never).
+#[cfg(windows)]
+static BUILDER_RAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the ray-tracing structure builder ran in the last `ms`
+/// (`VICTORY_VRAM_ADAPT`).
+#[cfg(windows)]
+pub(crate) fn builder_ran_within(ms: u64) -> bool {
+    let at = BUILDER_RAN.load(std::sync::atomic::Ordering::Relaxed);
+    at != 0 && crate::host::now_ms() < at + ms
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
@@ -338,6 +351,7 @@ pub(crate) fn builder_runs() -> bool {
         return false;
     }
     if b.whole {
+        BUILDER_RAN.store(crate::host::now_ms(), std::sync::atomic::Ordering::Relaxed);
         return true;
     }
     let missing: Vec<String> = b.pipelines.iter().filter(|p| !make::now(p)).map(|p| make::hashes(p)).collect();
@@ -827,6 +841,13 @@ pub(crate) mod samplers;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+}
+
+/// The pipeline library's mapped file pages out of the working set now
+/// (`library::trim_now`); the view's bytes.
+#[cfg(windows)]
+pub(crate) fn trim_library_now() -> u64 {
+    library::trim_now()
 }
 
 /// The pipeline library's mapped file view (address, bytes), if mapped;

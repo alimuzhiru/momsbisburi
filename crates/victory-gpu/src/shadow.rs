@@ -1986,13 +1986,17 @@ fn spin(there: impl Fn() -> bool) {
 /// streams in 38.9 ms a frame in place of 41.6 (runs v5q, v6q; gameplay not measured, the
 /// title's own threads want processors there, hence 6 of 16).
 fn wide_threads() -> usize {
-    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let n = std::env::var("VICTORY_WIDE_THREADS").ok()?.trim().parse::<usize>().ok()?.clamp(1, 32);
-        tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
-        Some(n)
-    });
-    asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    // Worked out once: `available_parallelism` asks Windows each time (the process's affinity), and
+    // this is asked several times a batch of refreshes, thousands a frame: 0.6 % of the submitting
+    // thread's time (RTX 4070, Ryzen 5 5600X, 2026-11-30).
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.clamp(1, 32));
+        if let Some(n) = asked {
+            tracing::info!(n, "threads kept for refreshes on several threads (VICTORY_WIDE_THREADS)");
+        }
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() * 3 / 8).clamp(2, 8))
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -3620,6 +3624,14 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
+/// Whether [`by_parts`] takes a page's written parts a run of them at a time
+/// (`VICTORY_PART_RUNS=1`) instead of one by one (off: as before). The
+/// ranges made are the same: next parts were joined as they were put in.
+/// Ported from kadiratesdev/VIctory-NVIDIA a10bcae08 (GPL-3.0).
+fn part_runs() -> bool {
+    crate::asked_for!("VICTORY_PART_RUNS")
+}
+
 fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u16]) -> Vec<(usize, usize, bool)> {
     const PART: usize = PAGE / 16;
     if parts.iter().all(|&p| p == u16::MAX) {
@@ -3633,15 +3645,20 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            let mut put = |first: usize, past: usize| {
+                let (a, b) = ((page * PAGE + first * PART).max(from), (page * PAGE + past * PART).min(to));
                 if a >= b {
-                    continue;
+                    return;
                 }
                 match out.last_mut() {
                     Some((_, end, true)) if *end == a => *end = b,
                     _ => out.push((a, b, true)),
                 }
+            };
+            if part_runs() {
+                crate::watch::part_runs(parts).for_each(|(first, past)| put(first, past));
+            } else {
+                (0..16).filter(|k| parts >> k & 1 != 0).for_each(|k| put(k, k + 1));
             }
         }
     }
@@ -3918,6 +3935,11 @@ impl Shadow {
     /// Whether a submission asks the kernel about the copy's ranges ahead:
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
+    /// Whether its memory is view memory it guards ([`crate::watch::guard_ahead`] takes it).
+    pub(crate) fn guarded_copy(&self) -> bool {
+        self.watched.load(Ordering::Relaxed) == GUARDED
+    }
+
     pub(crate) fn asked_ahead(&self) -> bool {
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())

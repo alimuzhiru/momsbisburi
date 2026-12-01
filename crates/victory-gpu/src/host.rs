@@ -470,6 +470,8 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     crate::governor::tick();
+    // The PC's and the card's memory in one line (`VICTORY_MEM_LINE`).
+    crate::memline::tick();
     if crate::residency::pressured() {
         trim_spare_chunks();
     }
@@ -2970,6 +2972,9 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// With [`view_fold`]: per copy (by address), the ranges refreshed since
+    /// the list last wrote title memory, sorted, apart and not touching.
+    covered: std::collections::HashMap<usize, Vec<(usize, usize)>, std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3025,6 +3030,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.covered.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -7140,6 +7146,9 @@ impl Host {
                 }
                 None => crate::watch::ask_once(&batch.ranges),
             }
+            // The view memory its lists refresh, guarded in one go (`crate::watch::guard_ahead`):
+            // the refreshes then find it published.
+            crate::watch::guard_ahead(&guarded_refreshes(runs));
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -8732,6 +8741,20 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        if view_fold() {
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let covered = deferred.covered.entry(key).or_default();
+            let (from, to) = (address, address.saturating_add(len));
+            let mut steps: [(usize, usize); 2] = [(0, 0); 2];
+            let n = fold_range(covered, from, to, &mut steps);
+            FOLD[0].fetch_add(1, Ordering::Relaxed);
+            FOLD[1].fetch_add(n as u64, Ordering::Relaxed);
+            for &(a, b) in &steps[..n] {
+                FOLD[2].fetch_add((b - a) as u64, Ordering::Relaxed);
+                deferred.copies.push(Step::Refresh(shadow.clone(), a, b - a));
+            }
+            return;
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
             deferred
@@ -9224,7 +9247,7 @@ impl HostList {
                         copies += 1;
                     }
                     batch.fill();
-                    batch.title_written();
+                    batch.title_written_at(dst, len);
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -9264,7 +9287,7 @@ impl HostList {
                     let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
                     batch.fill();
                     if free {
-                        batch.title_written();
+                        batch.title_written_at(p.dst, p.len);
                     }
                     if let Some(bytes) = p.prepare(free) {
                         // A copy in card memory the CPU maps with a mirror
@@ -9467,6 +9490,22 @@ static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// asked for more where it was made before.
 static ASKED_FIRST: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// The ranges `(start, end)` the steps of `runs` refresh of copies of view memory, which they guard
+/// ([`crate::shadow::Shadow::guarded_copy`]): what [`crate::watch::guard_ahead`] guards in one go.
+fn guarded_refreshes(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for list in runs {
+        for step in &list.deferred().copies {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.guarded_copy()
+            {
+                out.push((*at, *at + *len));
+            }
+        }
+    }
+    out
+}
+
 /// Counts into [`SPLIT`], or [`SEND_SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>, &'static [std::sync::atomic::AtomicU64; 16]);
 
@@ -9582,6 +9621,19 @@ fn split_line(frames: f64) {
             e[1] / 1e3
         );
     }
+    let scoped: Vec<f64> = SCOPED.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if copy_scoped() || scoped.iter().any(|&n| n > 0.0) {
+        tracing::info!(
+            "title writes of the steps per frame (VICTORY_COPY_SCOPED is {}): {:.0} forgot only the copies refreshed ahead that they \
+             touch (a forgetting of all of them not made), {:.0} copies kept, {:.0} forgotten; {:.0} forgot all of them (shown at too \
+             many places)",
+            if copy_scoped() { "on" } else { "off" },
+            scoped[0],
+            scoped[1],
+            scoped[3],
+            scoped[2],
+        );
+    }
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
          written, {:.0} askings refused); {:.0} questions about holes; view ranges: {:.0} answered by their \
@@ -9636,6 +9688,137 @@ fn split_line(frames: f64) {
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
     );
+    let fo: Vec<f64> = FOLD.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if view_fold() || fo[0] > 0.0 {
+        tracing::info!(
+            "refreshes folded into what the lists refreshed already per frame (VICTORY_VIEW_FOLD): {:.0} asked for, {:.0} steps \
+             made, {:.1} MB",
+            fo[0],
+            fo[1],
+            fo[2] / 1e6,
+        );
+    }
+}
+
+/// Whether a list's refreshes of a copy are folded into the ranges of it
+/// the list refreshed already since it last wrote title memory
+/// (`VICTORY_VIEW_FOLD=1`, or named in `VICTORY_AB`; off by default): a
+/// refresh inside them adds no step, one that reaches past them adds steps
+/// for the parts past them only (or, were that more than two, one for all
+/// of it). Before, only refreshes of the same copy, address and length were
+/// one step: views of one pool at many offsets, and the rests of one buffer
+/// from many addresses, were a step each, walked at the list's close and
+/// looked at on the submitting thread. Read at record time.
+///
+/// Ported from Vaximous/VIctory 29a43789c (GPL-3.0): there, 1.2-1.8 ms less
+/// a frame on the submitting thread.
+pub(crate) fn view_fold() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: OnceLock<Option<u32>> = OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_VIEW_FOLD")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_FOLD").is_some_and(|v| v == "1"))
+}
+
+/// Since the last line: [`view_fold`]'s refreshes asked for, the steps they
+/// made, those steps' bytes.
+static FOLD: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`view_fold`]: `[from, to)` put into `covered` (sorted ranges, apart and
+/// not touching); the parts of it not covered before go to `steps`, at
+/// most two (more: all of it, as one). The number of steps.
+fn fold_range(covered: &mut Vec<(usize, usize)>, from: usize, to: usize, steps: &mut [(usize, usize); 2]) -> usize {
+    if from >= to {
+        return 0;
+    }
+    // The first range that ends at or past `from` (touching counts), and
+    // the first that starts past `to`: those between meet `[from, to)`.
+    let first = covered.partition_point(|r| r.1 < from);
+    let last = covered.partition_point(|r| r.0 <= to);
+    if first < last && covered[first].0 <= from && to <= covered[first].1 {
+        return 0;
+    }
+    let mut n = 0;
+    let mut at = from;
+    let mut over = false;
+    for r in &covered[first..last] {
+        if r.0 > at {
+            if n == 2 {
+                over = true;
+                break;
+            }
+            steps[n] = (at, r.0.min(to));
+            n += 1;
+        }
+        at = at.max(r.1);
+    }
+    if !over && at < to {
+        if n == 2 {
+            over = true;
+        } else {
+            steps[n] = (at, to);
+            n += 1;
+        }
+    }
+    if over {
+        steps[0] = (from, to);
+        n = 1;
+    }
+    let joined = (
+        covered.get(first).filter(|_| first < last).map_or(from, |r| r.0.min(from)),
+        if first < last { covered[last - 1].1.max(to) } else { to },
+    );
+    covered.splice(first..last, [joined]);
+    n
+}
+
+#[cfg(test)]
+mod fold_tests {
+    use super::fold_range;
+
+    /// Random ranges folded one by one: the steps cover every byte not
+    /// covered before, at most two of them, and the covered ranges stay
+    /// sorted, apart and equal to the union of all ranges put in.
+    #[test]
+    fn folded_steps_cover_what_was_not_covered() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |m: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % m as u64) as usize
+        };
+        for _ in 0..200 {
+            let mut covered: Vec<(usize, usize)> = Vec::new();
+            let mut bytes = [false; 256];
+            for _ in 0..30 {
+                let from = next(240);
+                let to = from + 1 + next(40).min(255 - from);
+                let mut steps = [(0, 0); 2];
+                let n = fold_range(&mut covered, from, to, &mut steps);
+                assert!(n <= 2);
+                for (b, was) in bytes.iter().enumerate().take(to).skip(from) {
+                    if !*was {
+                        assert!(steps[..n].iter().any(|s| s.0 <= b && b < s.1), "byte {b} of {from}..{to} left out");
+                    }
+                }
+                for s in &steps[..n] {
+                    assert!(from <= s.0 && s.1 <= to && s.0 < s.1);
+                }
+                bytes[from..to].iter_mut().for_each(|b| *b = true);
+                for w in covered.windows(2) {
+                    assert!(w[0].1 < w[1].0, "{covered:?}");
+                }
+                for (b, &on) in bytes.iter().enumerate() {
+                    assert_eq!(covered.iter().any(|r| r.0 <= b && b < r.1), on, "byte {b}: {covered:?}");
+                }
+            }
+        }
+    }
 }
 
 /// Whether a submission's refreshes of host copies run on several threads,
@@ -9733,6 +9916,46 @@ thread_local! {
     /// each made them anew, grown from nothing (hash tables rehashed as
     /// they grew, about 2% of the submitting thread in profile-y-prof60).
     static SPARE_BATCH: std::cell::Cell<Option<Batch>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether a step that writes title memory at a known place (a title's buffer
+/// copy, a copy at its place in a list) forgets only the copies refreshed ahead
+/// of the steps whose range it may change, the bytes at its place and wherever
+/// else the title shows their pages (`VICTORY_COPY_SCOPED=1`; off by default;
+/// `VICTORY_AB` can name it). Only with the submission's one asking
+/// (`crate::watch::once`): what a later refresh would find otherwise is what
+/// that asking and the write's own note (`crate::watch::wrote`) say, and for
+/// the copies left alone they say nothing new.
+///
+/// Every such step forgot all of them ([`Batch::title_written`]): the
+/// refreshes behind it were gathered, asked about and flushed again, each
+/// flush a fork and join of the helper threads, for copies whose bytes it
+/// cannot have changed. A step that runs our code (`Step::Run`) writes where
+/// is not known, and still forgets all of them.
+/// Ported from ProjectLeonida/mandy 1d22590b9 (`LEONIDA_COPY_SCOPED`, GPL-3.0).
+fn copy_scoped() -> bool {
+    crate::asked_for!("VICTORY_COPY_SCOPED") && crate::watch::once()
+}
+
+/// Since the last frame-rate line, of steps that wrote title memory with
+/// copies refreshed ahead ([`copy_scoped`]): those that kept some (a forgetting
+/// of all of them not made), the copies kept, those that forgot all of them
+/// as the place was shown at too many others, and the copies forgotten.
+static SCOPED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The title memory a write of `[at, at + len)` may change, in order and
+/// joined: those bytes, and every 64 KiB page at another address that shows
+/// one of their pages; `None` if that is more than a few pages (then any).
+fn written_places(at: usize, len: usize) -> Option<Vec<(usize, usize)>> {
+    const MOST: usize = 256;
+    let end = at.checked_add(len)?;
+    let others = crate::inplace::shown_anywhere_else(at, end, MOST)?;
+    let mut places = Vec::with_capacity(1 + others.len());
+    join_ranges(
+        &mut places,
+        std::iter::once((at, end)).chain(others.into_iter().map(|page| (page, page.saturating_add(crate::watch::PAGE)))),
+    );
+    Some(places)
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -10083,6 +10306,40 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    /// [`Batch::title_written`] before a step that writes title memory
+    /// `[at, at + len)` and nothing else (a title's buffer copy, a copy at its
+    /// place): with [`copy_scoped`] only the copies refreshed ahead whose range
+    /// that write may change are refreshed again by the steps behind it.
+    fn title_written_at(&mut self, at: usize, len: usize) {
+        if !copy_scoped() {
+            self.title_written();
+            return;
+        }
+        self.flush();
+        self.textures.clear();
+        self.forget_ahead(written_places(at, len).as_deref());
+    }
+
+    /// The copies refreshed ahead whose range touches `places` (in order,
+    /// joined) are not any more; all of them if `places` is `None`.
+    fn forget_ahead(&mut self, places: Option<&[(usize, usize)]>) {
+        let Some(places) = places else {
+            if !self.ahead.is_empty() {
+                SCOPED[2].fetch_add(1, Ordering::Relaxed);
+            }
+            self.ahead.clear();
+            return;
+        };
+        if self.ahead.is_empty() {
+            return;
+        }
+        let before = self.ahead.len();
+        self.ahead.retain(|_, &mut (from, to)| !touches(places, from, to));
+        SCOPED[0].fetch_add(1, Ordering::Relaxed);
+        SCOPED[1].fetch_add(self.ahead.len() as u64, Ordering::Relaxed);
+        SCOPED[3].fetch_add((before - self.ahead.len()) as u64, Ordering::Relaxed);
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -13051,6 +13308,74 @@ mod refresh_tests {
                 }
             }
         });
+    }
+
+    /// `VICTORY_COPY_SCOPED`: a title write forgets the copies refreshed ahead
+    /// whose range it touches, and keeps the others; a refresh of a kept one is
+    /// not gathered again, one of a forgotten one is. Without a place known,
+    /// all are forgotten.
+    #[test]
+    fn a_scoped_title_write_keeps_the_copies_it_does_not_touch() {
+        let data = memory(4 * PAGE);
+        let region = title(4 * PAGE, false);
+        // SAFETY: inside the test's memory.
+        let copy = |i: usize| Shadow::unbacked((region + i * PAGE) as u64, unsafe { data.add(i * PAGE) }, PAGE as u64, false);
+        let (a, b, c) = (copy(0), copy(1), copy(2));
+        let key = |s: &Arc<Shadow>| Arc::as_ptr(s) as usize;
+        let mut batch = Batch::default();
+        batch.front = true;
+        for s in [&a, &b, &c] {
+            let start = s.span().0 as usize;
+            batch.ahead.insert(key(s), (start, start + PAGE));
+        }
+        // A write of 16 bytes in the middle of b's range.
+        let places = super::written_places(region + PAGE + 100, 16).expect("no views here");
+        batch.forget_ahead(Some(&places));
+        let mut kept: Vec<usize> = batch.ahead.keys().copied().collect();
+        kept.sort_unstable();
+        let mut want = vec![key(&a), key(&c)];
+        want.sort_unstable();
+        assert_eq!(kept, want);
+        // One that ends where a's range begins touches nothing.
+        batch.forget_ahead(Some(&[(region - 16, region)]));
+        assert_eq!(batch.ahead.len(), 2);
+        // Behind the write: a's refresh is known done, b's is gathered.
+        batch.add(&a, region + 10, 100);
+        batch.add(&b, region + PAGE + 10, 100);
+        assert_eq!(batch.refreshes.len(), 1);
+        assert!(Arc::ptr_eq(&batch.refreshes[0].0, &b));
+        batch.refreshes.clear();
+        batch.index.clear();
+        batch.forget_ahead(None);
+        assert!(batch.ahead.is_empty());
+    }
+
+    /// `VICTORY_COPY_SCOPED`: a page the title shows at two addresses, written
+    /// through one, forgets a copy refreshed ahead at the other.
+    #[test]
+    fn a_scoped_title_write_forgets_copies_of_its_pages_elsewhere() {
+        const LEN: usize = 2 * PAGE;
+        // SAFETY: a section of our own, shown twice.
+        let (one, two) = unsafe {
+            let section = CreateFileMappingW(-1isize as _, std::ptr::null(), PAGE_READWRITE, 0, LEN as u32, std::ptr::null());
+            let one = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            let two = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, LEN).Value as usize;
+            assert!(one != 0 && two != 0);
+            crate::title_memory_section(section as usize, LEN as u64, true);
+            for at in [one, two] {
+                crate::title_memory_remapped(at, LEN);
+                crate::title_memory_view(at, LEN, section as usize, 0);
+            }
+            (one, two)
+        };
+        let places = super::written_places(one + PAGE + 8, 8).expect("two views only");
+        assert!(super::touches(&places, two + PAGE, two + PAGE + 1), "the page at the other view");
+        assert!(!super::touches(&places, two, two + PAGE), "not the other page there");
+        let mut batch = Batch::default();
+        batch.ahead.insert(1, (two + PAGE + 4000, two + PAGE + 5000));
+        batch.ahead.insert(2, (two, two + 100));
+        batch.forget_ahead(Some(&places));
+        assert_eq!(batch.ahead.keys().copied().collect::<Vec<_>>(), [2]);
     }
 
     /// A copy in the card's memory, with the card's side and the sends to it

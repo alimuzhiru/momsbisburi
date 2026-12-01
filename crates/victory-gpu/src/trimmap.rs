@@ -190,6 +190,30 @@ pub(crate) fn start() {
     });
 }
 
+/// The driver's shader cache views out of the working set now, whatever
+/// `VICTORY_TRIM_MAPPED` says (`VICTORY_MEM_GOVERNOR_FREE_MB`, short of free
+/// RAM): the working-set bytes that took out. The views are looked for
+/// again at most every 30 s.
+pub(crate) fn trim_now() -> u64 {
+    static LIST: std::sync::Mutex<(u64, Vec<(usize, usize)>)> = std::sync::Mutex::new((0, Vec::new()));
+    let mut list = LIST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = crate::host::now_ms();
+    if list.0 == 0 || now >= list.0 + 30_000 {
+        list.1 = candidates().into_iter().map(|(base, len, _)| (base, len)).collect();
+        list.0 = now.max(1);
+    }
+    let before = working_set();
+    for &(base, len) in &list.1 {
+        // SAFETY: as in [`start`]'s thread.
+        unsafe { VirtualUnlock(base as *const _, len) };
+    }
+    let took = before.saturating_sub(working_set());
+    STATS[0].fetch_add(1, Relaxed);
+    STATS[1].fetch_add(took, Relaxed);
+    STATS[2].store(took, Relaxed);
+    took
+}
+
 /// What the trimming did so far, for the log.
 fn line() -> String {
     format!(

@@ -2012,7 +2012,7 @@ pub(crate) fn targets_room_kept() -> u64 {
             .unwrap_or(20_000)
     });
     // Every host texture's bytes less those of the copies the title fills.
-    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    let targets = targets_held();
     // The targets' bytes at their last change of 64 MiB or more, and when
     // they last grew by that much.
     static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2021,7 +2021,79 @@ pub(crate) fn targets_room_kept() -> u64 {
     let (last, since) = targets_seen(last, since, targets, now);
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
-    targets_kept(most, targets, now.saturating_sub(since), settle)
+    let kept = targets_kept(most, targets, now.saturating_sub(since), settle);
+    if !targets_by_peak() {
+        return kept;
+    }
+    // Once they settled the first time (the rule above gave up the room),
+    // what they held at their most less what they hold now.
+    if kept == 0 && settle > 0 {
+        SETTLED.store(true, Relaxed);
+    }
+    targets_kept_by_peak(most, targets, targets_peak(), SETTLED.load(Relaxed))
+}
+
+/// The world's render targets settled once ([`targets_room_kept`]).
+#[cfg(windows)]
+static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_TARGETS_BY_PEAK=1` (off by default): once the world's render
+/// targets have settled the first time, the room the texture queue keeps
+/// for them ([`targets_room_kept`]) is what they held at their most less
+/// what they hold now, instead of nothing (or `VICTORY_CARD_ROOM_FOR_TARGETS_MB`
+/// less what they hold, for 20 s after each growth of 64 MiB).
+///
+/// The flat reserve is a guess made before the world (3,072 MB; 1,536 on
+/// Series S): at 1440p the targets level off at 2.1-2.9 GB, on Series S at
+/// 1.3 GB, so after a scene that let targets go the next one's burst either
+/// finds the room given up (the card filled with textures, the targets made
+/// past the budget) or a reserve larger than any scene needs. What they held
+/// at their most is what they need again; the room is kept for that alone,
+/// and comes back as they are let go. Before they first settle the flat
+/// reserve stands (the first world frame's burst is the largest).
+///
+/// The idea of sizing a reserve by what was seen rather than by a guess is
+/// Project Mandy's (GPL-3.0): its room for card copies of title buffers is
+/// "not more than such copies came to in any session" (`card_room_kept`).
+#[cfg(windows)]
+pub(crate) fn targets_by_peak() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_TARGETS_BY_PEAK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("room for render targets by the most they held, once settled (VICTORY_TARGETS_BY_PEAK)");
+        }
+        on
+    })
+}
+
+/// [`targets_by_peak`]'s room: `most` less what the targets hold (`targets`)
+/// until they `settled` once, then their `peak` less what they hold, never
+/// more than `most`.
+#[cfg(any(windows, test))]
+fn targets_kept_by_peak(most: u64, targets: u64, peak: u64, settled: bool) -> u64 {
+    if settled { peak.saturating_sub(targets).min(most) } else { most.saturating_sub(targets) }
+}
+
+/// The bytes the render targets and other host copies the host itself
+/// writes hold now: every host texture's bytes less those of the copies the
+/// title fills (what [`targets_room_kept`] weighs).
+#[cfg(windows)]
+pub(crate) fn targets_held() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    let held = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    TARGETS_PEAK.fetch_max(held, Relaxed);
+    held
+}
+
+/// The most [`targets_held`] was seen to hold, since the start.
+#[cfg(windows)]
+static TARGETS_PEAK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most the render targets were seen to hold ([`targets_held`]).
+#[cfg(windows)]
+pub(crate) fn targets_peak() -> u64 {
+    TARGETS_PEAK.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2503,6 +2575,9 @@ pub(crate) fn let_go_idle() {
     drop(all);
     if compact_on() {
         compact(memory);
+    }
+    if defrag_mb() > 0 {
+        defrag(memory);
     }
     if idle_blocks_low() > 0 {
         demote_idle(memory);
@@ -3621,7 +3696,10 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 
 /// Texture `this`'s console layout (one plane), where it lies in title
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
-/// a buffer or a texture with planes.
+/// a buffer or a texture with planes. An `R32_FLOAT` texture at a 64 KiB
+/// boundary in `SW_64KB_R_X` (the ocean's height map) is addressed with the
+/// console's pipes and packers
+/// ([`victory_formats::texture::Layout::configure_render_xor`]).
 #[cfg(windows)]
 pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Layout, usize, usize)> {
     if this.is_null() {
@@ -3632,10 +3710,18 @@ pub(crate) fn title_texture(this: This) -> Option<(victory_formats::texture::Lay
         return None;
     }
     let t = texture_layout(&r.desc)?;
-    let [plane] = &t.planes[..] else {
-        return None;
-    };
-    Some((plane.layout.clone(), r.data() as usize, t.size as usize))
+    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let at = r.data() as usize;
+    const R32_FLOAT: u32 = 41;
+    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+        use victory_formats::texture::RenderPipeConfig;
+        let pipes = match crate::console::current() {
+            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
+            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
+        };
+        plane.layout.configure_render_xor(pipes);
+    }
+    Some((plane.layout, at, t.size as usize))
 }
 
 /// The bytes of title memory a texture with the resource description
@@ -4124,6 +4210,26 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_ocean_height_map_layout_is_addressed_at_a_64_kib_boundary() {
+        // SW_4KB_S always; SW_64KB_R_X only at a 64 KiB boundary; SW_64KB_S_X
+        // not (no XOR mode but that one has addresses yet).
+        for (swizzle, bias, addressable) in [(0x105, 0, true), (0x11b, 0, true),
+            (0x11b, 256, false), (0x119, 0, false)] {
+            let desc = ResourceDesc { layout: swizzle, flags: 4, ..texture(256, 256, 41, 1) };
+            let bytes = footprint(&desc).unwrap().size as usize;
+            let memory = vec![0u8; bytes + 65536 + bias];
+            let at = (memory.as_ptr() as usize).next_multiple_of(65536) + bias;
+            let mut r = std::ptr::null();
+            assert_eq!(create_at_address(std::ptr::null(), at as u64, &desc, 0,
+                std::ptr::null(), &PAGEABLE_IIDS[0], &mut r), object::S_OK);
+            let destination = title_texture(r).map(|(layout, base, extent)| (layout.addressable(), base, extent));
+            assert_eq!(destination, Some((addressable, at, bytes)), "layout {swizzle:#x}, {bias} bytes off");
+            assert_eq!(resource_release(r), 0);
         }
     }
 
@@ -5398,6 +5504,53 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(targets_kept(most, 1325 * MIB, 600_000, 20_000), 1747 * MIB);
     }
 
+    /// `VICTORY_TEXTURE_DEFRAG`: off unless asked; blocks under a quarter
+    /// used whose every texture can move, least held first, while the
+    /// others' holes take them twice over.
+    #[test]
+    fn defrag_picks_thin_blocks_that_fit_elsewhere() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(parse_defrag(None), 0);
+        assert_eq!(parse_defrag(Some("0")), 0);
+        assert_eq!(parse_defrag(Some("1")), 32);
+        assert_eq!(parse_defrag(Some(" 64 ")), 64);
+        assert_eq!(parse_defrag(Some("9999")), 512);
+        let size = 64 * MIB;
+        // (index, held, can move, free now, longest free range)
+        let blocks = [
+            (0, 60 * MIB, 60 * MIB, 4 * MIB, 4 * MIB),
+            (1, 10 * MIB, 10 * MIB, 54 * MIB, 40 * MIB),
+            (2, 4 * MIB, 4 * MIB, 60 * MIB, 50 * MIB),
+            (3, 8 * MIB, 6 * MIB, 56 * MIB, 30 * MIB),
+            (4, 40 * MIB, 40 * MIB, 24 * MIB, 20 * MIB),
+        ];
+        let largest: std::collections::HashMap<usize, u64> = [(1, 2 * MIB), (2, MIB), (3, MIB)].into_iter().collect();
+        // Least held first; 3 never (a texture in it cannot move), 4 is
+        // over a quarter used.
+        assert_eq!(defrag_pick(&blocks, &largest, size, 32 * MIB), vec![2, 1]);
+        // The budget stops it.
+        assert_eq!(defrag_pick(&blocks, &largest, size, 8 * MIB), vec![2]);
+        // A piece longer than any other block's free range: not that block.
+        let big: std::collections::HashMap<usize, u64> = [(1, 2 * MIB), (2, 51 * MIB)].into_iter().collect();
+        assert_eq!(defrag_pick(&blocks, &big, size, 32 * MIB), vec![1]);
+    }
+
+    /// `VICTORY_TARGETS_BY_PEAK`: the flat room until the targets settle,
+    /// then room up to the most they held.
+    #[test]
+    fn room_for_targets_by_their_peak() {
+        const MIB: u64 = 1 << 20;
+        let most = 3072 * MIB;
+        // Before they settle: as the flat rule.
+        assert_eq!(targets_kept_by_peak(most, 652 * MIB, 2432 * MIB, false), 2420 * MIB);
+        // Settled at their peak: nothing kept.
+        assert_eq!(targets_kept_by_peak(most, 2432 * MIB, 2432 * MIB, true), 0);
+        // A scene let 1 GB of them go: that much is kept for the next.
+        assert_eq!(targets_kept_by_peak(most, 1432 * MIB, 2432 * MIB, true), 1000 * MIB);
+        // Never more than the flat reserve.
+        assert_eq!(targets_kept_by_peak(1536 * MIB, 0, 2432 * MIB, true), 1536 * MIB);
+    }
+
     /// A placed texture viewed from a later level has a host copy of that
     /// and the smaller levels; a view from an earlier one gets another.
     #[cfg(windows)]
@@ -5653,6 +5806,232 @@ fn compact(memory: Option<[u64; 4]>) {
     COMPACTED[1].fetch_add(picked.len() as u64, Relaxed);
     COMPACTED[2].fetch_add(went, Relaxed);
     COMPACTED[3].fetch_add(bytes, Relaxed);
+}
+
+/// `VICTORY_TEXTURE_DEFRAG=<MB>` (unset or 0: off; `1`: 32): texture blocks
+/// mostly empty give their textures to the holes of the others and go, at
+/// most that many MB of textures a second.
+///
+/// A block (64 MiB) goes back only when no texture lies in it. The sweep
+/// and the compaction (`VICTORY_POOL_COMPACT`) let go of textures nothing
+/// holds; but most textures stay in some descriptor slot for minutes, so
+/// in play 1.1 to 2.2 GB stood free in holes inside blocks while the card
+/// was at its budget, and new textures that did not fit a hole waited or
+/// streamed in late (run vram3: the holes are small ranges among
+/// long-lived slot-held textures; packing new textures alone did not empty
+/// blocks).
+///
+/// With the switch, once a second while the holes are more than 512 MB and
+/// an eighth of the blocks, and the card is within a tenth of its budget of
+/// the texture queue's line: the blocks under a quarter used whose every
+/// texture can move are drained (no new piece is cut from them for 20 s),
+/// least held first, as long as their textures fit the free bytes of the
+/// other blocks twice over and their largest fits another block's longest
+/// free range. Each of their textures gets a new host copy the way a
+/// texture shown from another level does (`want_level`): the old copy
+/// leaves the texture; the slots that show it go on showing it (they hold
+/// it); the texture pass makes its slots due a second later
+/// (`crate::descriptor::host::levels_waiting`), which makes the new copy
+/// (in another block) and uploads it from title memory; once that upload
+/// has run the slots show the new copy and let the old one go, and the
+/// block empties and goes.
+///
+/// A texture moves only when it is a placed texture the title fills, with
+/// no twin, made more than a second ago, filled (its upload has run), not
+/// being uploaded or brought up to date now (its staging buffer, if any, was
+/// copied and is clean), not taking the place of another copy already, not
+/// on its way through the first-upload queue, and not of the host's own
+/// writing; and only while the texture queue has room (the new copy needs
+/// it for a moment). Nothing is copied on the card: the new copy is filled
+/// from title memory as any texture is.
+#[cfg(windows)]
+fn defrag_mb() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let mb = parse_defrag(std::env::var("VICTORY_TEXTURE_DEFRAG").ok().as_deref());
+        if mb > 0 {
+            tracing::info!(mb_a_second = mb, "texture blocks mostly empty give their textures to the others' holes and go (VICTORY_TEXTURE_DEFRAG)");
+        }
+        mb
+    })
+}
+
+/// `VICTORY_TEXTURE_DEFRAG`'s MB a second: `1` 32, `n` n (at most 512), else 0.
+#[cfg(any(windows, test))]
+fn parse_defrag(value: Option<&str>) -> u64 {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        Some(1) => 32,
+        Some(n) => n.min(512),
+        None => 0,
+    }
+}
+
+/// Since the start: defragmentation passes that moved something, blocks
+/// drained, textures moved and their bytes ([`defrag`]).
+#[cfg(windows)]
+pub(crate) static DEFRAGGED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The blocks [`defrag`] drains, of `blocks` ((index, bytes held, bytes
+/// that can move, free bytes now, longest free range)): those held under a
+/// quarter of `block_size` whose every byte can move, least held first,
+/// while what they hold stays within `budget` bytes, fits the free bytes of
+/// the blocks not drained twice over, and the largest piece of each
+/// (`largest`, by index) fits the longest free range of another.
+#[cfg(any(windows, test))]
+fn defrag_pick(
+    blocks: &[(usize, u64, u64, u64, u64)],
+    largest: &std::collections::HashMap<usize, u64>,
+    block_size: u64,
+    budget: u64,
+) -> Vec<usize> {
+    let mut can: Vec<(u64, usize)> = blocks
+        .iter()
+        .filter(|&&(_, all, go, _, _)| all > 0 && go == all && all <= block_size / 4)
+        .map(|&(i, all, ..)| (all, i))
+        .collect();
+    can.sort_unstable();
+    let mut picked: Vec<usize> = Vec::new();
+    let mut moving = 0u64;
+    for (all, i) in can {
+        if moving + all > budget {
+            break;
+        }
+        let others = || blocks.iter().filter(|b| b.0 != i && !picked.contains(&b.0));
+        let free: u64 = others().map(|b| b.3).sum();
+        let longest = others().map(|b| b.4).max().unwrap_or(0);
+        if free < 2 * (moving + all) || largest.get(&i).copied().unwrap_or(0) > longest {
+            continue;
+        }
+        moving += all;
+        picked.push(i);
+    }
+    picked
+}
+
+/// [`defrag_mb`]'s work, at most once a second, before a submission.
+#[cfg(windows)]
+fn defrag(memory: Option<[u64; 4]>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    const DRAIN_MS: u64 = 20_000;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now < last + 1000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return;
+    };
+    let block_size = crate::pool::block_size();
+    let pool = crate::pool::block_bytes();
+    let holes = crate::pool::texture_room();
+    // Holes worth it, the card near the line where they matter, and room
+    // for the new copies.
+    if pool == 0
+        || holes < (512 << 20).max(pool / 8)
+        || used + budget / 10 < room_line(budget)
+        || !held_only()
+        || !room_lately()
+    {
+        return;
+    }
+    // (The pool's lock first and alone, as in `compact`.)
+    let detail = crate::pool::blocks_longest();
+    // Each block's pieces: all, and those that can move; its largest; the
+    // textures that can move.
+    let mut held: std::collections::HashMap<usize, (u64, u64)> = std::collections::HashMap::new();
+    let mut largest: std::collections::HashMap<usize, u64> = std::collections::HashMap::new();
+    let mut candidates: Vec<(usize, usize)> = Vec::new();
+    let all = textures();
+    for &at in all.iter() {
+        // SAFETY: as in `let_go_idle`.
+        let r = unsafe { &*(at as *const Resource) };
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, twin)) = made.as_ref() else {
+            continue;
+        };
+        let Some((block, len)) = crate::pool::piece_of(&host.texture) else {
+            continue;
+        };
+        let entry = held.entry(block).or_default();
+        entry.0 += len;
+        let most = largest.entry(block).or_default();
+        *most = (*most).max(len);
+        let movable = r.host.placed.load(Relaxed)
+            && host.filled
+            && fills(&r.desc)
+            && twin.is_none()
+            && host.tiled.is_none()
+            && !host.grown.load(Relaxed)
+            && host.ahead.load(Relaxed) != crate::texture::ahead::PENDING
+            && crate::texture::title_written(&host.texture)
+            && host.holds.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            && !crate::pool::fresh(&host.texture)
+            && !crate::texture::host_wrote(at)
+            && crate::texture::upload_settled(at as This);
+        if movable {
+            entry.1 += len;
+            candidates.push((block, at));
+        }
+    }
+    let blocks: Vec<(usize, u64, u64, u64, u64)> = detail
+        .iter()
+        .filter(|&&(_, _, _, draining)| !draining)
+        .map(|&(i, free, longest, _)| {
+            let (all, go) = held.get(&i).copied().unwrap_or((0, 0));
+            (i, all, go, free, longest)
+        })
+        .collect();
+    let picked = defrag_pick(&blocks, &largest, block_size, defrag_mb() << 20);
+    if picked.is_empty() {
+        return;
+    }
+    crate::pool::drain(&picked, DRAIN_MS);
+    let picked: std::collections::HashSet<usize> = picked.into_iter().collect();
+    let (mut moved, mut bytes) = (0u64, 0u64);
+    for (block, at) in candidates {
+        if !picked.contains(&block) {
+            continue;
+        }
+        // SAFETY: as in `let_go_idle` (the table's lock is held).
+        let r = unsafe { &*(at as *const Resource) };
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        // Looked at again under the lock: still not being uploaded.
+        let still = made.as_ref().is_some_and(|(host, _)| {
+            !host.grown.load(Relaxed) && crate::texture::upload_settled(at as This)
+        });
+        if !still {
+            continue;
+        }
+        // As `want_level` does: the slots that show the old copy go on
+        // showing it until the new one has been uploaded.
+        crate::texture::unstage(at as This);
+        r.host.grown.store(true, Relaxed);
+        if let Some(old) = made.take() {
+            bytes += old.0.bytes;
+            moved += 1;
+            REPLACED.lock().unwrap_or_else(|e| e.into_inner()).push((crate::host::moment(), old));
+        }
+        drop(made);
+        crate::descriptor::host::levels_waiting(r.data() as u64);
+    }
+    drop(all);
+    DEFRAGGED[0].fetch_add(1, Relaxed);
+    DEFRAGGED[1].fetch_add(picked.len() as u64, Relaxed);
+    DEFRAGGED[2].fetch_add(moved, Relaxed);
+    DEFRAGGED[3].fetch_add(bytes, Relaxed);
+    tracing::info!(
+        blocks = picked.len(),
+        textures = moved,
+        mb = bytes >> 20,
+        holes_mb = holes >> 20,
+        blocks_mb = pool >> 20,
+        in_use_mb = used >> 20,
+        budget_mb = budget >> 20,
+        blocks_gone_in_all = crate::pool::drained(),
+        moved_in_all_mb = DEFRAGGED[3].load(Relaxed) >> 20,
+        "texture blocks under a quarter used drained, their textures made again in the other blocks' holes (VICTORY_TEXTURE_DEFRAG)"
+    );
 }
 
 /// `VICTORY_IDLE_BLOCKS_LOW=<s>` (0, the default: off): texture blocks

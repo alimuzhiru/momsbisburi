@@ -29,6 +29,30 @@
 //! does not go back and forth), the level falls one step every 10 s. When
 //! even level 3 leaves less than half the headroom, a warning says so once
 //! every 10 s; nothing is ever refused or stopped by the governor.
+//!
+//! `VICTORY_MEM_GOVERNOR_FREE_MB=<n>` (unset or 0: off; works with or
+//! without `VICTORY_MEM_GOVERNOR`): also while the PC's free physical
+//! memory is under `n` MB, whatever the commit says. In a 41-minute play
+//! session (2026-11-30 15:09, Series S, ray tracing for part of it) the
+//! commit never came near its limit, so the governor never acted, while
+//! free RAM fell to 2.8 GB and lower. One step more each second while
+//! still short, the cheapest first, each logged with what it freed:
+//!
+//! 1. buffers kept to be used again (`VICTORY_RECYCLE`) and spare scratch
+//!    chunks; the display driver's shader cache file views out of the
+//!    working set (as `VICTORY_TRIM_MAPPED` does on its own period);
+//! 2. mirror pages untouched for 3 s packed, four times as fast, for 10 s
+//!    (`VICTORY_MIRROR_PACK`, when its packer runs);
+//! 3. our pipeline library's mapped file pages out of the working set (the
+//!    built shaders, read again from the file cache when a new pipeline
+//!    loads);
+//! 4. the process heap's free pages back (`HeapCompact`, every 10 s at
+//!    most).
+//!
+//! Nothing is made again at once by these (unlike the idle host lists and
+//! preludes of level 1, left alone here): file pages go to the standby
+//! list, packed pages unpack on their next use (~50 us). Back above `n`
+//! plus 512 MB the step falls one every 5 s.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -173,9 +197,15 @@ fn compact_heap() {
 /// Once a second, from the host's sweep.
 pub(crate) fn tick() {
     if !on() {
+        if free_floor() > 0
+            && let Some((_, _, _, phys)) = commit()
+        {
+            free_tick(phys);
+        }
         return;
     }
     let Some((limit, avail, own, phys)) = commit() else { return };
+    free_tick(phys);
     let room = headroom();
     // Before Windows pages hard: physical memory free under
     // `VICTORY_MEM_RAM_FLOOR_GB` (1) is short too.
@@ -282,20 +312,243 @@ pub(crate) fn tick() {
     }
 }
 
+/// `VICTORY_MEM_GOVERNOR_FREE_MB`: the free physical memory under which the
+/// free-RAM steps act, in bytes; 0 off.
+fn free_floor() -> u64 {
+    static F: OnceLock<u64> = OnceLock::new();
+    *F.get_or_init(|| {
+        let mb = parse_mb(std::env::var("VICTORY_MEM_GOVERNOR_FREE_MB").ok().as_deref());
+        if mb > 0 {
+            tracing::info!(free_mb = mb, "memory governor: also acts while free RAM is under so many MB (VICTORY_MEM_GOVERNOR_FREE_MB)");
+        }
+        mb << 20
+    })
+}
+
+/// A count of MB from the environment; 0 when unset or unreadable.
+fn parse_mb(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+/// The free-RAM step a second look takes, from the step in force `was`:
+/// one up while `free` is under `floor` (to 4 at most), one down every 5 s
+/// (`since_ms` since it last changed) once `free` is 512 MB over it.
+fn next_free_step(was: u64, free: u64, floor: u64, since_ms: u64) -> u64 {
+    if free < floor {
+        (was + 1).min(4)
+    } else if was > 0 && free > floor + (512 << 20) && since_ms >= 5_000 {
+        was - 1
+    } else {
+        was
+    }
+}
+
+/// The free-RAM steps' state.
+struct Free {
+    /// The step in force and when it last changed (ms).
+    step: u64,
+    changed: u64,
+    /// When the heap and the library were last trimmed, and the last line
+    /// was given (ms).
+    heap: u64,
+    library: u64,
+    logged: u64,
+    /// Since the last line: recycled, scratch, driver mappings, library.
+    since: [u64; 4],
+    /// The mirrors' bytes when the packer was first hurried this shortage.
+    mirrors_at: Option<u64>,
+    acts: u64,
+}
+static FREE: Mutex<Free> =
+    Mutex::new(Free { step: 0, changed: 0, heap: 0, library: 0, logged: 0, since: [0; 4], mirrors_at: None, acts: 0 });
+/// What the free-RAM steps freed by their own count since the start: bytes.
+static FREED: AtomicU64 = AtomicU64::new(0);
+
+/// What the free-RAM steps freed since the start, in bytes (working set
+/// and commit alike), for the memory line and the overlay.
+pub(crate) fn freed() -> u64 {
+    FREED.load(Ordering::Relaxed)
+}
+
+/// The free-RAM steps (`VICTORY_MEM_GOVERNOR_FREE_MB`), once a second with
+/// the free physical memory `phys`.
+fn free_tick(phys: u64) {
+    let floor = free_floor();
+    if floor == 0 {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let mut f = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    let was = f.step;
+    let step = next_free_step(was, phys, floor, now.saturating_sub(f.changed));
+    if step != was {
+        f.step = step;
+        f.changed = now;
+        tracing::info!(
+            step,
+            was,
+            free_ram_mb = phys >> 20,
+            floor_mb = floor >> 20,
+            "memory governor: free-RAM step {} (VICTORY_MEM_GOVERNOR_FREE_MB)",
+            if step > was { "up" } else { "down" }
+        );
+    }
+    if step == 0 || phys >= floor {
+        // Clear: the mirrors' count starts again at the next shortage.
+        f.mirrors_at = None;
+        return;
+    }
+    // 1: what is kept only to save work, and the driver's file views.
+    let recycled = crate::host::recycle_trim();
+    let scratch = crate::host::trim_spare_chunks_bytes();
+    let mapped = crate::trimmap::trim_now();
+    // 2: the mirrors' pages, packed sooner and faster for 10 s.
+    if step >= 2 && crate::mirrorpack::hurry(10_000) && f.mirrors_at.is_none() {
+        f.mirrors_at = Some(crate::mirrorpack::held_bytes());
+    }
+    // 3: the pipeline library's file pages, every 10 s at most.
+    let mut library = 0;
+    if step >= 3 && now >= f.library + 10_000 {
+        f.library = now;
+        library = crate::pipeline::trim_library_now();
+    }
+    // 4: the heap's free pages, every 10 s at most.
+    let mut heap = false;
+    if step >= 4 && now >= f.heap + 10_000 {
+        f.heap = now;
+        compact_heap();
+        heap = true;
+    }
+    for (i, b) in [recycled, scratch, mapped, library].into_iter().enumerate() {
+        f.since[i] += b;
+    }
+    FREED.fetch_add(recycled + scratch + mapped + library, Ordering::Relaxed);
+    f.acts += 1;
+    // The first act at once, then a line every 5 s at most with the sums.
+    if f.acts == 1 || now >= f.logged + 5_000 || heap {
+        f.logged = now;
+        let since = std::mem::take(&mut f.since);
+        let mirrors = crate::mirrorpack::held_bytes();
+        let packed = f.mirrors_at.map_or(0, |at| at.saturating_sub(mirrors));
+        tracing::info!(
+            step,
+            free_ram_mb = phys >> 20,
+            floor_mb = floor >> 20,
+            recycled_mb = since[0] >> 20,
+            scratch_mb = since[1] >> 20,
+            driver_mappings_out_mb = since[2] >> 20,
+            pipeline_library_out_mb = since[3] >> 20,
+            mirrors_mb = mirrors >> 20,
+            mirrors_packed_mb = packed >> 20,
+            heap_compacted = heap,
+            freed_in_all_mb = FREED.load(Ordering::Relaxed) >> 20,
+            "memory governor: free RAM under its floor (VICTORY_MEM_GOVERNOR_FREE_MB), trimmed: step 1 recycled buffers, scratch, \
+             driver shader cache views; 2 mirror pages packed sooner; 3 pipeline library pages; 4 heap"
+        );
+    }
+}
+
+/// What the process's commit fell by while a level was in force, in bytes
+/// (the overlay's "trimmed"), for the memory line.
+pub(crate) fn commit_fell() -> u64 {
+    TRIMMED[2].load(Ordering::Relaxed)
+}
+
 /// The stats overlay's "Mem / budget" row while the governor is on: the
 /// process's commit against what it may use, what the levels trimmed, and
 /// the level in force.
+///
+/// Then, compactly: what the free-RAM steps freed (`VICTORY_MEM_GOVERNOR_FREE_MB`,
+/// with the step in force) and the texture blocks' holes on the card at
+/// the last memory line (`crate::memline`), e.g.
+/// "21.9 / 40.2 GB, trimmed 0.0 · freed 0.4 (S2) · holes 1.3".
 pub(crate) fn overlay_text() -> Option<String> {
-    if !on() {
+    let free_on = free_floor() > 0;
+    if !on() && !free_on {
         return None;
     }
     let gb = |b: u64| b as f64 / GIB as f64;
     let level = LEVEL.load(Ordering::Relaxed);
-    Some(format!(
-        "{:.1} / {:.1} GB, trimmed {:.1}{}",
-        gb(SEEN[0].load(Ordering::Relaxed)),
-        gb(SEEN[1].load(Ordering::Relaxed)),
-        gb(TRIMMED[2].load(Ordering::Relaxed)),
-        if level > 0 { format!(" (L{level})") } else { String::new() }
-    ))
+    let mut text = if on() {
+        format!(
+            "{:.1} / {:.1} GB, trimmed {:.1}{}",
+            gb(SEEN[0].load(Ordering::Relaxed)),
+            gb(SEEN[1].load(Ordering::Relaxed)),
+            gb(TRIMMED[2].load(Ordering::Relaxed)),
+            if level > 0 { format!(" (L{level})") } else { String::new() }
+        )
+    } else {
+        String::new()
+    };
+    let step = FREE.lock().unwrap_or_else(|e| e.into_inner()).step;
+    overlay_tail(&mut text, free_on.then_some((freed(), step)), crate::memline::holes());
+    Some(text)
+}
+
+/// [`overlay_text`]'s compact tail: " · freed X (Sn)" when the free-RAM
+/// steps are on (`free`: bytes freed, the step in force), " · holes Y" when
+/// the texture blocks have holes (bytes), in GB.
+fn overlay_tail(text: &mut String, free: Option<(u64, u64)>, holes: u64) {
+    use std::fmt::Write;
+    let gb = |b: u64| b as f64 / GIB as f64;
+    let sep = |text: &mut String| {
+        if !text.is_empty() {
+            text.push_str(" \u{b7} ");
+        }
+    };
+    if let Some((freed, step)) = free {
+        sep(text);
+        let _ = write!(text, "freed {:.1}", gb(freed));
+        if step > 0 {
+            let _ = write!(text, " (S{step})");
+        }
+    }
+    if holes > 0 {
+        sep(text);
+        let _ = write!(text, "holes {:.1}", gb(holes));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn overlay_tail_is_compact() {
+        let mut t = String::from("21.9 / 40.2 GB, trimmed 0.0");
+        overlay_tail(&mut t, Some((410 * MB, 2)), 1300 * MB);
+        assert_eq!(t, "21.9 / 40.2 GB, trimmed 0.0 \u{b7} freed 0.4 (S2) \u{b7} holes 1.3");
+        let mut t = String::new();
+        overlay_tail(&mut t, Some((0, 0)), 0);
+        assert_eq!(t, "freed 0.0");
+        let mut t = String::from("x");
+        overlay_tail(&mut t, None, 0);
+        assert_eq!(t, "x");
+    }
+
+    #[test]
+    fn free_floor_is_off_unless_set() {
+        assert_eq!(parse_mb(None), 0);
+        assert_eq!(parse_mb(Some("")), 0);
+        assert_eq!(parse_mb(Some("x")), 0);
+        assert_eq!(parse_mb(Some(" 3072 ")), 3072);
+    }
+
+    #[test]
+    fn free_steps_climb_while_short_and_fall_slowly() {
+        let floor = 3072 * MB;
+        // Short: one step a look, to 4.
+        assert_eq!(next_free_step(0, 2000 * MB, floor, 0), 1);
+        assert_eq!(next_free_step(3, 2000 * MB, floor, 0), 4);
+        assert_eq!(next_free_step(4, 2000 * MB, floor, 0), 4);
+        // Just over the floor: held (no back and forth).
+        assert_eq!(next_free_step(2, 3200 * MB, floor, 60_000), 2);
+        // 512 MB clear, but not 5 s since the last change: held.
+        assert_eq!(next_free_step(2, 4000 * MB, floor, 1_000), 2);
+        // Clear for 5 s: one down.
+        assert_eq!(next_free_step(2, 4000 * MB, floor, 5_000), 1);
+        assert_eq!(next_free_step(0, 4000 * MB, floor, 5_000), 0);
+    }
 }

@@ -352,8 +352,12 @@ fn packer() {
     loop {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let cold = if crate::governor::level() >= 1 { cold.min(5) } else { cold };
+        // Short of free RAM (`VICTORY_MEM_GOVERNOR_FREE_MB`): pages untouched
+        // for 3 s go, at four times the pace, while [`hurry`] holds.
+        let hurried = crate::host::now_ms() < HURRY.load(Relaxed);
+        let cold = if hurried { cold.min(3) } else { cold };
         let before = now_s().saturating_sub(cold);
-        let mut budget = (budget_mbs() << 20) / 4;
+        let mut budget = (budget_mbs() << 20) / 4 * if hurried { 4 } else { 1 };
         let all: Vec<Arc<Paged>> = ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
         if from.0 >= all.len() {
             from = (0, 0);
@@ -397,6 +401,20 @@ fn packer() {
             );
         }
     }
+}
+
+/// Until when (`crate::host::now_ms`) the packer hurries ([`hurry`]).
+static HURRY: AtomicU64 = AtomicU64::new(0);
+
+/// For the next `ms`: pages untouched for 3 s are packed, at four times
+/// `VICTORY_MIRROR_PACK_MBS` (`VICTORY_MEM_GOVERNOR_FREE_MB`). Whether a
+/// packer runs (`VICTORY_MIRROR_PACK`).
+pub(crate) fn hurry(ms: u64) -> bool {
+    if cold_s().is_none() {
+        return false;
+    }
+    HURRY.fetch_max(crate::host::now_ms() + ms, Relaxed);
+    true
 }
 
 /// Bytes of the PC's memory the mirrors by pages hold: plain pages and

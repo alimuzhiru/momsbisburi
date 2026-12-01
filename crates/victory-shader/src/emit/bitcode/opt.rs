@@ -21,11 +21,15 @@
 //!   condition was made of (both terms of an `and` that held, the opposite
 //!   comparison). The lowering branches on a lane's condition and then
 //!   guards each instruction behind the branch with the same condition.
-//! - [`LOADS`]: within a block, a read of the same place as an earlier read
-//!   gives that one's result while no store, atomic, barrier or other call
-//!   with an effect stands between them (another thread's unsynchronised
-//!   store may fall between any two reads or before both: the title's code
-//!   cannot tell which).
+//! - [`LOADS`]: a read of the same place as an earlier read gives that
+//!   one's result while no store, atomic, barrier or other call with an
+//!   effect can stand between them (another thread's unsynchronised store
+//!   may fall between any two reads or before both: the title's code cannot
+//!   tell which). Within a block, and (`VICTORY_LOADS_ACROSS_BLOCKS=1`, off)
+//!   from a dominating block when no path from its immediate dominator
+//!   writes and the block heads no loop (a loop polling memory another
+//!   group writes reads it again each time round); wave and quad operations
+//!   stay block-local, as the lanes that run can change across branches.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -188,6 +192,25 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
             idx.iter_mut().for_each(|i| *i = f(*i));
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`loads_across_blocks`], for its thread only.
+    pub(super) static TEST_LOADS_ACROSS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`LOADS`] reuses a read of a dominating block (off: it smeared faces in the opening cutscene; `VICTORY_LOADS_ACROSS_BLOCKS=1` turns it on;
+/// within a block only, as before): when no path from the block's immediate dominator writes and
+/// the block heads no loop. After ProjectLeonida/mandy 87d528fe9 and bb68c6e19 (GPL-3.0); the
+/// loop-header rule is ours. Part of the shader cache key.
+fn loads_across_blocks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LOADS_ACROSS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOADS_ACROSS_BLOCKS").is_some_and(|v| v == "1"))
 }
 
 /// What a call does besides returning its result.
@@ -798,22 +821,88 @@ impl Module {
                 }
             }
         }
+        // Per block, whether it writes, and its immediate dominator, so that
+        // `LOADS` can reuse a dominating read across blocks when no path from
+        // the immediate dominator can run an `Effect::Writes`
+        // ([`loads_across_blocks`]).
+        let across = passes & LOADS != 0 && loads_across_blocks();
+        let (has_write, idom) = if across {
+            let has_write: Vec<bool> = self
+                .blocks
+                .iter()
+                .map(|blk| blk.body.iter().any(|&i| self.class(&effects, i) == Effect::Writes))
+                .collect();
+            let mut idom = vec![None; self.blocks.len()];
+            for (p, children) in tree.children.iter().enumerate() {
+                for &c in children {
+                    idom[c] = Some(p);
+                }
+            }
+            (has_write, idom)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Whether `b` heads a loop: a block it dominates branches to it.
+        let heads_loop = |b: usize| -> bool {
+            tree.preds[b].iter().any(|&p| {
+                let mut x = p;
+                loop {
+                    if x == b {
+                        return true;
+                    }
+                    match idom[x] {
+                        Some(d) => x = d,
+                        None => return false,
+                    }
+                }
+            })
+        };
+        // Whether a path from `dom` to `b` runs a block that writes.
+        let path_has_write = |b: usize, dom: usize| -> bool {
+            if tree.preds[b].as_slice() == [dom] {
+                return false;
+            }
+            let mut visited = vec![false; has_write.len()];
+            let mut stack = Vec::new();
+            for &p in &tree.preds[b] {
+                if p != dom && !visited[p] {
+                    visited[p] = true;
+                    stack.push(p);
+                }
+            }
+            while let Some(u) = stack.pop() {
+                if has_write[u] {
+                    return true;
+                }
+                for &p in &tree.preds[u] {
+                    if p != dom && !visited[p] {
+                        visited[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            false
+        };
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
-        // The reads of the block being walked since its last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
+        // Reads of memory still good (no `Effect::Writes` since): the block's
+        // own, and with `across` those of the blocks above it.
+        let mut dom_reads: HashMap<Key, V> = HashMap::new();
+        // Wave and quad operations of the block being walked (the same lanes
+        // run the whole block).
+        let mut lane_reads: HashMap<Key, V> = HashMap::new();
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
-            Leave(Vec<Key>, Learned),
+            Leave(Vec<Key>, Learned, Vec<Key>, Option<HashMap<Key, V>>),
         }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
-                Step::Leave(keys, learned) => {
+                Step::Leave(keys, learned, added_reads, saved_reads) => {
                     for k in keys {
                         known.remove(&k);
                     }
@@ -823,10 +912,19 @@ impl Module {
                     for k in learned.compares {
                         facts.compares.remove(&k);
                     }
+                    if let Some(prev) = saved_reads {
+                        dom_reads = prev;
+                    } else {
+                        for k in added_reads {
+                            dom_reads.remove(&k);
+                        }
+                    }
                     continue;
                 }
             };
             let mut added = Vec::new();
+            let mut added_reads = Vec::new();
+            let mut saved_reads = None;
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             let mut learned = Learned::default();
@@ -842,7 +940,12 @@ impl Module {
                 Some(false) => no,
                 None => v,
             };
-            read.clear();
+            lane_reads.clear();
+            if passes & LOADS != 0
+                && (!across || b != 0 && idom[b].is_none_or(|dom| heads_loop(b) || path_has_write(b, dom)))
+            {
+                saved_reads = Some(std::mem::take(&mut dom_reads));
+            }
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -909,21 +1012,46 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
-                // Reads of memory, and wave operations (the same lanes run
-                // the whole block): the block's own earlier one.
+                // Reads of memory (with `across`, also those of the blocks
+                // above while no `Effect::Writes` can intervene), and wave
+                // operations (block-local: the same lanes run the whole block).
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
                     && let Some(key) = self.key(i)
                 {
-                    if let Some(&first) = read.get(&key) {
-                        repl[i as usize] = Some(first);
-                        changed = true;
-                        continue;
+                    match class {
+                        Effect::Reads => {
+                            if let Some(&first) = dom_reads.get(&key) {
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            if saved_reads.is_none() {
+                                added_reads.push(key.clone());
+                            }
+                            dom_reads.insert(key, V::Inst(i));
+                        }
+                        Effect::Lanes => {
+                            if let Some(&first) = lane_reads.get(&key) {
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            lane_reads.insert(key, V::Inst(i));
+                        }
+                        _ => {}
                     }
-                    read.insert(key, V::Inst(i));
                 }
                 if class == Effect::Writes {
-                    read.clear();
+                    lane_reads.clear();
+                    if saved_reads.is_none() {
+                        for k in added_reads.drain(..) {
+                            dom_reads.remove(&k);
+                        }
+                        saved_reads = Some(std::mem::take(&mut dom_reads));
+                    } else {
+                        dom_reads.clear();
+                    }
                 }
                 kept.push(i);
             }
@@ -932,7 +1060,7 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            steps.push(Step::Leave(added, learned));
+            steps.push(Step::Leave(added, learned, added_reads, saved_reads));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
             }
@@ -2172,6 +2300,132 @@ mod tests {
         }
         g.k.m.terminate(g.cur, Term::Ret);
         g.k.m
+    }
+
+    /// [`LOADS`] across blocks ([`super::loads_across_blocks`]): the join of a diamond whose sides
+    /// do not write takes the entry's read, and so do the sides. After ProjectLeonida/mandy
+    /// 87d528fe9 / bb68c6e19 (GPL-3.0).
+    #[test]
+    fn cross_block_reads_reuse_dominating_load_without_writes() {
+        super::TEST_LOADS_ACROSS.set(Some(true));
+        let Diamond {
+            k: Kit { mut m, b: entry, reads, writes, .. },
+            then,
+            other,
+            join,
+            ..
+        } = diamond();
+        let seven = m.i32(7);
+        let i32t = m.int(32);
+        let top = m.call(entry, reads, vec![seven, seven]);
+        let in_then = m.call(then, reads, vec![seven, seven]);
+        let in_other = m.call(other, reads, vec![seven, seven]);
+        let joined = m.phi(join, i32t);
+        m.set_phi(joined, vec![(in_then, then), (in_other, other)]);
+        let in_join = m.call(join, reads, vec![seven, seven]);
+        let sum = m.bin(join, Bin::Add, joined, in_join);
+        m.call(join, writes, vec![sum, top]);
+        m.optimise(LOADS | DEAD);
+        let st = stores(&m, join);
+        assert_eq!(st.len(), 1);
+        let V::Inst(sum_id) = st[0][0] else { panic!() };
+        assert!(
+            matches!(m.insts[sum_id as usize].op, Op::Bin(Bin::Add, _, z) if z == top),
+            "join should reuse entry's dominating read when neither branch writes"
+        );
+        assert!(
+            m.blocks[then].body.is_empty() && m.blocks[other].body.is_empty(),
+            "redundant reads in both branches should be eliminated"
+        );
+        assert_eq!(m.blocks[join].body.len(), 2, "join keeps only sum and the store");
+        m.write();
+        super::TEST_LOADS_ACROSS.set(None);
+    }
+
+    /// With `VICTORY_LOADS_ACROSS_BLOCKS=0` each block reads again, as before.
+    #[test]
+    fn cross_block_reads_stay_local_when_switched_off() {
+        super::TEST_LOADS_ACROSS.set(Some(false));
+        let Diamond {
+            k: Kit { mut m, b: entry, reads, writes, .. },
+            join,
+            ..
+        } = diamond();
+        let seven = m.i32(7);
+        let top = m.call(entry, reads, vec![seven, seven]);
+        let in_join = m.call(join, reads, vec![seven, seven]);
+        m.call(join, writes, vec![in_join, top]);
+        m.optimise(LOADS | DEAD);
+        assert_eq!(stores(&m, join)[0][0], in_join);
+        m.write();
+        super::TEST_LOADS_ACROSS.set(None);
+    }
+
+    #[test]
+    fn cross_block_reads_invalidated_when_branch_writes() {
+        super::TEST_LOADS_ACROSS.set(Some(true));
+        let Diamond {
+            k: Kit { mut m, b: entry, reads, writes, .. },
+            then,
+            other,
+            join,
+            ..
+        } = diamond();
+        let seven = m.i32(7);
+        let top = m.call(entry, reads, vec![seven, seven]);
+        // `then` writes, so a read after the write in `then` and any read in `join` stay.
+        m.call(then, writes, vec![top, seven]);
+        let after_write = m.call(then, reads, vec![seven, seven]);
+        m.call(then, writes, vec![after_write, seven]);
+        // `other`, a sibling of `then`, reads before any write of its own: it reuses `top`.
+        let in_other = m.call(other, reads, vec![seven, seven]);
+        m.call(other, writes, vec![in_other, seven]);
+        // `join` is reached from `then` (which wrote): it must not reuse `top`.
+        let in_join = m.call(join, reads, vec![seven, seven]);
+        m.call(join, writes, vec![in_join, seven]);
+        m.optimise(LOADS | DEAD);
+        assert_eq!(stores(&m, then)[1][0], after_write);
+        assert_eq!(stores(&m, other)[0][0], top, "a sibling without a prior write reuses the entry's read");
+        assert_eq!(stores(&m, join)[0][0], in_join, "a join after a writing branch reads again");
+        m.write();
+        super::TEST_LOADS_ACROSS.set(None);
+    }
+
+    /// A loop header reads again each time round, with a write in the loop or without one (a
+    /// loop may poll memory another group writes); the loop's body reuses the header's read.
+    #[test]
+    fn cross_block_reads_in_loop_headers_read_again() {
+        super::TEST_LOADS_ACROSS.set(Some(true));
+        for latch_writes in [true, false] {
+            let Kit { mut m, b: entry, reads, writes, .. } = kit();
+            let header = m.new_block();
+            let latch = m.new_block();
+            let exit = m.new_block();
+            let one = m.i32(1);
+            let pre = m.call(entry, reads, vec![one, one]);
+            m.terminate(entry, Term::Br(header));
+            let in_header = m.call(header, reads, vec![one, one]);
+            let cond = m.cmp(header, pred::NE, in_header, one);
+            m.terminate(header, Term::CondBr(cond, latch, exit));
+            if latch_writes {
+                let in_latch = m.call(latch, reads, vec![one, one]);
+                m.call(latch, writes, vec![in_latch, pre]);
+            }
+            m.terminate(latch, Term::Br(header));
+            m.call(exit, writes, vec![in_header, pre]);
+            m.terminate(exit, Term::Ret);
+            m.optimise(LOADS | DEAD);
+            assert_eq!(stores(&m, exit)[0][0], in_header, "the header reads again (latch writes: {latch_writes})");
+            assert!(m.blocks[header].body.contains(&match in_header {
+                V::Inst(i) => i,
+                _ => unreachable!(),
+            }));
+            if latch_writes {
+                assert_eq!(stores(&m, latch)[0][0], in_header, "the latch reuses the header's read");
+            }
+            m.write();
+        }
+        super::TEST_LOADS_ACROSS.set(None);
     }
 
     #[test]
