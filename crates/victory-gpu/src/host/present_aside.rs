@@ -77,7 +77,8 @@ pub(crate) fn hand(job: Job) {
         if let Err(e) = std::thread::Builder::new().name("victory-present".into()).spawn(move || presenter(receiver)) {
             // No thread: this present (and the next, which try again) on this thread, and no
             // job counted, so `wait` does not wait for one that never ends.
-            tracing::error!("no thread to present on (VICTORY_PRESENT_ASIDE): {e}; presented on the line's thread");
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::error!("no thread to present on (VICTORY_PRESENT_ASIDE): {e}; presented on the line's thread (said once)"));
             drop(jobs);
             let Job { swap_chain, mut tearing, presenting, keep } = job;
             let was = tearing;
