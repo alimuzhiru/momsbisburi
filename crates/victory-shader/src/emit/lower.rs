@@ -336,6 +336,16 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// Cross-half UAV write-then-read ordering on 32-lane hosts ([`uav_order_on`]): convergent
+    /// `(block, inst)` sites that need a group+UAV barrier (`dx.op.barrier` mode `1 | 2`) before
+    /// the instruction.
+    uav_before_inst: HashSet<(usize, usize)>,
+    /// The same: convergent IR blocks that need a group+UAV barrier before exiting into a
+    /// divergent load.
+    uav_before_exit: Vec<bool>,
+    /// The same: non-convergent `(block, inst)` sites that get a UAV fence only
+    /// (`dx.op.barrier(2)`, never a group wait, which could hang).
+    uav_fence_before_inst: HashSet<(usize, usize)>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -474,6 +484,432 @@ fn all_lane_blocks_of(st: &Structured, group: bool) -> Option<Vec<bool>> {
         }
     }
     Some(all)
+}
+
+/// Cross-half UAV write-then-read ordering plan for a console wave64 compute program
+/// (`group > 32`) that may run as two 32-lane host waves.
+#[derive(Default)]
+struct UavOrder {
+    /// Whether any UAV load is reachable after a UAV store/atomic (or a UAV atomic after a plain
+    /// UAV store) without an intervening convergent `s_barrier`.
+    needed: bool,
+    /// Convergent `(block, inst)` sites that need a group+UAV barrier (`dx.op.barrier` mode
+    /// `1 | 2`) before the instruction.
+    before_inst: HashSet<(usize, usize)>,
+    /// Convergent IR blocks that need a group+UAV barrier (`dx.op.barrier` mode `1 | 2`) before
+    /// exiting into a non-convergent successor that can reach a UAV load or atomic.
+    before_exit: Vec<bool>,
+    /// Non-convergent `(block, inst)` sites reachable from a UAV write without passing through a
+    /// convergent block: emit a UAV fence only (`dx.op.barrier` mode `2`), never a group sync.
+    fence_before_inst: HashSet<(usize, usize)>,
+}
+
+fn used_kind_of<'a>(
+    native: &'a crate::native::NativeProgram,
+    scalar: &HashMap<crate::resource::Site, crate::resource::Address>,
+    src: &crate::resource::Source,
+) -> Option<&'a crate::native::UsedResource> {
+    use crate::native::RootType;
+    use crate::resource::Source;
+    if let Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } =
+        src
+    {
+        return used_kind_of(native, scalar, args.first()?);
+    }
+    if let Source::LanePhi { args, .. } = src {
+        return args.iter().flatten().find_map(|a| used_kind_of(native, scalar, a));
+    }
+    if let Source::Built { address, .. } = src {
+        let rp = native.layout.get(address.param)?;
+        return native
+            .used
+            .iter()
+            .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data);
+    }
+    let (Source::Loaded { load, first } | Source::Fetched { load, first }) = src else {
+        return None;
+    };
+    let a = scalar.get(load)?;
+    let rp = native.layout.get(a.param)?;
+    if rp.root != RootType::Table {
+        return None;
+    }
+    let dword = (a.offset / 4) + u32::from(*first);
+    native
+        .used
+        .iter()
+        .filter(|u| {
+            u.root == RootType::Table
+                && u.user_data == rp.user_data
+                && u.table_offset_dwords <= dword
+        })
+        .max_by_key(|u| u.table_offset_dwords)
+}
+
+/// Computes minimal cross-half UAV write-then-read barrier sites for `p`.
+///
+/// `conv[b]` is true when every thread of the thread group is guaranteed to reach IR block `b`,
+/// so a group+UAV barrier (`dx.op.barrier(1 | 2)`) there cannot deadlock.
+fn uav_order(
+    p: &Program,
+    st: &Structured,
+    native: &crate::native::NativeProgram,
+    res: &crate::resource::Resources,
+    conv: &[bool],
+    fence_only: &HashSet<usize>,
+) -> UavOrder {
+    use crate::native::{ResourceType, RootType};
+    use crate::resource::{CODE, MEMORY, Role, Site};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Read,
+        Write,
+        Atomic,
+        Sync,
+    }
+
+    let n = st.exits.len().min(p.blocks.len());
+    if n == 0 {
+        return UavOrder::default();
+    }
+    let scalar: HashMap<Site, crate::resource::Address> = res.scalar.iter().copied().collect();
+    let descriptors: HashMap<(Site, bool), &crate::resource::Source> = res
+        .descriptors
+        .iter()
+        .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
+        .collect();
+
+    let is_uav_descriptor = |site: Site| -> bool {
+        descriptors
+            .get(&(site, false))
+            .copied()
+            .and_then(|src| used_kind_of(native, &scalar, src))
+            .is_some_and(|u| u.kind == ResourceType::Uav)
+    };
+
+    let mut ops: Vec<Vec<(usize, Op)>> = vec![Vec::new(); n];
+    let mut has_write = false;
+    let mut has_atomic = false;
+    let mut has_read = false;
+
+    for (b, blk) in p.blocks.iter().enumerate().take(n) {
+        for (i, inst) in blk.insts.iter().enumerate() {
+            let name = inst.name();
+            let op = match &inst.fields {
+                Fields::Sopp { .. } if name == "s_barrier" && !fence_only.contains(&b) => {
+                    Some(Op::Sync)
+                }
+                Fields::Buffer { lds: false, .. } => {
+                    if name.contains("store") {
+                        Some(Op::Write)
+                    } else if name.contains("atomic") {
+                        Some(Op::Atomic)
+                    } else if (name.starts_with("buffer_load_")
+                        || name.starts_with("tbuffer_load_"))
+                        && is_uav_descriptor((b, i))
+                    {
+                        Some(Op::Read)
+                    } else {
+                        None
+                    }
+                }
+                Fields::Image { .. } => {
+                    if name.starts_with("image_store") {
+                        Some(Op::Write)
+                    } else if name.starts_with("image_atomic_") {
+                        Some(Op::Atomic)
+                    } else if name.starts_with("image_load") && is_uav_descriptor((b, i)) {
+                        Some(Op::Read)
+                    } else {
+                        None
+                    }
+                }
+                Fields::Flat { lds: false, .. } if name.starts_with("global_") => {
+                    if name.starts_with("global_load_") {
+                        let is_mutable = scalar.get(&(b, i)).is_some_and(|a| {
+                            if a.param == CODE {
+                                false
+                            } else if a.param == MEMORY {
+                                true
+                            } else {
+                                native.layout.get(a.param).is_some_and(|rp| {
+                                    native.used.iter().any(|u| {
+                                        u.root == RootType::Descriptor
+                                            && u.user_data == rp.user_data
+                                            && u.kind == ResourceType::Uav
+                                    })
+                                })
+                            }
+                        });
+                        is_mutable.then_some(Op::Read)
+                    } else if name.starts_with("global_atomic_") {
+                        Some(Op::Atomic)
+                    } else {
+                        Some(Op::Write)
+                    }
+                }
+                Fields::Smem { .. }
+                    if name.starts_with("s_load_dword")
+                        && scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY) =>
+                {
+                    Some(Op::Read)
+                }
+                _ => None,
+            };
+            if let Some(op) = op {
+                match op {
+                    Op::Write => has_write = true,
+                    Op::Atomic => has_atomic = true,
+                    Op::Read => has_read = true,
+                    Op::Sync => {}
+                }
+                ops[b].push((i, op));
+            }
+        }
+    }
+
+    if (!has_write && !has_atomic) || (!has_read && !(has_write && has_atomic)) {
+        return UavOrder::default();
+    }
+
+    let is_conv = |b: usize| conv.get(b).copied().unwrap_or(false);
+    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut indirect = false;
+    for (b, e) in st.exits.iter().enumerate().take(n) {
+        match *e {
+            LaneExit::Jump(t) if t < n => succ[b].push(t),
+            LaneExit::Branch { taken, not_taken, .. } => {
+                if taken < n {
+                    succ[b].push(taken);
+                }
+                if not_taken < n {
+                    succ[b].push(not_taken);
+                }
+            }
+            LaneExit::Indirect => {
+                indirect = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    if indirect {
+        let mut fence_before_inst = HashSet::new();
+        for (b, block_ops) in ops.iter().enumerate() {
+            for &(i, op) in block_ops {
+                if op == Op::Read || (op == Op::Atomic && has_write) {
+                    fence_before_inst.insert((b, i));
+                }
+            }
+        }
+        return UavOrder {
+            needed: !fence_before_inst.is_empty(),
+            before_inst: HashSet::new(),
+            before_exit: Vec::new(),
+            fence_before_inst,
+        };
+    }
+
+    // For non-convergent blocks: whether a UAV read or atomic is reachable via non-convergent
+    // blocks without first passing through a convergent block or convergent `s_barrier`.
+    let mut local_read = vec![false; n];
+    let mut local_atomic = vec![false; n];
+    let mut passes_through = vec![false; n];
+    for b in 0..n {
+        if is_conv(b) {
+            continue;
+        }
+        let mut hit_sync = false;
+        for &(_, op) in &ops[b] {
+            match op {
+                Op::Sync => {
+                    hit_sync = true;
+                    break;
+                }
+                Op::Read => local_read[b] = true,
+                Op::Atomic => local_atomic[b] = true,
+                Op::Write => {}
+            }
+        }
+        passes_through[b] = !hit_sync;
+    }
+    let mut div_reads_any = local_read;
+    let mut div_reads_atomic = local_atomic;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            if is_conv(b) || !passes_through[b] {
+                continue;
+            }
+            let r = succ[b].iter().any(|&t| !is_conv(t) && div_reads_any[t]);
+            let a = succ[b].iter().any(|&t| !is_conv(t) && div_reads_atomic[t]);
+            if r && !div_reads_any[b] {
+                div_reads_any[b] = true;
+                changed = true;
+            }
+            if a && !div_reads_atomic[b] {
+                div_reads_atomic[b] = true;
+                changed = true;
+            }
+        }
+    }
+
+    let rpo: Vec<usize> = crate::ir::reverse_postorder(&p.blocks)
+        .into_iter()
+        .filter(|&b| b < n)
+        .collect();
+    let mut before_inst: HashSet<(usize, usize)> = HashSet::new();
+    let mut before_exit = vec![false; n];
+    let mut in_state: Vec<(bool, bool)>;
+
+    loop {
+        in_state = vec![(false, false); n];
+        let mut df_changed = true;
+        while df_changed {
+            df_changed = false;
+            for &b in &rpo {
+                let (mut ds, mut da) = in_state[b];
+                for &(i, op) in &ops[b] {
+                    match op {
+                        Op::Sync => {
+                            ds = false;
+                            da = false;
+                        }
+                        Op::Read => {
+                            if before_inst.contains(&(b, i)) {
+                                ds = false;
+                                da = false;
+                            }
+                        }
+                        Op::Atomic => {
+                            if before_inst.contains(&(b, i)) {
+                                ds = false;
+                            }
+                            da = true;
+                        }
+                        Op::Write => {
+                            ds = true;
+                        }
+                    }
+                }
+                if before_exit[b] {
+                    ds = false;
+                    da = false;
+                }
+                if ds || da {
+                    for &t in &succ[b] {
+                        let prev = in_state[t];
+                        let next = (prev.0 || ds, prev.1 || da);
+                        if next != prev {
+                            in_state[t] = next;
+                            df_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut added = false;
+        for &b in &rpo {
+            if !is_conv(b) {
+                continue;
+            }
+            let (mut ds, mut da) = in_state[b];
+            for &(i, op) in &ops[b] {
+                match op {
+                    Op::Sync => {
+                        ds = false;
+                        da = false;
+                    }
+                    Op::Read => {
+                        if before_inst.contains(&(b, i)) {
+                            ds = false;
+                            da = false;
+                        } else if ds || da {
+                            before_inst.insert((b, i));
+                            ds = false;
+                            da = false;
+                            added = true;
+                        }
+                    }
+                    Op::Atomic => {
+                        if before_inst.contains(&(b, i)) {
+                            ds = false;
+                        } else if ds {
+                            before_inst.insert((b, i));
+                            ds = false;
+                            added = true;
+                        }
+                        da = true;
+                    }
+                    Op::Write => {
+                        ds = true;
+                    }
+                }
+            }
+            if !before_exit[b]
+                && (ds || da)
+                && succ[b]
+                    .iter()
+                    .any(|&t| !is_conv(t) && (div_reads_any[t] || ds && div_reads_atomic[t]))
+            {
+                before_exit[b] = true;
+                added = true;
+            }
+            if added {
+                break;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let mut fence_before_inst = HashSet::new();
+    for &b in &rpo {
+        if is_conv(b) {
+            continue;
+        }
+        let (mut ds, mut da) = in_state[b];
+        for &(i, op) in &ops[b] {
+            match op {
+                Op::Sync => {
+                    ds = false;
+                    da = false;
+                }
+                Op::Read => {
+                    if ds || da {
+                        fence_before_inst.insert((b, i));
+                        ds = false;
+                        da = false;
+                    }
+                }
+                Op::Atomic => {
+                    if ds {
+                        fence_before_inst.insert((b, i));
+                        ds = false;
+                    }
+                    da = true;
+                }
+                Op::Write => {
+                    ds = true;
+                }
+            }
+        }
+    }
+
+    let needed = !before_inst.is_empty()
+        || before_exit.iter().any(|&x| x)
+        || !fence_before_inst.is_empty();
+    UavOrder {
+        needed,
+        before_inst,
+        before_exit,
+        fence_before_inst,
+    }
 }
 
 /// Every per-lane branch (by its block) with its region: the blocks reachable from it that do
@@ -1447,6 +1883,32 @@ fn one_d_base_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_BASE_1D").is_none_or(|v| v != "0"))
 }
 
+/// Whether a console wave64 compute program (a group of more than 32 threads) in which one half
+/// of the wave may load what the other half stored to a UAV, with no `s_barrier` between, keeps
+/// that order on the host (`VICTORY_WAVE64_UAV_ORDER=1`; off by default). On the console the 64
+/// lanes run in lockstep, so a store in one half is done before the next instruction's load in
+/// the other. A 32-lane host (NVIDIA) runs the halves as two waves in any order: the load can see
+/// stale memory (blocks of wrong values). With the switch, a 32-lane host gets a group barrier
+/// with a UAV fence (`dx.op.barrier` mode 1 | 2) before such a load where every thread of the
+/// group runs, and a UAV fence alone inside branches (never a group wait there, which could
+/// hang); a 64-lane host runs the program as one 64-lane wave (`WaveSize(64)`). Programs that
+/// only read, only write, or read before they write are left alone. Part of the shader cache
+/// key. After trustno1-coder/VIctory-NVIDIA 8be4a73fc (GPL-3.0).
+fn uav_order_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_UAV_ORDER.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_UAV_ORDER").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`uav_order_on`], for its thread only.
+    pub(super) static TEST_UAV_ORDER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's choice for [`one_d_base_on`], for its thread only.
@@ -2044,6 +2506,46 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::new()
         };
+        let uav_ord = match x.native.io {
+            StageIo::Cs(cs) if writes_uavs && x.native.wave64 && uav_order_on() => {
+                let group = cs.threads.iter().product::<u32>();
+                let host = host_max_wave();
+                if group > 32 && (host >= 64 || host == 32) {
+                    // A loop closed by a plain jump: a lane still in it at the iteration limit
+                    // leaves the program there (`abort_block`), so no block is sure to see every
+                    // thread of the group, and only fences are made.
+                    let cut_short = {
+                        let order = crate::ir::reverse_postorder(&p.blocks);
+                        let mut place = vec![usize::MAX; p.blocks.len()];
+                        for (n, &b) in order.iter().enumerate() {
+                            place[b] = n;
+                        }
+                        let back = |from: usize, to: usize| {
+                            let at = |b: usize| place.get(b).copied().unwrap_or(usize::MAX);
+                            at(from) != usize::MAX && at(to) <= at(from)
+                        };
+                        x.st.exits.iter().enumerate().any(|(b, e)| matches!(*e, LaneExit::Jump(t) if back(b, t)))
+                    };
+                    let conv = if host == 32 && !cut_short {
+                        all_lane_blocks_of(x.st, group > 64).unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    let ord = uav_order(p, x.st, x.native, x.res, &conv, &fence_only);
+                    if ord.needed && host >= 64 {
+                        s.wave_size = Some(64);
+                        UavOrder::default()
+                    } else if host == 32 {
+                        ord
+                    } else {
+                        UavOrder::default()
+                    }
+                } else {
+                    UavOrder::default()
+                }
+            }
+            _ => UavOrder::default(),
+        };
         let mut no_barrier = HashSet::new();
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
@@ -2157,6 +2659,9 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            uav_before_inst: uav_ord.before_inst,
+            uav_before_exit: uav_ord.before_exit,
+            uav_fence_before_inst: uav_ord.fence_before_inst,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -2930,6 +3435,9 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            if self.uav_before_exit.get(b).copied().unwrap_or(false) {
+                self.uav_sync();
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -6261,6 +6769,15 @@ impl<'a> Lower<'a> {
                 self.meet();
             }
         }
+        let uav_barrier_emitted = if self.uav_before_inst.contains(&(b, i)) {
+            self.uav_sync();
+            true
+        } else if self.uav_fence_before_inst.contains(&(b, i)) {
+            self.memory_fence();
+            true
+        } else {
+            false
+        };
         // The structure builder's threads take turns through atomics (a tree
         // built from its leaves up): what one wrote before its atomic is
         // seen by the thread that comes after it. The console's program
@@ -6269,7 +6786,7 @@ impl<'a> Lower<'a> {
         let ordered = (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
             && super::builder_fences();
-        if ordered {
+        if ordered && !uav_barrier_emitted {
             self.memory_fence();
         }
         let r = match &inst.fields {
@@ -6335,6 +6852,15 @@ impl<'a> Lower<'a> {
     /// Writes to buffers made before are seen, by every group, before those made after.
     fn memory_fence(&mut self) {
         let (mode, void) = (self.s.m.i32(2), self.s.t.void);
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// A thread-group barrier with a global UAV fence (`dx.op.barrier` mode `1 | 2`): orders
+    /// cross-half UAV writes before later UAV loads when a console wave64 runs as 32-lane host
+    /// waves ([`uav_order_on`]). A fence alone when group syncs are off ([`super::group_sync`]).
+    fn uav_sync(&mut self) {
+        let mode = if super::group_sync() == 0 { 2 } else { 1 | 2 };
+        let (mode, void) = (self.s.m.i32(mode), self.s.t.void);
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
