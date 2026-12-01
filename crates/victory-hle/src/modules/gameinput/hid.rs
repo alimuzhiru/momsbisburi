@@ -34,6 +34,14 @@ pub(super) fn kind(vid: u16, pid: u16) -> Option<Kind> {
     }
 }
 
+/// Windows can expose Bluetooth HID interfaces under the HID service UUID
+/// without including the enumerator name in the path.
+#[cfg(any(windows, test))]
+fn bluetooth_path(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.contains("bthenum") || path.contains("{00001124-0000-1000-8000-00805f9b34fb}")
+}
+
 /// The CRC-32 of the bytes (IEEE, reflected, init `0xFFFFFFFF`, final xor).
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &byte in data {
@@ -123,13 +131,15 @@ fn buttons(b0: u8, b1: u8, b2: u8) -> u32 {
 /// match). The DualShock's minimal Bluetooth report (0x01, 10 bytes, sent
 /// before the calibration feature read switches the pad to 0x11) carries no
 /// triggers: they read 0.
-pub(super) fn parse(kind: Kind, data: &[u8]) -> Option<PadState> {
+pub(super) fn parse(kind: Kind, bt: bool, data: &[u8]) -> Option<PadState> {
     // Where the common bytes start, and where the triggers and buttons lie
     // within them: the DualShock has buttons then triggers, the DualSense
     // triggers, a sequence byte, then buttons.
+    // Windows pads simple Bluetooth reports to the device's maximum input length.
+    // Report 0x01 therefore needs the transport to tell its layout from USB.
     let (common, triggers, b0) = match kind {
         Kind::Ds4 => match data.first()? {
-            0x01 if data.len() >= 64 => (1, 7, 4), // USB: x y rx ry b0 b1 b2 z rz
+            0x01 if !bt && data.len() >= 64 => (1, 7, 4), // USB: x y rx ry b0 b1 b2 z rz
             0x01 if data.len() >= 10 => return parse_minimal_ds4(data),
             0x11 if data.len() >= 78 => {
                 if signed_crc(0xA1, &data[..74]) != u32::from_le_bytes(data[74..78].try_into().ok()?) {
@@ -140,7 +150,8 @@ pub(super) fn parse(kind: Kind, data: &[u8]) -> Option<PadState> {
             _ => return None,
         },
         Kind::DualSense => match data.first()? {
-            0x01 if data.len() >= 64 => (1, 4, 7), // USB: x y rx ry z rz seq b0 b1 b2 b3
+            0x01 if !bt && data.len() >= 64 => (1, 4, 7), // USB: x y rx ry z rz seq b0 b1 b2 b3
+            0x01 if bt && data.len() >= 10 => (1, 7, 4), // simple Bluetooth: x y rx ry b0 b1 b2 z rz
             0x31 if data.len() >= 78 => {
                 if signed_crc(0xA1, &data[..74]) != u32::from_le_bytes(data[74..78].try_into().ok()?) {
                     return None;
@@ -245,7 +256,7 @@ pub(super) mod devices {
     };
     use windows_sys::Win32::System::IO::CancelIoEx;
 
-    use super::{Kind, PadState, kind, parse, rumble};
+    use super::{Kind, PadState, bluetooth_path, kind, parse, rumble};
 
     /// How often to look for pads plugged in or taken out.
     const ENUM_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
@@ -400,7 +411,7 @@ pub(super) mod devices {
             unsafe { CloseHandle(handle) };
             return None;
         };
-        let bt = path.to_uppercase().contains("BTHENUM");
+        let bt = bluetooth_path(path);
         if bt {
             // The feature read that switches the pad to its full reports:
             // 0x05 (41 bytes) for the DualShock, 0x20 (64) for the DualSense.
@@ -434,7 +445,7 @@ pub(super) mod devices {
                     if unsafe { ReadFile(handle, buf.as_mut_ptr(), buf.len() as u32, &mut got, std::ptr::null_mut()) } == 0 {
                         break;
                     }
-                    if let Some(parsed) = parse(kind, &buf[..got as usize]) {
+                    if let Some(parsed) = parse(kind, bt, &buf[..got as usize]) {
                         *state.lock().unwrap_or_else(|e| e.into_inner()) = Some((parsed, Instant::now()));
                     }
                 }
@@ -492,7 +503,7 @@ mod tests {
     fn a_neutral_report_is_a_centred_pad() {
         for kind in [Kind::Ds4, Kind::DualSense] {
             let d = if kind == Kind::Ds4 { ds4_usb() } else { dualsense_usb() };
-            assert_eq!(parse(kind, &d), Some(PadState::default()));
+            assert_eq!(parse(kind, false, &d), Some(PadState::default()));
         }
     }
 
@@ -502,13 +513,13 @@ mod tests {
         let mut d = dualsense_usb();
         d[8] = 0x20 | 0x08; // cross, hat neutral
         d[9] = 0x20; // options
-        let p = parse(Kind::DualSense, &d).unwrap();
+        let p = parse(Kind::DualSense, false, &d).unwrap();
         assert_eq!(p.buttons, A | MENU);
         // DualShock USB: buttons0 at 5, buttons1 at 6.
         let mut d = ds4_usb();
         d[5] = 0x10 | 0x80 | 0x08; // square, triangle, hat neutral
         d[6] = 0x01 | 0x40; // L1, L3
-        let p = parse(Kind::Ds4, &d).unwrap();
+        let p = parse(Kind::Ds4, false, &d).unwrap();
         assert_eq!(p.buttons, X | Y | LEFT_SHOULDER | LEFT_STICK);
     }
 
@@ -516,14 +527,14 @@ mod tests {
     fn the_touchpad_click_reads_as_view() {
         let mut d = dualsense_usb();
         d[10] = 0x02; // buttons2: touchpad
-        assert_eq!(parse(Kind::DualSense, &d).unwrap().buttons, VIEW);
+        assert_eq!(parse(Kind::DualSense, false, &d).unwrap().buttons, VIEW);
         let mut d = ds4_usb();
         d[7] = 0x02;
-        assert_eq!(parse(Kind::Ds4, &d).unwrap().buttons, VIEW);
+        assert_eq!(parse(Kind::Ds4, false, &d).unwrap().buttons, VIEW);
         // The PS home button stays dropped.
         let mut d = dualsense_usb();
         d[10] = 0x01;
-        assert_eq!(parse(Kind::DualSense, &d).unwrap().buttons, 0);
+        assert_eq!(parse(Kind::DualSense, false, &d).unwrap().buttons, 0);
     }
 
     #[test]
@@ -531,7 +542,7 @@ mod tests {
         let mut d = dualsense_usb();
         for (value, bits) in [(0u8, UP), (2, RIGHT), (4, DOWN), (6, LEFT), (1, UP | RIGHT), (8, 0), (15, 0)] {
             d[8] = value;
-            assert_eq!(parse(Kind::DualSense, &d).unwrap().buttons, bits, "hat {value}");
+            assert_eq!(parse(Kind::DualSense, false, &d).unwrap().buttons, bits, "hat {value}");
         }
     }
 
@@ -543,7 +554,7 @@ mod tests {
         d[3] = 255; // right x: full right
         d[5] = 255; // left trigger
         d[6] = 128; // right trigger: half
-        let p = parse(Kind::DualSense, &d).unwrap();
+        let p = parse(Kind::DualSense, false, &d).unwrap();
         assert_eq!(p.left_x, -1.0);
         assert_eq!(p.left_y, -1.0); // down is negative
         assert_eq!(p.right_x, 1.0);
@@ -553,7 +564,7 @@ mod tests {
         let mut d = ds4_usb();
         d[8] = 255;
         d[9] = 255;
-        let p = parse(Kind::Ds4, &d).unwrap();
+        let p = parse(Kind::Ds4, false, &d).unwrap();
         assert_eq!((p.left_trigger, p.right_trigger), (1.0, 1.0));
     }
 
@@ -566,19 +577,42 @@ mod tests {
         d[7] = 0x40 | 0x08; // circle, hat neutral
         d[10] = 255;
         sign_input(&mut d);
-        let p = parse(Kind::Ds4, &d).unwrap();
+        let p = parse(Kind::Ds4, true, &d).unwrap();
         assert_eq!(p.buttons, B);
         assert_eq!(p.left_trigger, 1.0);
         // A flipped byte fails the CRC.
         d[7] ^= 0x01;
-        assert_eq!(parse(Kind::Ds4, &d), None);
+        assert_eq!(parse(Kind::Ds4, true, &d), None);
         // DualSense 0x31: common at 2, buttons0 at 9.
         let mut d = vec![0u8; 78];
         d[0] = 0x31;
         d[2..6].fill(128);
         d[9] = 0x20 | 0x08; // cross, hat neutral
         sign_input(&mut d);
-        assert_eq!(parse(Kind::DualSense, &d).unwrap().buttons, A);
+        assert_eq!(parse(Kind::DualSense, true, &d).unwrap().buttons, A);
+    }
+
+    #[test]
+    fn padded_dualsense_bluetooth_simple_report_uses_its_own_layout() {
+        let mut d = [0u8; 78];
+        d[..10].copy_from_slice(&[0x01, 125, 124, 125, 129, 8, 0, 40, 0, 0]);
+        let neutral = parse(Kind::DualSense, true, &d).unwrap();
+        assert_eq!(neutral.buttons, 0);
+        assert_eq!((neutral.left_trigger, neutral.right_trigger), (0.0, 0.0));
+        d[5] = 0x28; // Cross with a neutral hat.
+        d[8] = 255; // Full left trigger.
+        for report in [&d[..10], &d[..]] {
+            let active = parse(Kind::DualSense, true, report).unwrap();
+            assert_eq!(active.buttons, A);
+            assert_eq!((active.left_trigger, active.right_trigger), (1.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn distinguishes_bluetooth_hid_service_paths_from_usb_paths() {
+        assert!(bluetooth_path(r"\\?\hid#{00001124-0000-1000-8000-00805F9B34FB}_vid&0002054c_pid&0ce6#example"));
+        assert!(bluetooth_path(r"\\?\BTHENUM#example"));
+        assert!(!bluetooth_path(r"\\?\hid#vid_054c&pid_0ce6#example"));
     }
 
     #[test]
@@ -587,9 +621,13 @@ mod tests {
         d[0] = 0x01;
         d[1..5].fill(128);
         d[5] = 0x20 | 0x08; // cross, hat neutral
-        let p = parse(Kind::Ds4, &d).unwrap();
+        let p = parse(Kind::Ds4, true, &d).unwrap();
         assert_eq!(p.buttons, A);
         assert_eq!((p.left_trigger, p.right_trigger), (0.0, 0.0));
+        assert_eq!(parse(Kind::Ds4, false, &d), Some(p)); // Short reports remain unambiguous.
+        d.resize(78, 0);
+        d[8] = 255; // Padding or unused bytes cannot become USB trigger values.
+        assert_eq!(parse(Kind::Ds4, true, &d), Some(p));
     }
 
     #[test]
@@ -622,8 +660,8 @@ mod tests {
 
     #[test]
     fn foreign_reports_are_refused() {
-        assert_eq!(parse(Kind::Ds4, &[]), None);
-        assert_eq!(parse(Kind::Ds4, &[0x02; 64]), None);
-        assert_eq!(parse(Kind::DualSense, &[0x31; 78]), None); // CRC all zeros
+        assert_eq!(parse(Kind::Ds4, true, &[]), None);
+        assert_eq!(parse(Kind::Ds4, true, &[0x02; 64]), None);
+        assert_eq!(parse(Kind::DualSense, true, &[0x31; 78]), None); // CRC all zeros
     }
 }
