@@ -26,10 +26,23 @@ use crate::watch::PAGE;
 
 struct Copied {
     pages: Vec<u64>,
+    /// Number of entries in `pages` still equal to `0` (never copied whole).
+    unfilled: usize,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `pages`.
     ranged: [(usize, usize, u64); 2],
+}
+
+impl Copied {
+    fn mark_page(&mut self, idx: usize, now: u64) {
+        if let Some(at) = self.pages.get_mut(idx) {
+            if *at == 0 && now != 0 {
+                self.unfilled = self.unfilled.saturating_sub(1);
+            }
+            *at = now;
+        }
+    }
 }
 
 /// A title buffer's host copy.
@@ -51,6 +64,9 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never), plus two ranges taken whole.
     copied: Mutex<Copied>,
+    /// Lock-free lower bound on all entries of `copied.pages` once `copied.unfilled == 0`
+    /// (`0` while any page has never been copied whole).
+    min_taken: AtomicU64,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -4003,7 +4019,8 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2] }),
+            copied: Mutex::new(Copied { pages: vec![0; pages as usize], unfilled: pages as usize, ranged: [(0, 0, 0); 2] }),
+            min_taken: AtomicU64::new(0),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -4753,12 +4770,11 @@ impl Shadow {
                     // Taken, if the range holds all of the page that is in the
                     // copy; else the rest of it is the refresh's, which notes
                     // only whole pages, and the page is looked at again.
-                    if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e
-                        && let Some(at) = copied.pages.get_mut(stale[i] - base)
-                    {
-                        *at = now;
+                    if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
+                        copied.mark_page(stale[i] - base, now);
                     }
                 }
+                self.sync_min_taken(&copied);
             }
             if pages_read > 0 {
                 MERGED[0].fetch_add(pages_read, Ordering::Relaxed);
@@ -4893,6 +4909,15 @@ impl Shadow {
         self.nothing_new_in(&crate::watch::read_journal(), address, len)
     }
 
+    fn sync_min_taken(&self, copied: &Copied) {
+        if copied.unfilled == 0 && (self.min_taken.load(Ordering::Relaxed) == 0 || copied.pages.len() <= 64) {
+            let min = copied.pages.iter().copied().min().unwrap_or(0);
+            if min != 0 {
+                self.min_taken.store(min, Ordering::Release);
+            }
+        }
+    }
+
     /// [`Shadow::nothing_new`] using an already held [`crate::watch::JournalRead`].
     pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead, address: usize, len: usize) -> bool {
         if self.place.is_some() {
@@ -4912,8 +4937,18 @@ impl Shadow {
         {
             return false;
         }
+        let min_taken = self.min_taken.load(Ordering::Acquire);
+        if min_taken != 0 && crate::watch::nothing_new_min(j, from, to, min_taken) {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::Checked, (to - from) as u64);
+                add(C::Unchanged, (to - from) as u64);
+            }
+            return true;
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to));
+        let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to), copied.unfilled == 0);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5052,14 +5087,14 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied.pages[page - base];
-            let taken = (*at).max(ranged);
+            let prev = copied.pages[page - base];
+            let taken = prev.max(ranged);
             if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
-                    *at = now;
+                    copied.mark_page(page - base, now);
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -5088,6 +5123,7 @@ impl Shadow {
                 copied.ranged[1] = (from, to, now);
             }
         }
+        self.sync_min_taken(&copied);
         drop(copied);
         if again_at.is_empty() {
             runs
@@ -5920,7 +5956,9 @@ impl Shadow {
         };
         let held = *at != 0 && *at >= before && crate::watch::block_published(block);
         if held {
-            *at = (*at).max(now);
+            let next = (*at).max(now);
+            *at = next;
+            self.sync_min_taken(&copied);
         }
         held
     }

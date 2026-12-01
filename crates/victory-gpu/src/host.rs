@@ -10440,9 +10440,9 @@ impl Batch {
             due.len(),
             move |i| due[i].refresh(),
             spans.len(),
-            32,
+            128,
             move |start, end| {
-                let mut need = [0usize; 32];
+                let mut need = [0usize; 128];
                 let mut need_len = 0usize;
                 let mut skipped = 0u64;
                 if many {
@@ -10626,9 +10626,9 @@ impl Batch {
                     0,
                     |_| {},
                     refreshes.len(),
-                    32,
+                    128,
                     move |start, end| {
-                        let mut need = [0usize; 32];
+                        let mut need = [0usize; 128];
                         let mut need_len = 0usize;
                         let mut skipped = 0u64;
                         if many {
