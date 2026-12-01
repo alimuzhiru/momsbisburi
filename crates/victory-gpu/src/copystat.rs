@@ -129,6 +129,10 @@ pub(crate) enum C {
     WaitsForGroups,
     WaitsForBuffers,
     IndirectBounded,
+    /// Entries of tables not made afresh (`draw.rs` table_entry), and those of
+    /// them left as they were (`VICTORY_TABLE_SAME=1`).
+    TableEntries,
+    TableEntriesSame,
 }
 const COUNTERS: usize = 80;
 /// One of some sets of counters, each in lines of the processor's memory of
@@ -1375,6 +1379,11 @@ pub(crate) fn log(frames: f64) {
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
+    );
+    tracing::info!(
+        "  table entries not made afresh, per frame: {:.0}, {:.0} of them left as they were (VICTORY_TABLE_SAME)",
+        c[C::TableEntries as usize],
+        c[C::TableEntriesSame as usize]
     );
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
