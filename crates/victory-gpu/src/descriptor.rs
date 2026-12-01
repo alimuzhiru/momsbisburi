@@ -1223,7 +1223,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1283,27 +1283,116 @@ impl View {
 struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
-    index: std::collections::BTreeMap<View, u32>,
+    index: FastMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: FastMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
+    /// The shapes of views of placed memory while they share this lock
+    /// (`VICTORY_VIEWS_SPLIT=0`); otherwise empty, the shapes being in
+    /// [`VIEW_SHAPES`].
+    shapes: ViewShapes,
+}
+
+/// The shapes of views of placed memory, and where each is. They only ever
+/// grow, and a shape keeps its number.
+struct ViewShapes {
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    shape_index: FastMap<Shape, u32>,
+}
+
+impl ViewShapes {
+    const fn new() -> Self {
+        ViewShapes { shapes: Vec::new(), shape_index: fast_map() }
+    }
+}
+
+/// A hasher for the maps of views and shapes: a multiply and a rotate per
+/// word, much cheaper than the default's, and none of the maps is keyed by
+/// anything an attacker picks. Nothing walks these maps in order, so they
+/// answer as the ordered maps they replace did.
+#[derive(Default, Clone, Copy)]
+struct FxHasher(u64);
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl std::hash::Hasher for FxHasher {
+    /// (Rotated so that the low bits, which pick the bucket, depend on all
+    /// of the words and not only on the low bits of the last.)
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            self.add(u64::from_le_bytes(word));
+        }
+        for &b in chunks.remainder() {
+            self.add(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add(i as u64);
+    }
+}
+
+type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
+const fn fast_map<K, V>() -> FastMap<K, V> {
+    std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())
 }
 
 /// Read far more often than written: every slot a draw reads through a
 /// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
+/// world. Readers share it; only a view not seen before (a new table entry,
+/// or a new shape while the shapes share this lock) and a released resource
+/// take it alone.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
-    index: std::collections::BTreeMap::new(),
-    by_resource: std::collections::BTreeMap::new(),
+    index: fast_map(),
+    by_resource: fast_map(),
     free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
+    shapes: ViewShapes::new(),
 });
+
+/// The shapes of views of placed memory under a lock of their own
+/// ([`views_split`]): every placed view a draw reads, and every one the
+/// title writes, looks its shape up, and those lookups need not wait behind
+/// a new table entry or a released resource.
+static VIEW_SHAPES: std::sync::RwLock<ViewShapes> = std::sync::RwLock::new(ViewShapes::new());
+
+/// Whether the shapes of placed views are under their own lock
+/// ([`VIEW_SHAPES`]) and [`forget`] looks under the read lock first whether
+/// the resource has entries at all. On by default; `VICTORY_VIEWS_SPLIT=0`:
+/// the shapes share [`VIEWS`]' lock and `forget` always takes the write
+/// lock, as before. Read once: the shapes must stay in one place for the run.
+fn views_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEWS_SPLIT").is_none_or(|v| v != "0"))
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1428,7 +1517,7 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
-impl Views {
+impl ViewShapes {
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
@@ -1457,7 +1546,9 @@ impl Views {
         desc[12..].copy_from_slice(&rest[10..]);
         Some(View::Placed(unordered, resource, desc))
     }
+}
 
+impl Views {
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1510,8 +1601,8 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let known = with_shapes(|shapes| shapes.shape_index.get(&shape).copied());
+                    let shape = known.or_else(|| with_shapes_mut(|shapes| shapes.shape(shape)));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -1554,10 +1645,49 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
     }
 }
 
+/// Waits for the shapes' own lock count as waits for the views table's.
+fn shapes_read() -> std::sync::RwLockReadGuard<'static, ViewShapes> {
+    match VIEW_SHAPES.try_read() {
+        Ok(shapes) => shapes,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let shapes = VIEW_SHAPES.read().unwrap_or_else(|e| e.into_inner());
+            waited(1, started);
+            shapes
+        }
+    }
+}
+
+fn shapes_write() -> std::sync::RwLockWriteGuard<'static, ViewShapes> {
+    match VIEW_SHAPES.try_write() {
+        Ok(shapes) => shapes,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let shapes = VIEW_SHAPES.write().unwrap_or_else(|e| e.into_inner());
+            waited(1, started);
+            shapes
+        }
+    }
+}
+
+/// `read` with the shapes of placed views under their read lock: their own
+/// ([`views_split`]) or [`VIEWS`]'. Not to be called with [`VIEWS`] held.
+fn with_shapes<R>(read: impl FnOnce(&ViewShapes) -> R) -> R {
+    if views_split() { read(&*shapes_read()) } else { read(&views_read().shapes) }
+}
+
+/// `write` with the shapes of placed views under their write lock, as
+/// [`with_shapes`].
+fn with_shapes_mut<R>(write: impl FnOnce(&mut ViewShapes) -> R) -> R {
+    if views_split() { write(&mut *shapes_write()) } else { write(&mut views_write().shapes) }
+}
+
 /// For the memory line: the distinct views kept ([`Views`]), those of them
 /// free for reuse, and the bytes the table and its index hold for them (an
 /// estimate: an entry of the table, and one of the index with its share of
-/// a tree node; the shapes likewise); then the entries that are constant
+/// the map's spare room; the shapes likewise); then the entries that are constant
 /// buffer views and views of placed memory (those that did not fit a
 /// record, or all of them with `VICTORY_VIEW_INLINE=0`), the shapes of
 /// placed views kept, and the views named whole in their records since the
@@ -1566,6 +1696,11 @@ fn views_write() -> std::sync::RwLockWriteGuard<'static, Views> {
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     let views = views_read();
+    // (Their own lock taken after [`VIEWS`]', as nowhere takes them the
+    // other way round; not [`with_shapes`], which would take [`VIEWS`]'
+    // read lock a second time.)
+    let split = views_split().then(shapes_read);
+    let shapes = split.as_deref().unwrap_or(&views.shapes);
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1581,11 +1716,11 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + shapes.shapes.capacity() as u64 * shape
+            + shapes.shape_index.len() as u64 * shape * 3 / 2,
         constants,
         placed,
-        views.shapes.len() as u64,
+        shapes.shapes.len() as u64,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -1748,6 +1883,13 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    // Many resources released have no view entry (a buffer read only through
+    // constant buffer or placed views, say): seen under the read lock, so the
+    // threads looking views up do not wait behind the write lock for nothing.
+    // The same as taking the write lock and finding nothing there.
+    if views_split() && !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
@@ -1826,7 +1968,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => with_shapes(|shapes| shapes.placed_of(i, generation)),
         _ => None,
     }
 }
@@ -2393,7 +2535,7 @@ mod tests {
         };
         let base = 0xd_7770_0000u64;
         let kept: [u32; 14] = [1, 0, 0, 0, 17 * 4, 0, 1, 0x10001, 0, 1, 0, 1, 0, 0];
-        let mine = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == kept && s.2[0] == 0x27).count();
+        let mine = || with_shapes(|shapes| shapes.shapes.iter().filter(|s| s.1 == kept && s.2[0] == 0x27).count());
         let mut seen = Vec::new();
         for n in 0..500u32 {
             // Other padding every time, other offsets into one ring.
@@ -2429,7 +2571,7 @@ mod tests {
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == kept).count();
+        let shapes = || with_shapes(|shapes| shapes.shapes.iter().filter(|s| s.1 == kept).count());
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
