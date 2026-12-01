@@ -386,6 +386,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            // A whole reservation: what the GPU side noted of it (guards,
+            // clean and absent blocks, views) goes first, as for the title's
+            // own `VirtualFree`, or it would be taken for true of the next
+            // memory at the address. Ported from ProjectLeonida/mandy
+            // 1341d658b (GPL-3.0), after ZigZagBoi1/ScarlettPort 745d6f3 as
+            // voidopcode/vilocity ed024d5 has it.
+            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
