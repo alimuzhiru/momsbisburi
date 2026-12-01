@@ -25,7 +25,7 @@
 //!   one's result while no store, atomic, barrier or other call with an
 //!   effect can stand between them (another thread's unsynchronised store
 //!   may fall between any two reads or before both: the title's code cannot
-//!   tell which). Within a block, and (`VICTORY_LOADS_ACROSS_BLOCKS`, on)
+//!   tell which). Within a block, and (`VICTORY_LOADS_ACROSS_BLOCKS=1`, off)
 //!   from a dominating block when no path from its immediate dominator
 //!   writes and the block heads no loop (a loop polling memory another
 //!   group writes reads it again each time round); wave and quad operations
@@ -200,7 +200,7 @@ thread_local! {
     pub(super) static TEST_LOADS_ACROSS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether [`LOADS`] reuses a read of a dominating block (on; `VICTORY_LOADS_ACROSS_BLOCKS=0`:
+/// Whether [`LOADS`] reuses a read of a dominating block (off: it smeared faces in the opening cutscene; `VICTORY_LOADS_ACROSS_BLOCKS=1` turns it on;
 /// within a block only, as before): when no path from the block's immediate dominator writes and
 /// the block heads no loop. After ProjectLeonida/mandy 87d528fe9 and bb68c6e19 (GPL-3.0); the
 /// loop-header rule is ours. Part of the shader cache key.
@@ -210,7 +210,7 @@ fn loads_across_blocks() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LOADS_ACROSS_BLOCKS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOADS_ACROSS_BLOCKS").is_some_and(|v| v == "1"))
 }
 
 /// What a call does besides returning its result.
