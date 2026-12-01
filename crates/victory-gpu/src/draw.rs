@@ -501,6 +501,30 @@ fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, I
     live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
 }
 
+/// Whether a full wait of the title's (a barrier on buffers, a pipeline
+/// sync, a barrier group) is left out when nothing that writes was recorded
+/// in the host list since the last one (`VICTORY_QUIET_WAITS=1`; off by
+/// default).
+///
+/// Each of these is a wait for every earlier shader write, where the card
+/// drains its work. The title waits after each of its compute passes, often
+/// two or three times in a row with nothing between. What writes:
+/// dispatches, draws whose shaders store to buffers or textures, copies,
+/// clears and resolves. Draws that only write render targets and depth are
+/// not waited for by these (their textures move state at use). Our own
+/// passes in the list (the clamps of indirect arguments, the ambient light)
+/// bring their own waits. The first wait in each host list is always kept.
+pub(crate) fn quiet_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_QUIET_WAITS").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("waits: the title's full waits after nothing that writes are left out (VICTORY_QUIET_WAITS)");
+        }
+        on
+    })
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -546,6 +570,9 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    /// Nothing that writes through shaders, copies or clears was recorded
+    /// in this host list since its last full wait ([`quiet_waits`]).
+    quiet: bool,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -5434,6 +5461,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.quiet = false;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5446,10 +5474,48 @@ impl State {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
         }
+        if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().writes)) {
+            self.quiet = false;
+        }
+    }
+
+    /// A copy, clear or resolve was recorded ([`quiet_waits`]).
+    pub(crate) fn wrote(&mut self) {
+        self.quiet = false;
+    }
+
+    /// The key of [`HostList::first_use`] that tells a new host list
+    /// ([`quiet_waits`]).
+    const QUIET_USE: usize = usize::MAX - 0x79;
+
+    /// Whether a full wait recorded now in `list` has anything to wait for,
+    /// or is kept anyway ([`quiet_waits`]).
+    pub(crate) fn wait_needed(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        let needed = !self.quiet;
+        self.quiet = true;
+        needed || !quiet_waits()
+    }
+
+    /// Whether anything that writes was recorded in `list` since our last
+    /// full wait, without counting one (`crate::list::uav_fold`).
+    pub(crate) fn wrote_since_wait(&mut self, list: &HostList) -> bool {
+        if list.first_use(Self::QUIET_USE) {
+            self.quiet = false;
+        }
+        !self.quiet
+    }
+
+    /// A full wait of the title's was kept (`crate::list::uav_fold`).
+    pub(crate) fn waited(&mut self) {
+        self.quiet = true;
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.quiet = false;
         self.window = None;
         self.batch = None;
     }
