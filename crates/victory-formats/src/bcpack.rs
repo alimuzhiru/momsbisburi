@@ -10,9 +10,36 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]). The
+//! models are Microsoft's, from its MIT-licensed rANS reference decoder
+//! (silicon-rans; see `THIRD_PARTY_NOTICES.md`).
 
+use std::cell::Cell;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+/// Block references decoded since the last [`take_references`]: none, to one
+/// of the last 256 blocks, into the format's dictionary. Measures how much
+/// the dictionaries matter to a title's textures.
+static REFERENCES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+thread_local! {
+    /// This thread's counts in the decode running on it.
+    static COUNTED: Cell<[u64; 3]> = const { Cell::new([0; 3]) };
+}
+
+/// The references counted since the last call: `[none, history, dictionary]`.
+pub fn take_references() -> [u64; 3] {
+    REFERENCES.each_ref().map(|r| r.swap(0, Relaxed))
+}
+
+fn count_reference(kind: usize) {
+    COUNTED.with(|c| {
+        let mut v = c.get();
+        v[kind] += 1;
+        c.set(v);
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -256,6 +283,17 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let result = decode_counted(bc, src, dst, tables);
+    let counted = COUNTED.with(|c| c.replace([0; 3]));
+    for (total, n) in REFERENCES.iter().zip(counted) {
+        if n != 0 {
+            total.fetch_add(n, Relaxed);
+        }
+    }
+    result
+}
+
+fn decode_counted(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -492,9 +530,18 @@ fn interleave(a: u8, b: u8) -> u8 {
 /// block into the dictionary.
 fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: &'a T) -> &'a T {
     match r {
-        0 => zero,
-        r if r <= i => &history[(i - r) % HISTORY],
-        r => &dictionary[r - i - 1],
+        0 => {
+            count_reference(0);
+            zero
+        }
+        r if r <= i => {
+            count_reference(1);
+            &history[(i - r) % HISTORY]
+        }
+        r => {
+            count_reference(2);
+            &dictionary[r - i - 1]
+        }
     }
 }
 

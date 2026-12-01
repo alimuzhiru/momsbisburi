@@ -26,18 +26,26 @@ In any form (files, string literals, fixtures, snapshots, docs):
 ## The one exception
 
 `crates/victory-formats/src/bcpack-tables.bin` (about 78 KB): the constant
-tables of the BCPack format (entropy models, index rank tables, control
-codes, per-format dictionaries). A BCPack stream cannot be decoded without
-exactly these tables and they cannot be derived, so they ship with VIctory
-by the project owner's decision (2026-11-23), entered as an exception in
-`xtask/src/policy.rs`. They are part of the format, not our work, and the
-repository's licence does not cover them. Nothing else of this kind is
-accepted.
+tables of the BCPack format. A BCPack stream cannot be decoded without
+exactly these tables, so they ship with the layer by the project owner's
+decision (2026-11-23), entered as an exception in `xtask/src/policy.rs`.
+
+* The first 2,304 bytes, the 128 rANS probability models, are Microsoft's,
+  published under the MIT licence in <https://github.com/microsoft/silicon-rans>
+  (`mdu_minirans.v`, `freq_table`; checked value for value). See
+  [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+* The rest (index rank tables, BC7 control codes, per-format dictionaries,
+  about 75.7 KB) has no public source we know of. It is part of the format,
+  not our work, and the repository's licence does not cover it. Whether it
+  can be learned from the user's own copy at run time is being looked into;
+  the decoder logs how often textures use the dictionaries.
+
+Nothing else of this kind is accepted.
 
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the
-user's dump), `test_titles`, and `cache_dir` for everything derived
+user's own copy), `test_titles`, and `cache_dir` for everything derived
 (default `%LOCALAPPDATA%\victory\cache`).
 
 ## Enforcement

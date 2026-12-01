@@ -823,6 +823,34 @@ fn work(scheduler: &'static Scheduler) {
     }
 }
 
+/// BCPack block references summed up over about a minute.
+static REFERENCES: Mutex<([u64; 3], Option<std::time::Instant>)> = Mutex::new(([0; 3], None));
+
+/// Once a minute an info line: how many of the BCPack blocks decoded took
+/// their reference from the format's dictionary (and not from the stream).
+fn log_references(now: std::time::Instant) {
+    let counted = bcpack::take_references();
+    let mut sum = REFERENCES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (total, n) in sum.0.iter_mut().zip(counted) {
+        *total += n;
+    }
+    let since = *sum.1.get_or_insert(now);
+    if since.elapsed().as_secs() < 60 {
+        return;
+    }
+    let [none, history, dictionary] = sum.0;
+    let all = (none + history + dictionary).max(1);
+    tracing::info!(
+        none,
+        history,
+        dictionary,
+        "dstorage: BCPack references in the last {:.0} s, {:.3} % from the dictionaries",
+        since.elapsed().as_secs_f64(),
+        dictionary as f64 * 100.0 / all as f64
+    );
+    *sum = ([0; 3], None);
+}
+
 impl Lanes {
     /// Counts a finished request; every 5 s a debug line sums them up.
     fn count(&mut self, job: &Job, started: std::time::Instant) {
@@ -851,6 +879,7 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            log_references(started);
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
