@@ -124,8 +124,9 @@ impl Tables {
         Tables::parse(include_bytes!("bcpack-tables.bin"))
     }
 
-    /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
-    /// frequency of each of its symbols), the rank tables (BC1 256 B, BC3
+    /// Reads the table file (with [`bc7_dictionary_exact`] the BC7 entries'
+    /// 2 B and 16 + 15 i16 are read as 16 + 16 i16 in order): 128 x 9 u16
+    /// model frequencies (per bucket, the frequency of each of its symbols), the rank tables (BC1 256 B, BC3
     /// alpha 64 B and colour 256 B, BC4 64 B, BC5 64 B), 512 u16 BC7 control
     /// words, then 255 dictionary entries per format in format order: BC1
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
@@ -222,11 +223,22 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                if bc7_dictionary_exact() {
+                    // All 32 slots in order, as Microsoft's decoder reads
+                    // them: in every entry but the first the word after the
+                    // widths (the widths again) is pixel 0's index, so the
+                    // stored indices land one pixel later, and the last one
+                    // spills into set 1, which no entry uses (0 bits).
+                    for v in ix.ix.as_flattened_mut() {
+                        *v = r.u16() as i16;
+                    }
+                } else {
+                    // Unused: the widths again in all entries but the first.
+                    r.u16();
+                    // Only 15 slots for set 1, which no entry uses (0 bits).
+                    for v in &mut ix.ix.as_flattened_mut()[..31] {
+                        *v = r.u16() as i16;
+                    }
                 }
                 (ep, ix)
             })
@@ -742,6 +754,21 @@ const BC7_INDEX: [[u8; 2]; 8] = [
 
 fn pbits(mode: u16) -> bool {
     matches!(mode, 0 | 1 | 3 | 6 | 7)
+}
+
+/// Whether the BC7 dictionary's entries are read with all 32 index slots in
+/// order, as Microsoft's decoder reads them (`VICTORY_BC7_DICT_EXACT=1`; off
+/// by default: the word after the widths is skipped as before). In every
+/// entry but the first that word (the widths again) is pixel 0's index; read
+/// with it skipped every stored index sat one pixel early, and a block
+/// predicted from a wrong entry was wrong, as was every block predicted from
+/// it. Mandy found 2,101,646 of 2,866,176 blocks of 381 of the title's BC7
+/// streams unlike the reference decoder's that way, and none this way (BC1,
+/// BC3, BC5 and BC6 alike either way). Ported from ProjectLeonida/mandy
+/// b589e0fe0 (GPL-3.0), after trustno1-coder/VIctory-NVIDIA f9de61c5.
+pub fn bc7_dictionary_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BC7_DICT_EXACT").is_some_and(|v| v == "1"))
 }
 
 /// Channel rotation bits; only BC7 modes 4 and 5 have a rotation field.
@@ -1701,13 +1728,39 @@ mod tests {
 
     /// A dictionary entry stands in for a block the decoder made: a set with
     /// 0 index bits holds no indices, and pixel 0 is the anchor (top bit clear).
+    /// (With [`bc7_dictionary_exact`] pixel 0 holds the repeated widths:
+    /// `bc7_dictionary_read_as_the_reference_decoder_reads_it`.)
     #[test]
     fn bc7_dictionary_indices_line_up() {
+        if bc7_dictionary_exact() {
+            return;
+        }
         let t = Tables::builtin().unwrap();
         for (k, (_, ix)) in t.bc7.iter().enumerate() {
             let anchor = 0..1 << (ix.bits[0] - 1);
             let ok = (ix.bits[1] != 0 || ix.ix[1] == [0; 16]) && anchor.contains(&ix.ix[0][0]);
             assert!(ok, "entry {k}: {:?}", ix.ix);
+        }
+    }
+
+    /// The BC7 dictionary as Microsoft's decoder reads it ([`bc7_dictionary_exact`]):
+    /// all 32 slots in order, so in every entry but the first pixel 0 holds the
+    /// word that repeats the two index widths, and set 1 never has index bits.
+    #[test]
+    fn bc7_dictionary_read_as_the_reference_decoder_reads_it() {
+        if !bc7_dictionary_exact() {
+            return;
+        }
+        let t = Tables::builtin().unwrap();
+        // Entry 0 has no repeated widths: its indices start at once.
+        let (ep0, ix0) = &t.bc7[0];
+        assert_eq!(ep0.ctrl, 0);
+        assert_eq!(ix0.bits, [4, 0]);
+        assert_eq!(ix0.ix[0], [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(ix0.ix[1], [0; 16]);
+        for (k, (_, ix)) in t.bc7.iter().enumerate().skip(1) {
+            let widths = i16::from(ix.bits[0]) | i16::from(ix.bits[1]) << 8;
+            assert!(ix.bits[1] == 0 && ix.ix[0][0] == widths, "entry {k}: {:?}", ix.ix);
         }
     }
 }
