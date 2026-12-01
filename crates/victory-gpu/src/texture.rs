@@ -902,8 +902,22 @@ thread_local! {
     pub(crate) static UPLOAD_STAGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Whether [`upload_from`] asks the list whether it has seen the upload's key before it takes
+/// [`HOST_WRITTEN`]'s lock (on by default; `VICTORY_THIN_SEEN_FIRST=0`: the lock first, as
+/// before). Both orders return at once for a key the list has seen; this one spares the 8 list
+/// translators a global lock on every read of a texture already handled in the list.
+fn seen_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_SEEN_FIRST").is_none_or(|v| v != "0"))
+}
+
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     let first = if crate::resource::held_only() { first } else { 0 };
+    // (Seen in this list: nothing to do, whatever HOST_WRITTEN says; `list.used` asks without
+    // marking, so the order below is unchanged for a key not seen yet.)
+    if seen_first() && list.used(upload_key(resource, first)) {
+        return;
+    }
     let host_written = HOST_WRITTEN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
