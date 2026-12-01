@@ -11392,6 +11392,44 @@ impl Meter {
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        // The submitting thread's work (not its waits for the card), for the
+        // stats overlay.
+        let now = worked();
+        let cpu_ms = now.saturating_sub(self.worked) as f64 / 1000.0 / frames;
+        self.worked = now;
+        // The five-second lines come with this one.
+        let five = self.logged.elapsed() >= std::time::Duration::from_secs(5);
+        if five {
+            self.logged = std::time::Instant::now();
+        }
+        // (The copy counters run from one five-second line to the next.)
+        #[cfg(feature = "diagnostics")]
+        let copies = if five { std::mem::take(&mut self.copy_stats_frames) as f64 } else { 0.0 };
+        #[cfg(not(feature = "diagnostics"))]
+        let copies = 0.0;
+        let due = MeterDue {
+            frames,
+            fps,
+            ms,
+            draws,
+            cpu_ms,
+            seconds: elapsed.as_secs_f64(),
+            copies,
+            five,
+        };
+        // On a thread of their own ([`meter_beside`]), else here as before.
+        if !(meter_beside() && meter_lines_beside(due)) {
+            Self::lines(due);
+        }
+        self.show(hwnd, fps, ms, draws);
+    }
+
+    /// The frame meter's lines of a second ([`Meter::frame`]), and every
+    /// fifth second's (`due.five`).
+    fn lines(due: MeterDue) {
+        let MeterDue { frames, fps, ms, draws, cpu_ms, seconds, copies, five } = due;
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = copies;
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -11418,15 +11456,12 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
-        crate::streamline::line(frames, elapsed.as_secs_f64());
+        crate::streamline::line(frames, seconds);
         let idle = card_clock_line(frames, ms);
         {
             // The stats overlay: the card's busy share of the frame (the
             // direct queue had work of ours), a frame's time on the card,
             // and the submitting thread's work (not its waits for the card).
-            let now = worked();
-            let cpu_ms = now.saturating_sub(self.worked) as f64 / 1000.0 / frames;
-            self.worked = now;
             let gpu_ms = idle.map(|idle| (ms - idle).clamp(0.0, ms));
             crate::overlay::set_frame(crate::overlay::Frame {
                 fps,
@@ -11528,8 +11563,7 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
-            self.logged = std::time::Instant::now();
+        if five {
             crate::vram::log(crate::host::host().and_then(|h| h.video_memory_groups()));
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
@@ -11811,8 +11845,8 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                traffic::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                traffic::line(copies);
+                crate::copystat::log(copies);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
@@ -11821,6 +11855,10 @@ impl Meter {
                 }
             }
         }
+    }
+
+    /// The window's caption with this second's frame rate.
+    fn show(&mut self, hwnd: HWND, fps: f64, ms: f64, draws: f64) {
         if self.caption.is_none() {
             // The window's own text, read without a message.
             let mut buffer = vec![0u16; 512];
@@ -11856,6 +11894,85 @@ impl Meter {
                 });
         });
     }
+}
+
+/// What the frame meter's lines of a second are made from ([`Meter::lines`]).
+#[derive(Clone, Copy)]
+struct MeterDue {
+    /// The frames presented since the last line.
+    frames: f64,
+    fps: f64,
+    ms: f64,
+    draws: f64,
+    /// The submitting thread's work per frame, for the stats overlay.
+    cpu_ms: f64,
+    /// The seconds the line covers.
+    seconds: f64,
+    /// The frames the copy counters ran over (`crate::copystat::log`), with
+    /// the five-second lines.
+    copies: f64,
+    /// The five-second lines come with this one.
+    five: bool,
+}
+
+/// `VICTORY_METER_BESIDE=1` (off by default): the frame meter's lines of
+/// each second are made on a thread of their own instead of in the present,
+/// on the thread the frame waits for. Made there, Mandy found they held that
+/// thread some 37 ms once a second (16.4 ms of it in `VirtualQuery` for the
+/// copy counters' busiest ranges, the rest the lines themselves). The
+/// window's caption is still set from the present. Ported from
+/// ProjectLeonida/mandy ca8ad42c7 (GPL-3.0), itself after kylepelham/El1xr
+/// d7ff66ab.
+fn meter_beside() -> bool {
+    crate::asked_for!("VICTORY_METER_BESIDE")
+}
+
+/// Hands `due` to the meter's thread, made on first use (`false`: there is
+/// none). A line still waiting for that thread when the next comes is joined
+/// to it: its frames are counted with the next one's.
+fn meter_lines_beside(mut due: MeterDue) -> bool {
+    static DUE: (Mutex<Option<MeterDue>>, std::sync::Condvar) = (Mutex::new(None), std::sync::Condvar::new());
+    static THREAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let started = *THREAD.get_or_init(|| {
+        let made = std::thread::Builder::new().name("victory-meter".into()).spawn(|| {
+            loop {
+                let due = {
+                    let mut next = DUE.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(due) = next.take() {
+                            break due;
+                        }
+                        next = DUE.1.wait(next).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                Meter::lines(due);
+            }
+        });
+        match made {
+            Ok(_) => {
+                tracing::info!("the frame meter's lines are made on a thread of their own (VICTORY_METER_BESIDE)");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread for the frame meter's lines: they are made in the present");
+                false
+            }
+        }
+    });
+    if !started {
+        return false;
+    }
+    let mut next = DUE.0.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(before) = next.take() {
+        due.frames += before.frames;
+        due.seconds += before.seconds;
+        due.copies += before.copies;
+        due.five |= before.five;
+    }
+    *next = Some(due);
+    drop(next);
+    DUE.1.notify_one();
+    true
 }
 
 impl Host {
