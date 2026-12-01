@@ -2680,7 +2680,7 @@ const KERNEL_PAGE: usize = 4096;
 /// What shaders wrote comes down, goes into title memory and into the CPU's
 /// side of the copy alike. In memory the kernel watches that is a write like
 /// any other (it cannot be told as the guards' blocks can, `crate::land`), and
-/// the next refresh of it copied the pages and sent them up again: in the dorm
+/// the next refresh of it copied the pages and sent them up again: in an interior scene
 /// 14.4 MB a frame of one copy of 90 MB whose 263 pieces were all fetched and
 /// all sent, 28 of 72 MB over the bus in all (run submit-2). Only pages a
 /// landing was noted in are compared, 4 KiB at a time: a page that is not the

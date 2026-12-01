@@ -4057,7 +4057,7 @@ fn stale_of(
 /// this): the title's lists wait for memory values, which cuts a frame into
 /// some 29 parts, each prepared on its own: the write watch asked, the heaps'
 /// records, the title's bytes under the flights' writes, a list that sends
-/// what changed and one that compares. (Run submit-1, the dorm, 12 of 28 parts
+/// what changed and one that compares. (Run submit-1, an interior scene, 12 of 28 parts
 /// joined, eight at most: the thread works 51.4 ms a frame instead of 54.8, the
 /// frame is 0.6 to 3 ms shorter.) What differs here: the parts are taken
 /// off one queue's entries of the line (`crate::queue`), still go to the queue

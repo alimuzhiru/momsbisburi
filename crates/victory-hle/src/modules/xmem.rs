@@ -1810,7 +1810,7 @@ const GROUP: usize = 64;
 /// as its pages are mapped, [`Busy`]).
 ///
 /// shortcut: `auto` is not the default. The intro's diner was there in time
-/// with it (one run, textures-d3), but in the dorm, where each call takes 0.3
+/// with it (one run, textures-d3), but in an interior scene, where each call takes 0.3
 /// ms of something that only one at a time gets (until a step of the mission,
 /// after which it takes 0.01), 16 threads map no more pages than one, and the
 /// groups hold the mapping lock: 260 ms a frame against 125 (textures-d4, -d2).
