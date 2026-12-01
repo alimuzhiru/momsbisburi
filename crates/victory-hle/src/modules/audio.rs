@@ -683,14 +683,31 @@ fn dump_input(index: u32, context: Context) {
 }
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
-/// rings now: a voice just enabled or read from.
+/// rings now: a voice just enabled or read from. The thread runs at
+/// `VICTORY_XMA_PRIORITY=<-2..2>` (not given: above normal, 1). At normal
+/// priority the title's workers and our helper and submission threads
+/// starved it on CPUs of few cores: a voice's output ring ran dry under a
+/// submission's load and the audio crackled, lagged and stuttered. It
+/// parks for 2 ms between pumps, so the raised level costs little; 0 keeps
+/// it normal, as before.
 fn wake_decoder() {
     static DECODER: OnceLock<std::thread::Thread> = OnceLock::new();
     DECODER
         .get_or_init(|| {
+            let priority = std::env::var("VICTORY_XMA_PRIORITY")
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .map_or(1, |p| p.clamp(-2, 2));
+            tracing::info!(priority, "XMA decoder: thread (VICTORY_XMA_PRIORITY)");
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
-                .spawn(|| {
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if priority != 0 {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
