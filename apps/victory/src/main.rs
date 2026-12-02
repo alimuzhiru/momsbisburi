@@ -260,6 +260,8 @@ enum Console {
 }
 
 fn main() -> Result<()> {
+    #[cfg(victory_pgo)]
+    pgo_record();
     // Before anything uses Direct3D 12: the Agility SDK version it reads (agility.rs).
     #[cfg(windows)]
     agility::match_d3d12_core();
@@ -438,3 +440,27 @@ fn load_mods() {
 
 #[cfg(not(windows))]
 fn load_mods() {}
+
+/// The recording build alone (`--cfg victory_pgo`): the profile is written while the title runs, as test runs are
+/// ended from outside. Each write goes on from the counts in memory (one run, one file).
+#[cfg(victory_pgo)]
+fn pgo_record() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+        fn __llvm_profile_set_filename(name: *const std::ffi::c_char);
+    }
+    std::thread::spawn(|| {
+        for at in [240u64, 285] {
+            std::thread::sleep(std::time::Duration::from_secs(if at == 240 { 240 } else { 45 }));
+            let name = std::env::var("PGO_OUT").unwrap_or_else(|_| "victory".into());
+            let name = std::ffi::CString::new(format!("{name}-{}-{at}.profraw", std::process::id())).unwrap();
+            // Kept: the runtime may keep the pointer.
+            let name: &'static std::ffi::CString = Box::leak(Box::new(name));
+            let wrote = unsafe {
+                __llvm_profile_set_filename(name.as_ptr());
+                __llvm_profile_write_file()
+            };
+            eprintln!("profile written at {at} s: {wrote}");
+        }
+    });
+}
