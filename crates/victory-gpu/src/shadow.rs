@@ -6892,6 +6892,19 @@ pub(crate) fn by_address_bytes() -> [u64; 2] {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// `VICTORY_LOOSE_READ=1` (off): with `VICTORY_WINDOW_TAILS` or a grid finer
+/// than the cell, every ask of a root view, and every sized ask, took the
+/// windows' table for writing to choose its window, and the recording
+/// threads queued behind each other there (SandBar: about 66 ms a frame of
+/// waits with the camera turning, 5 ms with the look under the read lock).
+/// With it the choice is looked up under the read lock first; only a window
+/// not there yet takes the write lock. Port of the lookup half of
+/// VIctory-SandBar d0132b24 (SandBar-developer), GPL-3.0. Read once.
+fn loose_read() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_READ").is_some_and(|v| v == "1"))
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let _census = crate::vram::tag_outer(crate::vram::Kind::TitleCopy);
     let (cell, _) = window_of(address, end, WINDOW);
@@ -6917,6 +6930,21 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+    } else if loose_read() {
+        // (`VICTORY_LOOSE_READ`: a tail or a fine-grid ask looks for the window
+        // it would take under the read lock too; only a new window takes the
+        // write lock, below, where the same choice is made again.)
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+        let key = if unsized_ask && tails() {
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else {
+            holder(there, address, end).unwrap_or(named)
+        };
+        if let Some(shadow) = map.get(&key) {
             note(shadow);
             return Some(shadow.clone());
         }
