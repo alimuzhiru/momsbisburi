@@ -2,7 +2,7 @@
 
 Status, 2026-11-25, midday: **with `VICTORY_BVH_BUILDER=1` rooms get their
 indirect light** (runs light-10, light-11, n19), for some 40 ms more of the
-card's time a frame (the dorm: 75 of 90 ms busy against 34 of 64). Off by
+card's time a frame (an interior scene: 75 of 90 ms busy against 34 of 64). Off by
 default. **`VICTORY_AMBIENT=1`** puts an estimate of that light in its place
 for next to nothing (below).
 
@@ -21,8 +21,8 @@ The title does not use a ray-tracing API:
   data, in the console GPU's native node format (64-byte nodes: box nodes with
   four children and 16-bit float bounds, 128-byte box nodes with 32-bit float
   bounds, triangle nodes, instance nodes). They are unpacked on the GPU.
-- A set of builder programs (from the title's `XboxBvhBuilder.dll`, 52 compute
-  programs) builds and refits the dynamic structures on the GPU every frame.
+- A set of builder programs (from the console's structure-builder library
+  shipped with the title, 52 compute programs) builds and refits the dynamic structures on the GPU every frame.
 - Only the per-node test is hardware: the instructions
   `image_bvh64_intersect_ray` and `image_bvh_intersect_ray`. One call tests a
   ray against a box node's four children (returning the hit children, nearest
@@ -63,7 +63,7 @@ shaders and emulates the one instruction.
    partly working builder wrote garbage bounds into title memory and crashed
    the title.
 
-## The structures (from dumps of the arenas, `VICTORY_MEMORY_DUMP`)
+## The structures (from saved copies of the arenas, `VICTORY_MEMORY_DUMP`)
 
 - Header, 64 bytes: dword 0 the version 6 in the low half and marks in the high
   (0x8000 bottom level, 0x4 compacted, 0x2 rehydrated, 0x100 still packed),
@@ -75,8 +75,8 @@ shaders and emulates the one instruction.
   0-11, id and mask, flags, the root pointer (bit 30 set for static ones), the
   bottom level's address in 256-byte units.
 - The static world's structures are shipped **packed ("dehydrated")** and
-  unpacked in place, once, by DecompressHeader, Box32/Box16Rehydration and
-  LeafRehydration when they have been streamed in (3,000 in the opening).
+  unpacked in place, once, by the builder's unpacking programs (header, box
+  nodes of both widths, leaves) when they have been streamed in (3,000 in the first scene).
 - Dynamic ones are built, their compacted size read back by the title from a
   small buffer, and copied to a place of that size.
 
@@ -118,10 +118,11 @@ dispatches, faults and what came.
 - What a structure that was written over says of its size sent the builder's
   copy of it through gigabytes of other structures; bounded now
   (`VICTORY_BVH_BOUNDS`). Pages touched that are not there: 2,500 a frame
-  before, 90 after (the dorm).
-- The card's time in the dorm with the builder (timing run light-13, title's
-  commands 84 ms): `CopyForBVHUpdate` 13.3 ms in 63 dispatches (before the
-  bound), traces 24 ms (`RaytraceVBuffer` 7.9, screen probes 6.4, irradiance
+  before, 90 after (an interior scene).
+- The card's time in that scene with the builder (timing run light-13, title's
+  commands 84 ms): the builder's copy for updates 13.3 ms in 63 dispatches
+  (before the bound), traces 24 ms (the visibility-buffer trace 7.9, screen
+  probes 6.4, irradiance
   cache 3.5, primary probes 2.3, shadows 1.6).
 - Captures made on 2026-11-25 (builder on or off) hang the card in a replay
   (cause unknown; do not try).
@@ -138,11 +139,11 @@ dispatches, faults and what came.
 ## Without rays: the stand-in (`crates/victory-gpu/src/ambient.rs`)
 
 Without structures every ray misses. The title's program that resolves the
-diffuse light of its screen probes (`CS_ScreenProbes_TemporalResolve_*`, list
+diffuse light of its screen probes (its temporal resolve, list
 184 of a frame) then leaves the sky's light outdoors, nothing indoors, and in
 blocks of tiles what the probes' memory held. `VICTORY_AMBIENT=<share>` raises
 it to an estimate right after that program: the title keeps, for its own screen
-traces, the light visible surfaces send out (`CS_CacheScreenSpaceRadiance`,
+traces, the light visible surfaces send out (its radiance cache,
 1280x720, the frame before); its mean in 64x36 cells is gathered at 160x90
 points, each cell weighted by the share of the surroundings it covers, as a
 directional value; each pixel takes it between the points by depth, with its

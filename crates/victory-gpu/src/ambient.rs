@@ -674,7 +674,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
-    // sheet of paper in the prison cell; not an AMD-only fault.
+    // sheet of paper in a dark interior; not an AMD-only fault.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
     // And the bluer kind of it (blue over 2.5x green and over red): left as
     // a faint violet by the line above. The sky's light keeps green above

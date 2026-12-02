@@ -67,7 +67,7 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
 }
 
 /// Whether a `clzero` loop ([`ConsoleOnly::ClzeroLoop`]) is replaced the first time it faults
-/// by a jump to the same loop with plain stores ([`clzero_stub`]). Run cpu-5 (the dorm): 25,000
+/// by a jump to the same loop with plain stores ([`clzero_stub`]). Run cpu-5 (an interior scene): 25,000
 /// exceptions a second, 2,100 a frame, at five such loops of one function of the title, for
 /// some kilobytes each; ten times what the wait instructions raised. On by default;
 /// `VICTORY_PATCH_CLZERO=0` emulates each time, as before.

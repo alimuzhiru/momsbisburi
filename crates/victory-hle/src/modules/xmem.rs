@@ -386,13 +386,6 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
-            // A whole reservation: what the GPU side noted of it (guards,
-            // clean and absent blocks, views) goes first, as for the title's
-            // own `VirtualFree`, or it would be taken for true of the next
-            // memory at the address. Ported from ProjectLeonida/mandy
-            // 1341d658b (GPL-3.0), after ZigZagBoi1/ScarlettPort 745d6f3 as
-            // voidopcode/vilocity ed024d5 has it.
-            victory_gpu::title_memory_freed(address as usize, 0);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
@@ -1817,7 +1810,7 @@ const GROUP: usize = 64;
 /// as its pages are mapped, [`Busy`]).
 ///
 /// shortcut: `auto` is not the default. The intro's diner was there in time
-/// with it (one run, textures-d3), but in the dorm, where each call takes 0.3
+/// with it (one run, textures-d3), but in an interior scene, where each call takes 0.3
 /// ms of something that only one at a time gets (until a step of the mission,
 /// after which it takes 0.01), 16 threads map no more pages than one, and the
 /// groups hold the mapping lock: 260 ms a frame against 125 (textures-d4, -d2).

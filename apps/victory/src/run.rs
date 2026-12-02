@@ -227,12 +227,9 @@ pub fn run(
     });
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let title_dir = exe.parent().unwrap_or(Path::new("."));
-    // A missing manifest leaves id 0 and no storage quota. By the folder's own spelling of its
-    // name (`MicrosoftGame.Config` in a package): a share that opens by exact name refused this
-    // one, and the start went on as title 0 with no quota (`victory_loader::file_in`).
-    let manifest = victory_loader::file_in(title_dir, "MicrosoftGame.config")
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
+    // A missing manifest leaves id 0 and no storage quota.
+    let manifest =
+        std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = victory_hle::runtime::Title::from_manifest(&manifest);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     println!(
@@ -254,8 +251,7 @@ pub fn run(
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
-        let path = victory_loader::file_in(title_dir, name).unwrap_or_else(|| title_dir.join(name));
-        victory_hle::runtime::set_image_path(dll.base(), &path);
+        victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
     let imported: Vec<&str> = image
         .info()
@@ -674,8 +670,7 @@ impl LateDlls {
                         dll.base()
                     );
                     show(name, dll.bind_imports(&resolver, self.policy)?);
-                    let path = victory_loader::file_in(&self.title_dir, name).unwrap_or_else(|| self.title_dir.join(name));
-                    set_image_path(dll.base(), &path);
+                    set_image_path(dll.base(), &self.title_dir.join(name));
                 }
                 // Visible before their `DllMain`s run, which may load more.
                 mapped.extend(new.iter().cloned());

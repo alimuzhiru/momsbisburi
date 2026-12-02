@@ -172,12 +172,9 @@ pub(crate) fn child(args: &[String], count: usize, mut each: impl FnMut(usize, f
     let hung = AtomicBool::new(false);
     let mut made = 0;
     std::thread::scope(|s| {
-        let watchdog = s.spawn(|| {
-            loop {
-                std::thread::park_timeout(Duration::from_millis(500));
-                if over.load(Ordering::Acquire) {
-                    return;
-                }
+        s.spawn(|| {
+            while !over.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
                 if lock(&heard).elapsed() > LONGEST {
                     hung.store(true, Ordering::Relaxed);
                     let _ = lock(&process).kill();
@@ -196,8 +193,7 @@ pub(crate) fn child(args: &[String], count: usize, mut each: impl FnMut(usize, f
                 each(n, ms, there == "1");
             }
         }
-        over.store(true, Ordering::Release);
-        watchdog.thread().unpark();
+        over.store(true, Ordering::Relaxed);
     });
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
