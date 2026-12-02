@@ -1777,6 +1777,19 @@ fn pages_on() -> bool {
 /// is opened whole.
 const PAGES_MOST: u32 = 8;
 
+/// [`PAGES_MOST`] unless `VICTORY_GUARD_PAGES_MOST=<1..15>` names another
+/// (fewer: a busy block is opened whole sooner, so fewer faults a page; a
+/// first drive with 8 had some 2,570 one-page faults a frame). Read once.
+fn pages_most() -> u32 {
+    static MOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        if cfg!(test) {
+            return PAGES_MOST;
+        }
+        std::env::var("VICTORY_GUARD_PAGES_MOST").ok().and_then(|v| v.trim().parse::<u32>().ok()).map_or(PAGES_MOST, |n| n.clamp(1, 15))
+    })
+}
+
 /// The blocks with pages opened by write faults ([`open_page`]) that no
 /// asking has guarded again since. Set and cleared together with the block's
 /// entry in [`PAGES_OPEN`], with its shard's lock held. Such a block is held
@@ -1876,7 +1889,7 @@ fn open_page(at: usize) -> bool {
         return false;
     }
     let mask = had.map_or(0, |(mask, _)| mask) | bit;
-    let whole = mask.count_ones() > PAGES_MOST;
+    let whole = mask.count_ones() > pages_most();
     let mask = if whole { WHOLE } else { mask };
     open.insert(block, (mask, std::time::Instant::now()));
     // Told as written before the page can be.
