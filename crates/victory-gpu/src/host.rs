@@ -9585,7 +9585,7 @@ fn submit_split_line(frames: f64) {
             crate::watch::GUARD_PAGES.each_ref().map(|a| a.swap(0, Ordering::Relaxed) as f64 / frames);
         tracing::info!(
             "guards by the page per frame (VICTORY_GUARD_PAGES): write faults that opened one 4 KiB page {one_page:.0}, blocks \
-             opened whole after 8 pages {whole:.0}; askings told {pages:.0} pages of {blocks:.0} blocks by the page"
+             opened whole (past the page limit, or hot) {whole:.0}; askings told {pages:.0} pages of {blocks:.0} blocks by the page"
         );
     }
     let [begun, made_again, more] = [0, 1, 2].map(|i| ASKED_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);

@@ -1820,7 +1820,7 @@ fn pages_open(
 }
 
 /// Since the last frame line ([`pages_on`], log only): write faults that
-/// opened one 4 KiB page ([`open_page`]), blocks opened whole by them after
+/// opened one 4 KiB page ([`open_page`]), blocks opened whole by them (past
 /// [`PAGES_MOST`] pages, and the pages that askings told of how many blocks
 /// ([`close_pages`]).
 pub(crate) static GUARD_PAGES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
@@ -1846,6 +1846,46 @@ fn part_runs(mask: u16) -> Vec<(usize, usize)> {
         }
     }
     runs
+}
+
+/// `VICTORY_GUARD_PAGES_HOT_MS=<ms>` (0, off, unless set): a block opened whole
+/// (past [`pages_most`] pages, or by a fault the whole way) has its next
+/// faults for that long go the whole way at once, with no page opened alone:
+/// a block the title fills every frame cost up to nine faults where one did
+/// (a first drive: some 2,900 one-page faults and 420 blocks opened whole a
+/// frame at world entry). Read once.
+fn pages_hot_ms() -> u32 {
+    static MS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        if cfg!(test) {
+            return 0;
+        }
+        std::env::var("VICTORY_GUARD_PAGES_HOT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// Until when (milliseconds since [`pages_clock`] began) blocks are hot
+/// ([`pages_hot_ms`]), by a few bits of their number: a block that shares a
+/// slot with a hot one goes the whole way too, which only costs its pages.
+static PAGES_HOT: [std::sync::atomic::AtomicU32; 1 << 13] = [const { std::sync::atomic::AtomicU32::new(0) }; 1 << 13];
+
+/// Milliseconds since the first look ([`PAGES_HOT`]'s clock).
+fn pages_clock() -> u32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u32
+}
+
+/// `block` was opened whole: hot for [`pages_hot_ms`].
+fn pages_hot(block: usize) {
+    let ms = pages_hot_ms();
+    if ms != 0 {
+        PAGES_HOT[block % PAGES_HOT.len()].store(pages_clock().saturating_add(ms).max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Whether `block` is hot ([`pages_hot`]): its fault goes the whole way.
+fn is_hot(block: usize) -> bool {
+    pages_hot_ms() != 0 && pages_clock() < PAGES_HOT[block % PAGES_HOT.len()].load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Opens for a write fault at `at` the 4 KiB page of the guarded block it lies
@@ -1874,6 +1914,12 @@ fn open_page(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let block = at / BLOCK;
     let bit = 1u16 << (at % BLOCK / KERNEL_PAGE);
+    // (A hot block, `VICTORY_GUARD_PAGES_HOT_MS`: the whole way, nothing
+    // changed here.)
+    if is_hot(block) {
+        GUARD_PAGES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
     let mut open = pages_open(block);
     // (Looked at again with the lock held: one guarded no more is opened the
     // whole way, or has been.)
@@ -1919,6 +1965,9 @@ fn open_page(at: usize) -> bool {
         return false;
     }
     GUARD_PAGES[usize::from(whole)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if whole {
+        pages_hot(block);
+    }
     #[cfg(test)]
     PAGES_OPENED_IN_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     true
@@ -2083,6 +2132,10 @@ fn settle(g: &mut Guards) {
             PUBLISHED.clear(block);
             PROTECTED.clear(block);
             forget_pages(block);
+            // (Opened whole by a fault: hot, `VICTORY_GUARD_PAGES_HOT_MS`.)
+            if pages_on() {
+                pages_hot(block);
+            }
         }
         g.opened_at(block, at, hot);
         // (Another fault may have told the same views: they are not clean
