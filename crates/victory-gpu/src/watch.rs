@@ -1830,24 +1830,6 @@ pub(crate) fn guard_pages_on() -> bool {
     pages_on()
 }
 
-/// The runs of set bits of `mask`, as `(first, past)` 4 KiB parts.
-fn part_runs(mask: u16) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    let mut k = 0;
-    while k < 16 {
-        if mask & (1 << k) != 0 {
-            let first = k;
-            while k < 16 && mask & (1 << k) != 0 {
-                k += 1;
-            }
-            runs.push((first, k));
-        } else {
-            k += 1;
-        }
-    }
-    runs
-}
-
 /// `VICTORY_GUARD_PAGES_HOT_MS=<ms>` (0, off, unless set): a block opened whole
 /// (past [`pages_most`] pages, or by a fault the whole way) has its next
 /// faults for that long go the whole way at once, with no page opened alone:
@@ -4407,6 +4389,39 @@ fn writable(at: usize) -> bool {
 /// ([`use_soft_views`]; one set of hooks for the whole test process).
 #[cfg(test)]
 pub(crate) mod test_books {
+    /// The write watch's tests share its global books (the journal, the guards and what they
+    /// published, blocks opened by a fault and settled by the next holder of the guards' lock):
+    /// run side by side, one test's asking or guard settles another's blocks, and tests failed in
+    /// a full run that pass alone (2 of 5 parallel runs on 2026-12-02, 0 of 8 one at a time). Every
+    /// test of this file holds this while it runs. Reentrant on its thread: a test that calls
+    /// other tests (faults_that_take_no_lock_tell_the_same) does not take it again, which is what
+    /// deadlocked the earlier lock (450af57c, reverted). Threads a test starts take nothing.
+    pub(crate) fn one_at_a_time() -> OneAtATime {
+        static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        thread_local! {
+            static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let depth = DEPTH.with(|d| {
+            let n = d.get();
+            d.set(n + 1);
+            n
+        });
+        OneAtATime { held: (depth == 0).then(|| ONE.lock().unwrap_or_else(|e| e.into_inner())), depth: &DEPTH }
+    }
+
+    /// Held by a test while it runs ([`one_at_a_time`]).
+    pub(crate) struct OneAtATime {
+        held: Option<std::sync::MutexGuard<'static, ()>>,
+        depth: &'static std::thread::LocalKey<std::cell::Cell<u32>>,
+    }
+
+    impl Drop for OneAtATime {
+        fn drop(&mut self) {
+            self.depth.with(|d| d.set(d.get() - 1));
+            let _ = self.held.take();
+        }
+    }
+
     /// What that runtime keeps in its books alone: address, bytes, and
     /// where their pages are (0: nowhere, never read); apart from each other.
     pub(crate) static IN_BOOKS: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
@@ -5573,10 +5588,11 @@ mod tests {
     /// The runs of a page mask.
     #[test]
     fn part_runs_are_the_runs_of_set_bits() {
-        assert_eq!(part_runs(0), vec![]);
-        assert_eq!(part_runs(1 << 3), vec![(3, 4)]);
-        assert_eq!(part_runs(0b1110_0000_0000_0011), vec![(0, 2), (13, 16)]);
-        assert_eq!(part_runs(WHOLE), vec![(0, 16)]);
+        let runs = |mask: u16| super::part_runs(mask).collect::<Vec<_>>();
+        assert_eq!(runs(0), vec![]);
+        assert_eq!(runs(1 << 3), vec![(3, 4)]);
+        assert_eq!(runs(0b1110_0000_0000_0011), vec![(0, 2), (13, 16)]);
+        assert_eq!(runs(WHOLE), vec![(0, 16)]);
     }
 
     use super::test_books::{IN_BOOKS, books};
